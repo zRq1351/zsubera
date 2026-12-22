@@ -1,0 +1,19 @@
+{
+  "name": "zsubera",
+  "productName": "Zsubera",
+  "version": "0.2.0",
+  "description": "Zsubera - an open-source intent-first AI browser for the desktop.",
+  "main": "src/main.js",
+  "license": "MIT",
+  "author": "Zsubera contributors",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/core.test.js",
+    "pack": "electron-packager . Zsubera --platform=win32 --arch=x64 --out=release --overwrite --asar --prune=true"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "electron": "40.10.2"
+  }
+}

@@ -1,0 +1,101 @@
+# Zsubera · 意图优先的开源 AI 浏览器
+
+> 说出目标，剩下的交给它。接入你自己的 OpenAI 兼容模型，让 Agent 在真实 Chromium 里搜索、打开并阅读网页，给出带原文出处的结论；写操作只提建议并交给你确认，全程写入本地哈希审计链。
+
+**License: MIT** · Electron (Chromium) · Node.js 20+ · Windows / macOS / Linux
+
+## 特性
+
+- **意图栏 + 任务会话**：用目标替代地址栏，用可回溯的任务会话替代标签页；历史任务本地持久化。
+- **自带模型**：任意 OpenAI 兼容的 `POST /chat/completions` 接口与 tool calling（DeepSeek、OpenAI、通义、Moonshot、Ollama、LM Studio 等）；不绑定供应商，不经过任何中转服务器。
+- **真实网页**：Bing 搜索（DuckDuckGo 回退）+ 隐藏 Chromium 窗口加载真实页面并提取正文（支持 JS 渲染）；每个任务独立临时会话分区，任务结束清理。
+- **内置网页标签**：顶部「网页」按钮打开内嵌 Chromium 网页面板，支持地址栏、前进/后退/刷新，也可从证据卡「打开原文」直接跳转核对。
+- **结论 + 证据卡 + 执行轨迹**：结论结构化展示；证据卡可点开原文；轨迹记录每次搜索、读取、失败与耗时。
+- **人工确认的写操作**：模型不能声称或执行提交、下单、付款、发送、删除等动作；只能通过 `request_manual_action` 向本地策略层提出建议，由你在确认卡上批准（仅打开目标页面，由你手动完成最后一步）或拒绝。
+- **哈希链审计**：每次搜索、读取、人工确认都追加记录，`prev_hash` 串联、规范化 JSON + SHA-256，首条 64 个 0；可校验、可导出 JSON。
+- **开源**：MIT 协议，代码全部在本仓库，无遥测、无广告、无账号系统。
+
+## 快速开始
+
+环境：Windows 10/11 x64（macOS / Linux 同样可运行）、Node.js 20+、可访问所选模型 API 的网络。
+
+```bash
+npm install
+npm start
+```
+
+打包为可分发桌面程序（Windows 便携目录）：
+
+```bash
+npm run pack
+# 产物：release/Zsubera-win32-x64/Zsubera.exe
+```
+
+如果你所在环境设置了 `ELECTRON_RUN_AS_NODE=1`，请先清除该环境变量再启动桌面程序。
+
+### 配置模型
+
+首次启动点击「打开设置」或右上角「设置」：
+
+| 字段 | 说明 | 示例 |
+|---|---|---|
+| 预设 | 一键填入常见 Base URL 与 Model | DeepSeek / OpenAI / Ollama 本地 / 自定义 |
+| API Base URL | OpenAI 兼容接口根地址，不带 `/chat/completions` | `https://api.deepseek.com/v1` |
+| API Key | 模型服务的密钥，仅保存在本机 | `sk-...` |
+| Model | 支持 tool calling 的模型名 | `deepseek-chat`、`gpt-4o-mini` |
+| 最大轮数 | 单任务最多模型-工具往返轮数（1–12） | `6` |
+| Temperature | 采样温度（0–1.5） | `0.2` |
+
+「测试连接」会发送一次最小请求验证配置。本地 Ollama 可直接用 `http://127.0.0.1:11434/v1` + 任意非空 Key（如 `ollama`）+ 本地模型名。
+
+### 使用
+
+1. 在意图栏输入目标，回车执行；例如「对比 React、Vue、Svelte 三个前端框架在 2026 年的现状与各自适合的场景」。
+2. 任务页「结论」查看结构化结论与置信度；「证据与来源」核对原文；「执行轨迹」查看每一步；「审计日志」查看哈希链并导出 JSON。
+3. 若模型提出写操作，会出现确认卡：批准 = 打开目标页面由本人完成并写入允许审计；拒绝 = 中止并记录拒绝审计。
+4. 顶部「网页」打开内置 Chromium 面板，可直接浏览任意网址；证据卡链接与确认打开都会使用它。
+
+## 架构
+
+```
+src/
+  main.js       Electron 主进程：窗口、IPC、模型配置、任务调度、确认裁决、审计导出
+  preload.js    安全桥：contextBridge 暴露最小 zsubera API（contextIsolation + sandbox）
+  agent.js      Agent 循环：系统提示、OpenAI 兼容 Chat Completions + tool calling、结论解析、写操作风险分类
+  web.js        web_search（Bing 解析 + DuckDuckGo 回退）与 TaskBrowser（隐藏 Chromium 读取正文）
+  store.js      本地 JSON 持久化、任务/审计数据模型、规范化 JSON + SHA-256 哈希链
+  ui/           产品界面（index.html / app.css / app.js），无前端构建步骤
+tests/          node:test 单元测试与离线端到端假模型端点
+```
+
+- **模型只负责规划与建议**：工具调用限定为 `web_search`、`open_url`、`request_manual_action`，模型没有任何直接写入磁盘或执行系统命令的能力。
+- **写操作由本地策略裁决**：`request_manual_action` 不执行页面操作，只生成待确认项；风险档位由本地规则独立计算，模型无法把写操作伪装成只读。
+- **网页读取隔离**：搜索与打开使用每个任务独立的临时 `partition`；内置浏览面板使用单独的持久分区，用户可自行清理应用数据。
+- **哈希链审计**：`hash = SHA-256(canonicalJson(record without hash))`，`prev_hash` 串联上一条，首条为 64 个 `0`。
+
+## 安全、隐私与已知边界
+
+- API Key 与任务数据保存在 Electron `userData` 目录下的 `data.json`（v0.2 为明文 JSON，不上传、无遥测）；共享机器建议使用受限 Key，或用环境变量 `ZSUBERA_DATA_DIR` 指定独立数据目录。
+- 当前版本**不自动执行**写操作（点击、填写、提交、下单、发送、删除）：批准后只打开目标页面，由用户本人完成最后一步。这避免提示注入直接触发不可逆操作，也意味着它不是网页自动化 RPA。
+- 搜索依赖 Bing / DuckDuckGo 的公开 HTML 结果，可能因网络环境、验证码或页面改版失败；失败会显示在轨迹中。需要登录、强反爬或纯客户端渲染的页面可能读取不全。
+- 结论质量取决于所选模型与公开网页，请用证据卡核对关键事实。
+
+## 开发与测试
+
+```bash
+npm test
+node tests/fake-provider.js   # 可选：离线端到端联调，Base URL 填 http://127.0.0.1:8790/v1
+```
+
+CI 见 `.github/workflows/build.yml`：Windows 上运行 `npm test` 与 `npm run pack` 并上传便携构建产物。
+
+## 路线图
+
+- 受控的可见网页写操作工具（逐次确认、试运行预览与回滚）。
+- 自动更新与代码签名发行渠道。
+- 更多搜索源与句子级证据定位。
+- 任务取消、重试与导入/导出。
+
+## 贡献与许可
+
+欢迎 Issue 与 Pull Request；请保持无遥测、无隐藏外部请求，并为行为变更补充 `node:test` 用例。本项目以 [MIT License](./LICENSE) 开源。
