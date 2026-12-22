@@ -2,7 +2,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage } = require('electron');
 const { Store, sha256Json, nowIso } = require('./store');
 const { TaskBrowser } = require('./web');
 const { AgentRunner, chatCompletion } = require('./agent');
@@ -11,6 +11,28 @@ let mainWindow = null;
 let store = null;
 let dataDir = null;
 const running = new Set();
+const activeTasks = new Map();
+
+function buildCodec() {
+  let available = false;
+  try {
+    available = !!(safeStorage && safeStorage.isEncryptionAvailable && safeStorage.isEncryptionAvailable());
+  } catch (err) {
+    available = false;
+  }
+  return {
+    available,
+    encrypt(text) {
+      if (!available) return String(text || '');
+      return 'enc:' + safeStorage.encryptString(String(text || '')).toString('base64');
+    },
+    decrypt(value) {
+      const raw = String(value || '');
+      if (!available || !raw.startsWith('enc:')) return raw;
+      return safeStorage.decryptString(Buffer.from(raw.slice(4), 'base64'));
+    }
+  };
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -21,6 +43,7 @@ function createWindow() {
     show: false,
     backgroundColor: '#060b14',
     title: 'Zsubera — AI 浏览器',
+    icon: path.join(__dirname, '..', 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -79,7 +102,8 @@ function publicState() {
     tasks: store.listTasks().map((task) => store.publicTask(task)),
     chain_ok: store.verifyChain(),
     audit_count: store.data.audit.length,
-    data_dir: dataDir
+    data_dir: dataDir,
+    key_protected: !!(store.codec && store.codec.available)
   };
 }
 
@@ -161,28 +185,34 @@ function resolveConfirmation(taskId, approved) {
 async function startTask(taskId) {
   const task = store.getTask(taskId);
   if (!task) return;
+  const controller = new AbortController();
+  const browser = new TaskBrowser(taskId);
+  activeTasks.set(taskId, { controller, browser });
   try {
     const settings = store.getSettings();
-    const browser = new TaskBrowser(taskId);
     const runner = new AgentRunner({
       store,
       task,
       settings,
       browser,
+      cancelSignal: controller.signal,
       emit: (pub) => {
-        if (task.conclusion && task.status === 'awaiting_confirm') {
-          // keep status as-is until confirmation resolves
-        }
         broadcast(typeof pub === 'string' ? store.publicTask(task) : pub);
       }
     });
     await runner.run();
   } catch (err) {
-    task.status = 'error';
-    task.conclusion = { headline: '任务执行失败', bullets: [String(err.message || err).slice(0, 300)], confidence: 0 };
+    if (controller.signal.aborted) {
+      task.status = 'aborted';
+      task.conclusion = { headline: '任务已取消', bullets: ['任务已中止，未完成的步骤不会继续。'], confidence: 0.99 };
+    } else {
+      task.status = 'error';
+      task.conclusion = { headline: '任务执行失败', bullets: [String(err.message || err).slice(0, 300)], confidence: 0 };
+    }
     store.save();
     broadcast(store.publicTask(task));
   } finally {
+    activeTasks.delete(taskId);
     running.delete(taskId);
   }
 }
@@ -222,6 +252,27 @@ function registerIpc() {
     broadcast(pub);
     startTask(task.id).catch((err) => console.error('[tasks] background failure:', err));
     return pub;
+  });
+
+  ipcMain.handle('tasks:cancel', (_event, taskId) => {
+    const id = String(taskId || '');
+    const entry = activeTasks.get(id);
+    if (entry) {
+      try {
+        entry.controller.abort();
+      } catch (err) {}
+      try {
+        if (entry.browser) entry.browser.close();
+      } catch (err) {}
+    }
+    const task = store.getTask(id);
+    return task ? store.publicTask(task) : null;
+  });
+
+  ipcMain.handle('data:clear', () => {
+    store.clearHistory();
+    broadcast(null);
+    return publicState();
   });
 
   ipcMain.handle('tasks:confirm', (_event, payload) => {
@@ -268,8 +319,10 @@ function registerIpc() {
 }
 
 app.whenReady().then(() => {
+  try { app.setAppUserModelId('com.zsubera.browser'); } catch (err) {}
   dataDir = process.env.ZSUBERA_DATA_DIR || app.getPath('userData');
-  store = new Store(dataDir);
+  const codec = buildCodec();
+  store = new Store(dataDir, codec);
   registerIpc();
   createWindow();
   app.on('activate', () => {

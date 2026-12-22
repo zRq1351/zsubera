@@ -36,12 +36,16 @@ function nowIso() {
 }
 
 class Store {
-  constructor(dataDir) {
+  constructor(dataDir, codec = null) {
     this.dir = dataDir;
+    this.codec = codec;
     this.file = path.join(dataDir, 'data.json');
     this.data = { settings: { ...DEFAULT_SETTINGS }, tasks: [], audit: [] };
     fs.mkdirSync(dataDir, { recursive: true });
     this.load();
+    if (this.codec && Object.prototype.hasOwnProperty.call(this.data.settings, 'apiKey')) {
+      this.saveSettings({ apiKey: this.data.settings.apiKey || '' });
+    }
   }
 
   load() {
@@ -75,7 +79,16 @@ class Store {
   }
 
   getSettings() {
-    return { ...this.data.settings };
+    const out = { ...this.data.settings };
+    if (Object.prototype.hasOwnProperty.call(out, 'apiKeyEnc')) {
+      try {
+        out.apiKey = this.codec && this.codec.decrypt ? this.codec.decrypt(out.apiKeyEnc) : '';
+      } catch (err) {
+        out.apiKey = '';
+      }
+      delete out.apiKeyEnc;
+    }
+    return out;
   }
 
   saveSettings(patch) {
@@ -83,7 +96,15 @@ class Store {
     if (patch.baseUrl !== undefined) {
       next.baseUrl = String(patch.baseUrl || '').trim().replace(/\/+$/, '') || DEFAULT_SETTINGS.baseUrl;
     }
-    if (patch.apiKey !== undefined) next.apiKey = String(patch.apiKey || '').trim();
+    if (patch.apiKey !== undefined) {
+      const key = String(patch.apiKey || '').trim();
+      if (this.codec && this.codec.encrypt) {
+        delete next.apiKey;
+        next.apiKeyEnc = key ? this.codec.encrypt(key) : '';
+      } else {
+        next.apiKey = key;
+      }
+    }
     if (patch.model !== undefined) {
       next.model = String(patch.model || '').trim() || DEFAULT_SETTINGS.model;
     }
@@ -96,6 +117,12 @@ class Store {
     this.data.settings = next;
     this.save();
     return this.getSettings();
+  }
+
+  clearHistory() {
+    this.data.tasks = [];
+    this.data.audit = [];
+    this.save();
   }
 
   listTasks() {

@@ -64,7 +64,7 @@ const TOOLS = [
   }
 ];
 
-async function chatCompletion(settings, messages, tools = null, timeoutMs = 90000) {
+async function chatCompletion(settings, messages, tools = null, timeoutMs = 90000, cancelSignal = null) {
   const base = String(settings.baseUrl || '').trim().replace(/\/+$/, '');
   const model = String(settings.model || '').trim();
   if (!base || !model) throw new Error('模型配置不完整（需要 API Base URL 与 Model）');
@@ -78,17 +78,30 @@ async function chatCompletion(settings, messages, tools = null, timeoutMs = 9000
     body.tools = tools;
     body.tool_choice = 'auto';
   }
-  let res = await fetch(base + '/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + settings.apiKey },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs)
-  }).catch((err) => {
-    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+  const signal = cancelSignal ? AbortSignal.any([timeoutController.signal, cancelSignal]) : timeoutController.signal;
+  let res;
+  try {
+    res = await fetch(base + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + settings.apiKey },
+      body: JSON.stringify(body),
+      signal
+    });
+  } catch (err) {
+    if (cancelSignal && cancelSignal.aborted) {
+      const cancelled = new Error('任务已取消');
+      cancelled.code = 'CANCELLED';
+      throw cancelled;
+    }
+    if (timeoutController.signal.aborted) {
       throw new Error('模型请求超时（' + Math.round(timeoutMs / 1000) + ' 秒）');
     }
     throw new Error('无法连接模型接口：' + (err.cause && err.cause.code ? err.cause.code : err.message));
-  });
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await res.text();
   if (!res.ok) {
     let message = text.slice(0, 300);
@@ -150,13 +163,22 @@ function riskForManualAction(args) {
 }
 
 class AgentRunner {
-  constructor({ store, task, settings, browser, emit }) {
+  constructor({ store, task, settings, browser, emit, cancelSignal = null }) {
     this.store = store;
     this.task = task;
     this.settings = settings;
     this.browser = browser;
     this.emit = emit;
+    this.cancelSignal = cancelSignal;
     this.manualCounter = 0;
+  }
+
+  throwIfCancelled() {
+    if (this.cancelSignal && this.cancelSignal.aborted) {
+      const cancelled = new Error('任务已取消');
+      cancelled.code = 'CANCELLED';
+      throw cancelled;
+    }
   }
 
   emitTask() {
@@ -250,7 +272,7 @@ class AgentRunner {
       this.audit('open_url', page.url, 'read', 'allow', null, 'committed');
       this.addEvidence('网页原文', page.title, page.url, quote, '已读取页面正文');
       this.emitTask();
-      return { title: page.title, url: page.url, description: page.description, text: page.text.slice(0, 8000) };
+      return { title: page.title, url: page.url, description: page.description, text: page.text.slice(0, 6000) };
     } catch (err) {
       const ms = Math.max(1, Date.now() - started);
       this.addStep('读取失败：' + target, 'open_url', target, 'read', 'deny', 'open_failed', err.message, ms);
@@ -316,7 +338,9 @@ class AgentRunner {
       let finalText = '';
       for (let round = 0; round < maxRounds; round += 1) {
         task.current_round = round + 1;
-        const msg = await chatCompletion(settings, messages, TOOLS);
+        this.throwIfCancelled();
+        const msg = await chatCompletion(settings, messages, TOOLS, 90000, this.cancelSignal);
+        this.throwIfCancelled();
         const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
         if (!toolCalls.length) {
           finalText = String(msg.content || '').trim();
@@ -324,6 +348,7 @@ class AgentRunner {
         }
         messages.push({ role: 'assistant', content: msg.content || '', tool_calls: toolCalls });
         for (const call of toolCalls) {
+          this.throwIfCancelled();
           const fn = call.function || {};
           let args = {};
           try {
@@ -332,7 +357,7 @@ class AgentRunner {
             args = {};
           }
           const result = await this.executeTool(String(fn.name || ''), args);
-          messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 12000) });
+          messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result).slice(0, 6000) });
         }
         if (msg.content && round === maxRounds - 1) finalText = String(msg.content);
       }
@@ -340,7 +365,9 @@ class AgentRunner {
         const closer = await chatCompletion(
           settings,
           messages.concat([{ role: 'user', content: '请基于以上工具结果，按要求输出最终 JSON 结论（第一行单行 JSON），不要再调用工具。' }]),
-          null
+          null,
+          90000,
+          this.cancelSignal
         );
         finalText = String(closer.content || '').trim();
       }
@@ -353,14 +380,30 @@ class AgentRunner {
         task.finished_at = nowIso();
       }
     } catch (err) {
-      task.status = 'error';
-      task.error = err.message || String(err);
-      task.conclusion = {
-        headline: '任务执行失败',
-        bullets: [task.error.slice(0, 300), '请检查设置中的 API Base URL、API Key 与 Model，并确认网络可访问该模型接口。'],
-        confidence: 0
-      };
-      this.addStep('执行失败', 'plan', '—', 'read', 'deny', 'internal_error', task.error.slice(0, 240), 1);
+      const cancelled = (this.cancelSignal && this.cancelSignal.aborted) || (err && err.code === 'CANCELLED');
+      if (cancelled) {
+        task.status = 'aborted';
+        task.error = null;
+        task.conclusion = {
+          headline: '任务已取消',
+          bullets: [
+            '你在执行途中取消了任务，未完成的模型调用与工具步骤不会继续。',
+            '已执行的搜索与读取仍保留在轨迹与审计链中；没有产生任何写操作。'
+          ],
+          confidence: 0.99
+        };
+        this.addStep('任务已被用户取消', 'cancel', '—', 'read', 'deny', 'user_cancelled', '用户中止任务，未产生写操作', 1);
+        this.audit('task_cancel', '—', 'read', 'deny', null, 'aborted');
+      } else {
+        task.status = 'error';
+        task.error = err.message || String(err);
+        task.conclusion = {
+          headline: '任务执行失败',
+          bullets: [task.error.slice(0, 300), '请检查设置中的 API Base URL、API Key 与 Model，并确认网络可访问该模型接口。'],
+          confidence: 0
+        };
+        this.addStep('执行失败', 'plan', '—', 'read', 'deny', 'internal_error', task.error.slice(0, 240), 1);
+      }
     } finally {
       task.current_round = 0;
       task.finished_at = task.finished_at || nowIso();

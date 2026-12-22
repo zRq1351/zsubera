@@ -80,3 +80,62 @@ test('manual actions are risk-classified deterministically', () => {
   assert.equal(riskForManualAction({ title: '提交订单', impact: '金额 ¥299' }).risk, 'funds_identity');
   assert.equal(riskForManualAction({ title: '填写联系表单', impact: '发送消息给客服' }).risk, 'write_cross_site');
 });
+
+test('store codec encrypts API key at rest and migrates legacy plaintext', () => {
+  const codec = {
+    available: true,
+    encrypt: (text) => 'enc:' + Buffer.from(String(text), 'utf8').toString('base64'),
+    decrypt: (value) => Buffer.from(String(value).slice(4), 'base64').toString('utf8')
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-codec-'));
+  const store = new Store(dir, codec);
+  store.saveSettings({ apiKey: 'sk-secret' });
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'data.json'), 'utf8'));
+  assert.equal(raw.settings.apiKey, undefined);
+  assert.ok(raw.settings.apiKeyEnc.startsWith('enc:'));
+  assert.equal(store.getSettings().apiKey, 'sk-secret');
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-legacy-'));
+  fs.writeFileSync(path.join(dir2, 'data.json'), JSON.stringify({ settings: { apiKey: 'legacy-key' }, tasks: [], audit: [] }));
+  const legacy = new Store(dir2, codec);
+  const raw2 = JSON.parse(fs.readFileSync(path.join(dir2, 'data.json'), 'utf8'));
+  assert.equal(raw2.settings.apiKey, undefined);
+  assert.equal(legacy.getSettings().apiKey, 'legacy-key');
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir2, { recursive: true, force: true });
+});
+
+test('store clearHistory keeps settings and empties tasks/audit', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-clear-'));
+  const store = new Store(dir);
+  store.saveSettings({ apiKey: 'k' });
+  store.createTask('task');
+  store.appendAudit({ task_id: 't', action_id: 'a', type: 'web_search', target: 'q', risk: 'read', decision: 'allow', result: 'committed' });
+  store.clearHistory();
+  assert.equal(store.listTasks().length, 0);
+  assert.equal(store.data.audit.length, 0);
+  assert.equal(store.getSettings().apiKey, 'k');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('chatCompletion maps cancel signal to CANCELLED error', async () => {
+  const { chatCompletion } = require('../src/agent');
+  const original = global.fetch;
+  global.fetch = (_url, options) => new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    });
+  });
+  try {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(
+      () => chatCompletion({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'm' }, [{ role: 'user', content: 'hi' }], null, 5000, controller.signal),
+      (err) => err.code === 'CANCELLED'
+    );
+  } finally {
+    global.fetch = original;
+  }
+});

@@ -228,6 +228,8 @@ function renderTask(t) {
         <button class="tab-btn ${state.tab === 'overview' ? 'active' : ''}" data-tab="overview" type="button">结论</button>
         <button class="tab-btn ${state.tab === 'trace' ? 'active' : ''}" data-tab="trace" type="button">执行轨迹 <span class="badge">${(t.steps || []).length}</span></button>
         <button class="tab-btn ${state.tab === 'audit' ? 'active' : ''}" data-tab="audit" type="button">审计日志 <span class="badge">${(t.audit || []).length}</span></button>
+        ${t.status === 'running' ? '<button class="tiny-btn" id="cancel-task-btn" type="button" style="margin-left:auto">中止任务</button>' : ''}
+        ${(t.status === 'error' || t.status === 'aborted') ? `<button class="tiny-btn" id="retry-task-btn" data-retry-task="${esc(t.id)}" type="button" style="margin-left:auto">重新运行</button>` : ''}
       </div>
     </div>
     ${body}
@@ -425,6 +427,7 @@ $('#settings-close').addEventListener('click', closeSettings);
 document.querySelectorAll('[data-close-settings]').forEach((el) => el.addEventListener('click', closeSettings));
 $('#settings-form').addEventListener('submit', handleSaveSettings);
 $('#test-provider').addEventListener('click', handleTestProvider);
+$('#clear-data').addEventListener('click', clearHistory);
 $('#set-preset').addEventListener('change', (event) => {
   const preset = PRESETS[event.target.value];
   if (preset) { $('#set-base').value = preset.baseUrl; $('#set-model').value = preset.model; }
@@ -444,7 +447,47 @@ $('#bw-reload').addEventListener('click', () => { const wv = $('#webview'); try 
 $('#bw-form').addEventListener('submit', (event) => { event.preventDefault(); openBrowser($('#bw-url').value); });
 $('#bw-external').addEventListener('click', () => { const url = normalizeClientUrl($('#bw-url').value); if (url && api) api.openExternal(url).catch(() => {}); });
 
+
+async function cancelTask() {
+  const t = activeTask();
+  if (!t || !api) return;
+  try {
+    const updated = await api.cancelTask(t.id);
+    if (updated) upsertTask(updated);
+    render();
+    toast('已请求取消任务，稍后状态会更新');
+  } catch (err) {
+    toast('取消失败：' + cleanErr(err));
+  }
+}
+
+async function clearHistory() {
+  if (!api) return;
+  if (!window.confirm('确定清空本机所有任务与审计记录？模型设置会保留，此操作不可恢复。')) return;
+  try {
+    const st = await api.clearData();
+    state.settings = st.settings || state.settings;
+    state.tasks = [];
+    state.activeId = null;
+    state.tab = 'overview';
+    state.auditCount = 0;
+    state.chainOk = true;
+    closeSettings();
+    render();
+    toast('历史与审计已清空');
+  } catch (err) {
+    toast('清空失败：' + cleanErr(err));
+  }
+}
+
 document.addEventListener('click', (event) => {
+  if (event.target.closest('#cancel-task-btn')) { cancelTask(); return; }
+  const retry = event.target.closest('#retry-task-btn');
+  if (retry) {
+    const old = state.tasks.find((x) => x.id === retry.dataset.retryTask);
+    if (old) submitIntent(old.intent);
+    return;
+  }
   const sample = event.target.closest('[data-sample]');
   if (sample) {
     const item = SAMPLES[Number(sample.dataset.sample)];

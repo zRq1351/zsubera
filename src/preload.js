@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('zsubera', {
   testProvider: (candidate) => ipcRenderer.invoke('provider:test', candidate),
   startTask: (intent) => ipcRenderer.invoke('tasks:start', intent),
   confirmTask: (id, approved) => ipcRenderer.invoke('tasks:confirm', { id, approved }),
+  cancelTask: (taskId) => ipcRenderer.invoke('tasks:cancel', taskId),
+  clearData: () => ipcRenderer.invoke('data:clear'),
   exportAudit: (taskId) => ipcRenderer.invoke('audit:export', taskId),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   appInfo: () => ipcRenderer.invoke('app:info'),

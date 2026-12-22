@@ -72,7 +72,7 @@
       <div><div class="confirm-kicker" style="color:var(--mint)">PROVIDER · 模型配置</div><h2 id="settings-title">连接你的模型</h2></div>
       <button class="icon-close" id="settings-close" type="button" aria-label="关闭设置">✕</button>
     </div>
-    <p class="modal-desc">不绑定供应商：任意 OpenAI 兼容的 Chat Completions 接口都可用（DeepSeek、OpenAI、通义、Moonshot、本地 Ollama / LM Studio 等）。配置只保存在本机 userData 目录。</p>
+    <p class="modal-desc">不绑定供应商：任意 OpenAI 兼容的 Chat Completions 接口都可用（DeepSeek、OpenAI、通义、Moonshot、本地 Ollama / LM Studio 等）。配置只保存在本机 userData 目录，API Key 在系统支持时通过安全存储加密保存。</p>
     <form id="settings-form">
       <div class="field"><span>预设</span>
         <select id="set-preset">
@@ -93,6 +93,7 @@
       <div class="modal-actions">
         <button type="button" class="btn ghost" id="test-provider">测试连接</button>
         <button type="submit" class="btn primary">保存设置</button>
+        <button type="button" class="tiny-btn" id="clear-data" title="清空本机任务与审计记录，保留模型设置">清空历史数据</button>
         <span class="muted-note" id="app-version"></span>
       </div>
     </form>

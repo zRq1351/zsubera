@@ -9,7 +9,7 @@ function decodeEntities(text) {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&#x27;/g, "'")
-    .replace(/&nbsp;/g, ' ')
+    .replace(/&nbsp;|&ensp;|&emsp;|&#8194;|&#8195;/g, ' ')
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
 }
 
@@ -68,13 +68,27 @@ async function fetchWithTimeout(url, options = {}, ms = 14000) {
   return res;
 }
 
+async function fetchWithRetry(url, options = {}, ms = 14000) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetchWithTimeout(url, options, ms);
+      if (res.ok || attempt === 1) return res;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  throw lastErr || new Error('请求失败');
+}
+
 async function searchWeb(query, limit = 6) {
   const q = String(query || '').trim();
   if (!q) throw new Error('空的搜索词');
   const headers = { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7' };
   const errors = [];
   try {
-    const res = await fetchWithTimeout('https://www.bing.com/search?q=' + encodeURIComponent(q) + '&setlang=zh-Hans&count=' + limit, { headers });
+    const res = await fetchWithRetry('https://www.bing.com/search?q=' + encodeURIComponent(q) + '&setlang=zh-Hans&count=' + limit, { headers });
     if (res.ok) {
       const items = parseBing(await res.text(), limit);
       if (items.length) return items;
