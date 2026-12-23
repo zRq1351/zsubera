@@ -3,6 +3,3 @@ name = "agent-vault"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-
-[dependencies]
-agent-core = { workspace = true }
