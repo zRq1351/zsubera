@@ -345,11 +345,11 @@ function registerIpc() {
     const clean = String(intent || '').trim();
     if (!clean) throw new Error('请输入你的目标');
     if (clean.length > 600) throw new Error('目标太长，请控制在 600 字以内');
-    const settings = store.getSettings();
-    if (!settings.apiKey) throw new Error('还没有配置模型 API Key，请先打开设置');
     if (!agentd) {
       throw new AgentdUnavailableError('agentd 策略服务不可用，任务已阻止' + (agentdError ? '：' + agentdError : ''));
     }
+    const settings = store.getSettings();
+    if (!settings.apiKey) throw new Error('还没有配置模型 API Key，请先打开设置');
     const task = store.createTask(clean);
     try {
       await agentd.handshake(task.id, task.profile);

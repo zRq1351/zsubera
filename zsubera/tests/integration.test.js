@@ -336,6 +336,7 @@ test('agentd fail-closed: tampered audit file blocks task startup', { skip: !can
     const blocked = await app.evaluate('window.zsubera.getState()');
     assert.equal(blocked.agentd_ok, false);
     assert.match(blocked.agentd_error || '', /audit|chain|agentd|审计/i);
+    await app.evaluate("window.zsubera.saveSettings({ apiKey: '' })");
     await assert.rejects(
       () => app.evaluate("window.zsubera.startTask('审计损坏后不应执行')"),
       (err) => /agentd|审计/i.test(err.message)
