@@ -11,8 +11,9 @@
 - **真实网页**：Bing 搜索（DuckDuckGo 回退）+ 隐藏 Chromium 窗口加载真实页面并提取正文（支持 JS 渲染）；每个任务独立临时会话分区，任务结束清理。
 - **内置网页标签**：顶部「网页」按钮打开内嵌 Chromium 网页面板，支持地址栏、前进/后退/刷新，也可从证据卡「打开原文」直接跳转核对。
 - **结论 + 证据卡 + 执行轨迹**：结论结构化展示；证据卡可点开原文；轨迹记录每次搜索、读取、失败与耗时。
-- **人工确认的写操作**：模型不能声称或执行提交、下单、付款、发送、删除等动作；只能通过 `request_manual_action` 向本地策略层提出建议，由你在确认卡上批准（仅打开目标页面，由你手动完成最后一步）或拒绝。
-- **哈希链审计**：每次搜索、读取、人工确认都追加记录，`prev_hash` 串联、规范化 JSON + SHA-256，首条 64 个 0；可校验、可导出 JSON。
+- **Rust `agentd` 统一授权与审计**：独立 sidecar 进程经 Windows 命名管道提供 JSON-RPC v0.1；所有动作授权、人工确认、终态事件与审计落盘由它统一裁决，审计以 `audit.jsonl` 追加落盘并 `sync_data`；`agentd` 不可用、审计链损坏或落盘失败一律 fail-closed 阻止任务继续。
+- **人工确认的写操作**：模型不能声称或执行提交、下单、付款、发送、删除等动作；只能通过 `request_manual_action` 向 `agentd` 提出建议，由你在确认卡上批准（仅打开目标页面，由你手动完成最后一步）或拒绝。
+- **哈希链审计**：`hash = SHA-256(canonicalJson(record without hash))`，`prev_hash` 串联上一条，首条 64 个 0；可校验、可导出 JSON。
 - **密钥保护与数据治理**：API Key 通过 Electron `safeStorage`（Windows 上为 DPAPI）加密落盘；内置「清空历史数据」只清任务与审计、保留模型设置。
 - **开源**：MIT 协议，代码全部在本仓库，无遥测、无广告、无账号系统。
 - **纸感编辑风界面**：暖纸底色、墨黑文字、衬线标题、朱红印章式标识；无深色霓虹、渐变、发光与英文小标签，界面文案为中文。
@@ -28,15 +29,21 @@
 | 0.2.0 | 首个完整开源版本：真实网页检索与读取、OpenAI 兼容模型 tool calling、人工确认、哈希链审计、内置网页面板、MIT / README / CI / Windows 便携版。 |
 | 0.2.1 | 任务取消与重试、API Key `safeStorage` 加密、搜索重试与实体解码、清空历史、程序图标、NSIS 安装器与 CI 上传。 |
 | 0.2.2 | 界面重做为纸感编辑风（CSS 全量重写、文案去模板感、浅色主题）；修复任务结束广播被隐藏窗口关闭阻塞、导致确认卡不自动出现的问题。 |
+| 0.3.0 | 接入 Rust `agentd` sidecar，统一动作授权、确认与文件落盘审计（fail-closed）；修复重启后加密 API Key 被清空的问题；新增真实管道客户端测试、异常场景测试与 Electron 最小集成测试；发布包内置 `resources/agentd.exe`。 |
 
 ## 快速开始
 
-环境：Windows 10/11 x64（macOS / Linux 同样可运行）、Node.js 20+、可访问所选模型 API 的网络。
+环境：Windows 10/11 x64（`agentd` 命名管道当前仅支持 Windows）、Node.js 20+、可访问所选模型 API 的网络。
+
+策略与审计 sidecar 需要先构建一次 release 二进制（打包时会自动带入 `resources/agentd.exe`）：
 
 ```bash
+cd ../agentd && cargo build --release && cd ../zsubera
 npm install
 npm start
 ```
+
+若 `agentd.exe` 缺失或启动失败，应用会显示策略服务不可用，并拒绝执行任何任务（fail-closed）。亦可用 `ZSUBERA_AGENTD_BIN` 指定自定义二进制路径。
 
 构建 Windows 安装器（NSIS，当前用户安装，自动创建开始菜单与桌面快捷方式）：
 
@@ -89,17 +96,20 @@ ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder
 
 ```
 src/
-  main.js       Electron 主进程：窗口、IPC、模型配置、任务调度、确认裁决、审计导出
-  preload.js    安全桥：contextBridge 暴露最小 zsubera API（contextIsolation + sandbox）
-  agent.js      Agent 循环：系统提示、OpenAI 兼容 Chat Completions + tool calling、结论解析、写操作风险分类
-  web.js        web_search（Bing 解析 + DuckDuckGo 回退）与 TaskBrowser（隐藏 Chromium 读取正文）
-  store.js      本地 JSON 持久化、任务/审计数据模型、规范化 JSON + SHA-256 哈希链
-  ui/           产品界面（index.html / app.css / app.js），无前端构建步骤
-tests/          node:test 单元测试与离线端到端假模型端点
+  main.js         Electron 主进程：窗口、IPC、agentd 生命周期、任务调度、确认同步、审计导出
+  agentd-client.js 命名管道 JSON-RPC v0.1 客户端、动作 schema 映射、fail-closed 错误类型
+  preload.js      安全桥：contextBridge 暴露最小 zsubera API（contextIsolation + sandbox）
+  agent.js        Agent 循环：OpenAI 兼容 Chat Completions + tool calling、结论解析、经 agentd 裁决与同步审计
+  web.js          web_search（Bing 解析 + DuckDuckGo 回退）与 TaskBrowser（隐藏 Chromium 读取正文）
+  store.js        本地 JSON 持久化、严格写盘、审计链校验与同步
+  ui/             产品界面（index.html / app.css / app.js），无前端构建步骤
+../agentd/        Rust 策略/审计 sidecar（详见仓库根 README）
+tests/            node:test 单元测试、真实 agentd 管道测试、异常场景测试、Electron 集成测试
 ```
 
 - **模型只负责规划与建议**：工具调用限定为 `web_search`、`open_url`、`request_manual_action`，模型没有任何直接写入磁盘或执行系统命令的能力。
-- **写操作由本地策略裁决**：`request_manual_action` 不执行页面操作，只生成待确认项；风险档位由本地规则独立计算，模型无法把写操作伪装成只读。
+- **写操作由 `agentd` 策略裁决**：动作先映射为 v0.1 schema（`call_api` / `navigate` / `click`），由 `agentd` 独立计算风险档位与 `allow` / `confirm` / `deny`；`request_manual_action` 不执行页面操作，模型无法把写操作伪装成只读。
+- **fail-closed 审计**：`agentd` 以 `audit.jsonl` 追加落盘并 `sync_data`；Electron 每次授权/确认后同步权威链。审计写失败、`agentd` 崩溃、管道断开或链损坏立即阻止任务继续。
 - **网页读取隔离**：搜索与打开使用每个任务独立的临时 `partition`；内置浏览面板使用单独的持久分区，用户可自行清理应用数据。
 - **哈希链审计**：`hash = SHA-256(canonicalJson(record without hash))`，`prev_hash` 串联上一条，首条为 64 个 `0`。
 
@@ -107,6 +117,7 @@ tests/          node:test 单元测试与离线端到端假模型端点
 
 - API Key 通过 Electron `safeStorage` 加密后写入 `userData/data.json` 的 `apiKeyEnc` 字段（Windows 上由 DPAPI 保护；旧版明文 Key 首次启动自动迁移）；任务与审计为本地 JSON，不上传、无遥测。共享机器仍建议使用受限 Key，或用环境变量 `ZSUBERA_DATA_DIR` 指定独立数据目录。
 - 当前版本**不自动执行**写操作（点击、填写、提交、下单、发送、删除）：批准后只打开目标页面，由用户本人完成最后一步。这避免提示注入直接触发不可逆操作，也意味着它不是网页自动化 RPA。
+- 审计落盘失败会阻止任务继续：任务标记为 `audit_error` 并提示「审计落盘失败，任务已阻止」，不会继续调用模型或工具。清空历史时会归档旧 `audit.jsonl` 并重启 `agentd`，而不是删除或截断链。
 - 搜索依赖 Bing / DuckDuckGo 的公开 HTML 结果，可能因网络环境、验证码或页面改版失败；失败会显示在轨迹中。需要登录、强反爬或纯客户端渲染的页面可能读取不全。
 - 当前 NSIS 安装器与便携版均未做代码签名，Windows SmartScreen 可能提示未知发布者；正式分发前请配置签名证书。
 - 结论质量取决于所选模型与公开网页，请用证据卡核对关键事实。
@@ -114,14 +125,16 @@ tests/          node:test 单元测试与离线端到端假模型端点
 ## 开发与测试
 
 ```bash
-npm test
+npm test              # 核心单测 + 真实 agentd 管道测试 + 异常场景测试
+npm run test:integration   # 启动 Electron + agentd 的最小集成测试（启动/配置/任务/确认/审计导出）
 node tests/fake-provider.js   # 可选：离线端到端联调，Base URL 填 http://127.0.0.1:8790/v1
 ```
 
-CI 见 `.github/workflows/build.yml`：Windows 上运行 `npm test`、`npm run pack` 与 `npm run dist`，并上传便携目录与 NSIS 安装器产物。
+CI 见 `.github/workflows/build.yml`：Windows 上运行 `npm test`、`npm run pack` 与 `npm run dist`，并上传便携目录与 NSIS 安装器产物。打包前需先执行 `cargo build --release` 生成 `../agentd/target/release/agentd.exe`。
 
 ## 路线图
 
+- **M0 未完成前不推进 M1 原生浏览器侧栏**（`//chrome/browser/agent/` 与 `chrome://agent`）；`agentd` 已先接入 Electron，作为 M1 可直接复用的策略/审计底座。
 - 受控的可见网页写操作工具（逐次确认、试运行预览与回滚）。
 - 代码签名发行与自动更新通道。
 - 更多搜索源与句子级证据定位。

@@ -16,6 +16,17 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build agentd policy/audit sidecar
+        run: |
+          if (-not (Test-Path "Cargo.toml")) {
+            throw "Missing agentd workspace: checkout the full workspace root containing agentd and zsubera."
+          }
+          cargo build --release
+          if (-not (Test-Path "target/release/agentd.exe")) {
+            throw "agentd.exe was not produced."
+          }
+        working-directory: ../agentd
       - run: npm ci
       - run: npm test
       - run: npm run pack

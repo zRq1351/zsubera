@@ -1,7 +1,8 @@
 'use strict';
 
 const { searchWeb, normalizeUrl } = require('./web');
-const { sha256Json, nowIso } = require('./store');
+const { nowIso } = require('./store');
+const { buildAction, parseAmount, AuditWriteError } = require('./agentd-client');
 
 const SYSTEM_PROMPT = [
   '你是 Zsubera，一个意图优先的 AI 浏览器代理，运行在桌面端。',
@@ -163,14 +164,64 @@ function riskForManualAction(args) {
 }
 
 class AgentRunner {
-  constructor({ store, task, settings, browser, emit, cancelSignal = null }) {
+  constructor({ store, task, settings, browser, agentd, emit, cancelSignal = null }) {
     this.store = store;
     this.task = task;
     this.settings = settings;
     this.browser = browser;
+    this.agentd = agentd;
     this.emit = emit;
     this.cancelSignal = cancelSignal;
     this.manualCounter = 0;
+  }
+
+  /** All authorization and audit writes go through agentd; failure stops the task. */
+  async syncAudit() {
+    if (!this.agentd) throw new AuditWriteError('agentd 未就绪，审计已阻止任务继续');
+    let records;
+    try {
+      records = await this.agentd.auditQuery(this.task.id);
+    } catch (err) {
+      throw new AuditWriteError('审计落盘失败，任务已阻止：' + err.message);
+    }
+    try {
+      this.store.syncAuditRecords(this.task.id, records);
+    } catch (err) {
+      throw new AuditWriteError('审计落盘失败，任务已阻止：' + err.message);
+    }
+  }
+
+  async recordTerminalEvent(event, reason) {
+    if (!this.agentd) return;
+    const result = await this.agentd.taskEvent(this.task.id, event, reason);
+    if (!result || result.recorded !== true) {
+      throw new AuditWriteError('审计落盘失败，任务已阻止：' + ((result && result.reason) || 'audit_write_failed'));
+    }
+    await this.syncAudit();
+  }
+
+  async authorize(tool, args, extra = {}) {
+    if (!this.agentd) throw new AuditWriteError('agentd 未就绪，任务已阻止');
+    const action = buildAction({
+      tool,
+      args,
+      stepSeq: this.task.steps.length + 1,
+      ...extra
+    });
+    let decision;
+    try {
+      decision = await this.agentd.authorize(this.task.id, action);
+    } catch (err) {
+      throw new AuditWriteError('策略服务不可用或审计落盘失败，任务已阻止：' + err.message);
+    }
+    if (!decision || !decision.decision) {
+      throw new AuditWriteError('策略服务返回无效决策，任务已阻止');
+    }
+    await this.syncAudit();
+    if (decision.decision === 'deny' && decision.reason === 'audit_write_failed') {
+      throw new AuditWriteError('审计落盘失败，任务已阻止');
+    }
+    return { ...decision, action };
   }
 
   throwIfCancelled() {
@@ -212,20 +263,13 @@ class AgentRunner {
     if (this.task.evidence.length > 10) this.task.evidence.splice(0, this.task.evidence.length - 10);
   }
 
-  audit(type, target, risk, decision, consent, result) {
+  async recordFailure(reason) {
     try {
-      this.store.appendAudit({
-        task_id: this.task.id,
-        action_id: 'act-' + String(this.task.steps.length).padStart(4, '0'),
-        type,
-        target,
-        risk,
-        decision,
-        consent: consent || null,
-        result
-      });
+      await this.recordTerminalEvent('error', reason);
     } catch (err) {
-      console.error('[agent] audit append failed:', err.message);
+      throw err instanceof AuditWriteError
+        ? err
+        : new AuditWriteError('审计落盘失败，任务已阻止：' + err.message);
     }
   }
 
@@ -239,11 +283,16 @@ class AgentRunner {
     const query = String(args.query || '').trim();
     if (!query) return { error: '缺少 query' };
     const started = Date.now();
+    const auth = await this.authorize('web_search', { query });
+    if (auth.decision === 'deny') {
+      this.addStep('搜索被策略拒绝：' + query, 'web_search', query, 'read', 'deny', auth.reason, '策略层拒绝该动作', 1);
+      this.emitTask();
+      return { error: '搜索被策略拒绝：' + auth.reason };
+    }
     try {
       const items = await searchWeb(query, 6);
       const ms = Math.max(1, Date.now() - started);
       this.addStep('搜索：' + query, 'web_search', query, 'read', 'allow', 'ok', `返回 ${items.length} 条结果`, ms);
-      this.audit('web_search', query, 'read', 'allow', null, 'committed');
       items.slice(0, 3).forEach((item, index) => {
         this.addEvidence('搜索结果', item.title, item.url, item.snippet || item.title, '第 ' + (index + 1) + ' 条结果');
       });
@@ -251,10 +300,11 @@ class AgentRunner {
       return { query, results: items };
     } catch (err) {
       const ms = Math.max(1, Date.now() - started);
-      this.addStep('搜索失败：' + query, 'web_search', query, 'read', 'deny', 'search_failed', err.message, ms);
-      this.audit('web_search', query, 'read', 'deny', null, 'failed');
+      const msg = String(err.message || err);
+      this.addStep('搜索失败：' + query, 'web_search', query, 'read', 'deny', 'search_failed', msg, ms);
+      await this.recordFailure('search_failed: ' + msg.slice(0, 120));
       this.emitTask();
-      return { error: err.message };
+      return { error: msg };
     }
   }
 
@@ -265,20 +315,26 @@ class AgentRunner {
     let target = url;
     try {
       target = normalizeUrl(url);
+      const auth = await this.authorize('open_url', { url: target });
+      if (auth.decision === 'deny') {
+        this.addStep('打开网页被策略拒绝：' + target, 'open_url', target, 'read', 'deny', auth.reason, '策略层拒绝该动作', 1);
+        this.emitTask();
+        return { error: '打开网页被策略拒绝：' + auth.reason };
+      }
       const page = await this.browser.open(target);
       const ms = Math.max(1, Date.now() - started);
       const quote = (page.description || page.text || '').slice(0, 220);
       this.addStep('读取网页：' + page.title, 'open_url', page.url, 'read', 'allow', 'ok', `${page.text.length} 字符 · ${page.url}`, ms);
-      this.audit('open_url', page.url, 'read', 'allow', null, 'committed');
       this.addEvidence('网页原文', page.title, page.url, quote, '已读取页面正文');
       this.emitTask();
       return { title: page.title, url: page.url, description: page.description, text: page.text.slice(0, 6000) };
     } catch (err) {
       const ms = Math.max(1, Date.now() - started);
-      this.addStep('读取失败：' + target, 'open_url', target, 'read', 'deny', 'open_failed', err.message, ms);
-      this.audit('open_url', target, 'read', 'deny', null, 'failed');
+      const msg = String(err.message || err);
+      this.addStep('读取失败：' + target, 'open_url', target, 'read', 'deny', 'open_failed', msg, ms);
+      await this.recordFailure('open_failed: ' + msg.slice(0, 120));
       this.emitTask();
-      return { error: '打开页面失败：' + err.message };
+      return { error: '打开页面失败：' + msg };
     }
   }
   async toolManualAction(args) {
@@ -295,19 +351,36 @@ class AgentRunner {
     }
     const riskInfo = riskForManualAction({ title, summary, impact });
     this.manualCounter += 1;
-    const pid = 'cf-' + Date.now().toString(36) + '-' + this.manualCounter;
     const fields = ['动作：' + title, summary];
     if (impact) fields.push('影响：' + impact);
     if (url) fields.push('页面：' + url);
+    const amount = riskInfo.risk === 'funds_identity' ? parseAmount(impact || summary) : null;
+    const auth = await this.authorize('request_manual_action', { title, summary, url, impact }, {
+      riskInfo,
+      fields,
+      amount,
+      currency: amount ? 'CNY' : null
+    });
     const action = {
-      id: 'act-' + String(this.task.steps.length + 1).padStart(4, '0'),
+      ...auth.action,
       type: 'manual_action',
-      risk: riskInfo.risk,
       target: url || '—',
-      summary,
-      expected_effect: impact || summary,
-      preview: { fields }
+      preview: { ...(auth.action.preview || { fields }) }
     };
+    if (auth.decision === 'deny') {
+      const detail = auth.reason === 'schema_invalid'
+        ? '动作缺少可解析的预览字段或金额，策略层已按 fail-closed 拒绝'
+        : '策略层拒绝该动作：' + auth.reason;
+      this.addStep('动作被策略拒绝：' + title, 'manual_action', url || '—', riskInfo.risk, 'deny', auth.reason, detail, 2);
+      this.emitTask();
+      return { error: detail, reason: auth.reason };
+    }
+    if (auth.decision !== 'confirm') {
+      this.addStep('策略直接允许但未自动执行：' + title, 'manual_action', url || '—', riskInfo.risk, 'allow', auth.reason, '程序不自动执行写操作', 2);
+      this.emitTask();
+      return { status: 'policy_allowed_no_auto_execution', note: '策略允许，但写操作仍需用户在页面完成' };
+    }
+    const pid = String(auth.preview_id || ('cf-' + Date.now().toString(36) + '-' + this.manualCounter));
     this.task.pending = {
       confirmation_id: pid,
       preview_id: pid,
@@ -315,19 +388,20 @@ class AgentRunner {
       title,
       url: url || null,
       created_at: Date.now(),
-      expires_in_ms: 120000
+      expires_in_ms: Number(auth.expires_in_ms || 120000)
     };
-    this.addStep('请求人工确认：' + title, 'manual_action', url || '—', riskInfo.risk, 'confirm', riskInfo.reason, impact || summary, 2);
+    this.addStep('请求人工确认：' + title, 'manual_action', url || '—', riskInfo.risk, 'confirm', auth.reason, impact || summary, 2);
     this.emitTask();
     return {
       status: 'awaiting_user_confirmation',
       confirmation_id: pid,
-      note: '已交给策略层等待用户确认。程序不会自动执行写操作；不要向用户声称已经执行。'
+      note: '已交给 agentd 策略层等待用户确认。程序不会自动执行写操作；不要向用户声称已经执行。'
     };
   }
   async run() {
     const { store, task, settings, browser } = this;
     try {
+      await this.syncAudit();
       this.addStep('理解意图并规划步骤', 'plan', '—', 'read', 'allow', '-', '准备调用模型与真实网页工具', 2);
       this.emitTask();
       const messages = [
@@ -381,7 +455,20 @@ class AgentRunner {
       }
     } catch (err) {
       const cancelled = (this.cancelSignal && this.cancelSignal.aborted) || (err && err.code === 'CANCELLED');
-      if (cancelled) {
+      const auditBlocked = err && err.code === 'AUDIT_WRITE_FAILED';
+      try {
+        if (auditBlocked) {
+          task.audit_error = true;
+        } else if (cancelled) {
+          await this.recordTerminalEvent('cancel', 'user_cancelled');
+        } else {
+          await this.recordTerminalEvent('error', String(err.message || err).slice(0, 160));
+        }
+      } catch (auditErr) {
+        task.audit_error = true;
+        err = auditErr;
+      }
+      if (cancelled && !task.audit_error) {
         task.status = 'aborted';
         task.error = null;
         task.conclusion = {
@@ -393,22 +480,39 @@ class AgentRunner {
           confidence: 0.99
         };
         this.addStep('任务已被用户取消', 'cancel', '—', 'read', 'deny', 'user_cancelled', '用户中止任务，未产生写操作', 1);
-        this.audit('task_cancel', '—', 'read', 'deny', null, 'aborted');
       } else {
         task.status = 'error';
         task.error = err.message || String(err);
-        task.conclusion = {
-          headline: '任务执行失败',
-          bullets: [task.error.slice(0, 300), '请检查设置中的 API Base URL、API Key 与 Model，并确认网络可访问该模型接口。'],
-          confidence: 0
-        };
-        this.addStep('执行失败', 'plan', '—', 'read', 'deny', 'internal_error', task.error.slice(0, 240), 1);
+        task.conclusion = task.audit_error
+          ? {
+              headline: '审计落盘失败，任务已阻止',
+              bullets: ['策略服务或本地审计写入失败，任务未继续执行任何动作。', task.error.slice(0, 300)],
+              confidence: 0
+            }
+          : {
+              headline: '任务执行失败',
+              bullets: [task.error.slice(0, 300), '请检查设置中的 API Base URL、API Key 与 Model，并确认网络可访问该模型接口。'],
+              confidence: 0
+            };
+        this.addStep(task.audit_error ? '审计落盘失败，任务已阻止' : '执行失败', 'plan', '—', 'read', 'deny', task.audit_error ? 'audit_write_failed' : 'internal_error', task.error.slice(0, 240), 1);
       }
+      if (task.audit_error) throw err;
     } finally {
       task.current_round = 0;
       task.finished_at = task.finished_at || nowIso();
       task.profile_destroyed = true;
-      store.save();
+      try {
+        store.save();
+      } catch (err) {
+        task.audit_error = true;
+        task.status = 'error';
+        task.error = '审计落盘失败，任务已阻止：' + err.message;
+        task.conclusion = {
+          headline: '审计落盘失败，任务已阻止',
+          bullets: [task.error.slice(0, 300)],
+          confidence: 0
+        };
+      }
       this.emitTask();
       try {
         await Promise.race([

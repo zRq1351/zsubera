@@ -43,15 +43,20 @@ class Store {
     this.data = { settings: { ...DEFAULT_SETTINGS }, tasks: [], audit: [] };
     fs.mkdirSync(dataDir, { recursive: true });
     this.load();
-    if (this.codec && Object.prototype.hasOwnProperty.call(this.data.settings, 'apiKey')) {
+    if (this.codec && this.hasLegacyPlaintextKey) {
       this.saveSettings({ apiKey: this.data.settings.apiKey || '' });
     }
   }
 
   load() {
+    this.hasLegacyPlaintextKey = false;
     try {
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.data.settings = { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) };
+      const rawSettings = parsed.settings || {};
+      this.data.settings = { ...DEFAULT_SETTINGS, ...rawSettings };
+      this.hasLegacyPlaintextKey =
+        Object.prototype.hasOwnProperty.call(rawSettings, 'apiKey') &&
+        !Object.prototype.hasOwnProperty.call(rawSettings, 'apiKeyEnc');
       this.data.tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
       this.data.audit = Array.isArray(parsed.audit) ? parsed.audit : [];
     } catch (err) {
@@ -67,15 +72,15 @@ class Store {
     }
   }
 
+  /**
+   * Strict durable write: any failure propagates so callers can stop the task
+   * instead of continuing with an unpersisted audit chain (fail-closed).
+   */
   save() {
-    try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      const tmp = this.file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-      fs.renameSync(tmp, this.file);
-    } catch (err) {
-      console.error('[store] save failed:', err.message);
-    }
+    fs.mkdirSync(this.dir, { recursive: true });
+    const tmp = this.file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+    fs.renameSync(tmp, this.file);
   }
 
   getSettings() {
@@ -176,7 +181,12 @@ class Store {
     if (entry.consent) record.consent = entry.consent;
     record.hash = sha256Json(record);
     audit.push(record);
-    this.save();
+    try {
+      this.save();
+    } catch (err) {
+      audit.pop();
+      throw err;
+    }
     return record;
   }
 
@@ -202,6 +212,34 @@ class Store {
 
   auditFor(taskId) {
     return this.data.audit.filter((r) => r.task_id === taskId);
+  }
+
+  /** Replace one task's audit records with the authoritative agentd chain. */
+  syncAuditRecords(taskId, records) {
+    const normalized = Array.isArray(records) ? records.map((r) => ({ ...r })) : [];
+    const rest = this.data.audit.filter((r) => r.task_id !== taskId);
+    const merged = [...rest, ...normalized].sort((a, b) => a.seq - b.seq);
+    const previous = this.data.audit;
+    this.data.audit = merged;
+    if (!this.verifyChain()) {
+      this.data.audit = previous;
+      throw new Error('AUDIT_WRITE_FAILED: agentd 审计链与本地状态不一致');
+    }
+    this.save();
+    return merged;
+  }
+
+  auditPayload(taskId, version = '0.2.2') {
+    const task = this.getTask(String(taskId || ''));
+    return {
+      product: 'Zsubera',
+      version,
+      task_id: String(taskId || ''),
+      intent: task ? task.intent : '',
+      exported_at: nowIso(),
+      chain_ok: this.verifyChain(),
+      records: this.auditFor(String(taskId || ''))
+    };
   }
 }
 

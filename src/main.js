@@ -3,13 +3,16 @@
 const path = require('path');
 const fs = require('fs');
 const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, nativeTheme } = require('electron');
-const { Store, sha256Json, nowIso } = require('./store');
+const { Store, nowIso } = require('./store');
 const { TaskBrowser } = require('./web');
 const { AgentRunner, chatCompletion } = require('./agent');
+const { AgentdClient, AgentdUnavailableError, AuditWriteError } = require('./agentd-client');
 
 let mainWindow = null;
 let store = null;
 let dataDir = null;
+let agentd = null;
+let agentdError = null;
 const running = new Set();
 const activeTasks = new Map();
 
@@ -96,6 +99,54 @@ function validateSettings(input) {
   }
   return next;
 }
+function archiveAgentdAudit(reason) {
+  const dir = path.join(dataDir, 'agentd');
+  const file = path.join(dir, 'audit.jsonl');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(file)) {
+      fs.renameSync(file, path.join(dir, 'audit-archived-' + Date.now().toString(36) + '-' + reason + '.jsonl'));
+    }
+  } catch (err) {
+    throw new AuditWriteError('归档审计日志失败：' + err.message);
+  }
+}
+
+async function initAgentd() {
+  agentdError = null;
+  const dir = path.join(dataDir, 'agentd');
+  const file = path.join(dir, 'audit.jsonl');
+  if (store.data.audit.length && !fs.existsSync(file)) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'legacy-audit-' + Date.now().toString(36) + '.json'),
+        JSON.stringify({ archived_at: nowIso(), reason: 'agentd-upgrade', records: store.data.audit }, null, 2),
+        'utf8'
+      );
+      store.data.audit = [];
+      store.save();
+    } catch (err) {
+      agentdError = '旧审计链归档失败：' + err.message;
+      return;
+    }
+  }
+  if (agentd) agentd.close();
+  try {
+    agentd = await AgentdClient.start({ dataDir });
+  } catch (err) {
+    agentd = null;
+    agentdError = err.message || String(err);
+    console.error('[agentd] startup failed:', agentdError);
+  }
+}
+
+async function syncAgentdAudit(taskId) {
+  if (!agentd) throw new AuditWriteError('agentd 未就绪，审计落盘失败');
+  const records = await agentd.auditQuery(taskId);
+  store.syncAuditRecords(taskId, records);
+}
+
 function publicState() {
   return {
     settings: store.getSettings(),
@@ -103,19 +154,19 @@ function publicState() {
     chain_ok: store.verifyChain(),
     audit_count: store.data.audit.length,
     data_dir: dataDir,
-    key_protected: !!(store.codec && store.codec.available)
+    key_protected: !!(store.codec && store.codec.available),
+    agentd_ok: !!agentd,
+    agentd_error: agentdError
   };
 }
 
-function resolveConfirmation(taskId, approved) {
+async function resolveConfirmation(taskId, approved) {
   const task = store.getTask(taskId);
   if (!task) throw new Error('任务不存在或已过期');
   const pending = task.pending;
   if (!pending) throw new Error('该任务没有待确认的操作');
   const action = pending.action;
-  const previewHash = sha256Json(action.preview);
-  task.pending = null;
-  const expired = Date.now() - Number(pending.created_at || 0) > Number(pending.expires_in_ms || 120000);
+  const confirmationId = pending.confirmation_id || pending.preview_id;
   const addStep = (title, decision, reason, detail) => {
     task.steps.push({
       seq: task.steps.length + 1,
@@ -129,20 +180,39 @@ function resolveConfirmation(taskId, approved) {
       ms: 2
     });
   };
-  const audit = (decision, consent, result) => {
-    store.appendAudit({
-      task_id: task.id,
-      action_id: action.id,
-      type: action.type,
-      target: action.target,
-      risk: action.risk,
-      decision,
-      consent: consent || null,
-      result
-    });
+  const failClosed = (message) => {
+    task.pending = null;
+    task.audit_error = true;
+    task.status = 'error';
+    task.error = message;
+    task.conclusion = {
+      headline: '审计落盘失败，任务已阻止',
+      bullets: ['批准/拒绝未能写入 agentd 审计链，没有执行任何动作。', message.slice(0, 300)],
+      confidence: 0
+    };
+    if (!task.finished_at) task.finished_at = nowIso();
+    task.profile_destroyed = true;
+    try { store.save(); } catch (err) {}
+    broadcast(store.publicTask(task));
+    throw new AuditWriteError(message);
   };
+  if (!agentd) {
+    failClosed('agentd 策略服务不可用，确认已阻止');
+  }
+  let decision;
+  try {
+    decision = await agentd.resolveConfirmation(taskId, confirmationId, approved);
+    await syncAgentdAudit(taskId);
+  } catch (err) {
+    failClosed('审计落盘失败，确认已阻止：' + err.message);
+  }
+  task.pending = null;
+  const expired = decision.decision === 'deny' && decision.reason === 'confirmation_expired';
+  const userRejected = decision.decision === 'deny' && decision.reason === 'user_rejected';
+  if (decision.decision === 'deny' && !expired && !userRejected) {
+    failClosed('策略层拒绝确认：' + decision.reason);
+  }
   if (expired) {
-    audit('deny', null, 'aborted');
     addStep('确认已过期', 'deny', 'confirmation_expired', '预览超过 120 秒，未执行任何操作');
     task.conclusion = {
       headline: '确认已过期，动作已取消',
@@ -150,25 +220,21 @@ function resolveConfirmation(taskId, approved) {
       confidence: 0.99
     };
     task.status = 'aborted';
-  } else if (!approved) {
-    const consent = { by: 'user', at: nowIso(), preview_hash: previewHash };
-    audit('deny', consent, 'rejected');
+  } else if (userRejected) {
     addStep('人工确认：拒绝执行', 'deny', 'user_rejected', '用户拒绝，未执行写操作');
     task.conclusion = {
       headline: '已中止：未执行该操作',
-      bullets: ['你拒绝了「' + pending.title + '」。', '拒绝结果已写入审计链；没有任何写操作发生。'],
+      bullets: ['你拒绝了「' + pending.title + '」。', '拒绝结果已写入 agentd 审计链；没有任何写操作发生。'],
       confidence: 0.99
     };
     task.status = 'aborted';
   } else {
-    const consent = { by: 'user', at: nowIso(), preview_hash: previewHash };
-    audit('allow', consent, 'committed');
     addStep('人工确认：批准，为你打开目标页面', 'allow', 'ok', '仅打开页面由你完成最后一步，模型不会自动提交');
     task.open_url = pending.url || null;
     task.conclusion = {
       headline: '已确认：已为你打开目标页面',
       bullets: [
-        '批准记录已带预览哈希写入审计链。',
+        '批准记录已带预览哈希写入 agentd 审计链。',
         '出于安全，模型不会自动执行提交或付款；请在页面中由你本人完成最后一步。'
       ],
       confidence: 0.97
@@ -177,7 +243,11 @@ function resolveConfirmation(taskId, approved) {
   }
   if (!task.finished_at) task.finished_at = nowIso();
   task.profile_destroyed = true;
-  store.save();
+  try {
+    store.save();
+  } catch (err) {
+    failClosed('审计落盘失败，确认已阻止：' + err.message);
+  }
   broadcast(store.publicTask(task));
   return store.publicTask(task);
 }
@@ -195,6 +265,7 @@ async function startTask(taskId) {
       task,
       settings,
       browser,
+      agentd,
       cancelSignal: controller.signal,
       emit: (pub) => {
         broadcast(typeof pub === 'string' ? store.publicTask(task) : pub);
@@ -202,7 +273,13 @@ async function startTask(taskId) {
     });
     await runner.run();
   } catch (err) {
-    if (controller.signal.aborted) {
+    if (err && err.code === 'AUDIT_WRITE_FAILED') {
+      task.status = 'error';
+      task.audit_error = true;
+      if (!task.conclusion) {
+        task.conclusion = { headline: '审计落盘失败，任务已阻止', bullets: [String(err.message || err).slice(0, 300)], confidence: 0 };
+      }
+    } else if (controller.signal.aborted) {
       task.status = 'aborted';
       task.conclusion = { headline: '任务已取消', bullets: ['任务已中止，未完成的步骤不会继续。'], confidence: 0.99 };
     } else {
@@ -240,13 +317,29 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('tasks:start', (_event, intent) => {
+  ipcMain.handle('tasks:start', async (_event, intent) => {
     const clean = String(intent || '').trim();
     if (!clean) throw new Error('请输入你的目标');
     if (clean.length > 600) throw new Error('目标太长，请控制在 600 字以内');
     const settings = store.getSettings();
     if (!settings.apiKey) throw new Error('还没有配置模型 API Key，请先打开设置');
+    if (!agentd) {
+      throw new AgentdUnavailableError('agentd 策略服务不可用，任务已阻止' + (agentdError ? '：' + agentdError : ''));
+    }
     const task = store.createTask(clean);
+    try {
+      await agentd.handshake(task.id, task.profile);
+    } catch (err) {
+      task.status = 'error';
+      task.audit_error = true;
+      task.error = 'agentd 会话建立失败，任务已阻止：' + err.message;
+      task.conclusion = { headline: '审计落盘失败，任务已阻止', bullets: [task.error], confidence: 0 };
+      task.finished_at = nowIso();
+      task.profile_destroyed = true;
+      store.save();
+      broadcast(store.publicTask(task));
+      throw new AuditWriteError(task.error);
+    }
     const pub = store.publicTask(task);
     running.add(task.id);
     broadcast(pub);
@@ -254,7 +347,7 @@ function registerIpc() {
     return pub;
   });
 
-  ipcMain.handle('tasks:cancel', (_event, taskId) => {
+  ipcMain.handle('tasks:cancel', async (_event, taskId) => {
     const id = String(taskId || '');
     const entry = activeTasks.get(id);
     if (entry) {
@@ -266,11 +359,22 @@ function registerIpc() {
       } catch (err) {}
     }
     const task = store.getTask(id);
+    if (task && agentd) {
+      try {
+        await agentd.taskEvent(id, 'cancel', 'user_cancelled');
+        await syncAgentdAudit(id);
+      } catch (err) {
+        console.error('[tasks] cancel audit failed:', err.message);
+      }
+    }
     return task ? store.publicTask(task) : null;
   });
 
-  ipcMain.handle('data:clear', () => {
+  ipcMain.handle('data:clear', async () => {
+    if (agentd) { agentd.close(); agentd = null; }
+    archiveAgentdAudit('clear');
     store.clearHistory();
+    await initAgentd();
     broadcast(null);
     return publicState();
   });
@@ -288,17 +392,15 @@ function registerIpc() {
       filters: [{ name: 'JSON', extensions: ['json'] }]
     });
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
-    const payload = {
-      product: 'Zsubera',
-      version: app.getVersion(),
-      task_id: task.id,
-      intent: task.intent,
-      exported_at: nowIso(),
-      chain_ok: store.verifyChain(),
-      records: store.auditFor(task.id)
-    };
+    const payload = store.auditPayload(task.id, app.getVersion());
     fs.writeFileSync(result.filePath, JSON.stringify(payload, null, 2), 'utf8');
     return { ok: true, path: result.filePath };
+  });
+
+  ipcMain.handle('audit:exportData', (_event, taskId) => {
+    const task = store.getTask(String(taskId || ''));
+    if (!task) throw new Error('任务不存在');
+    return store.auditPayload(task.id, app.getVersion());
   });
 
   ipcMain.handle('app:openExternal', async (_event, url) => {
@@ -314,21 +416,28 @@ function registerIpc() {
     electron: process.versions.electron,
     chromium: process.versions.chrome,
     node: process.versions.node,
+    agentd_protocol: '0.1',
+    agentd_ok: !!agentd,
     license: 'MIT'
   }));
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   try { app.setAppUserModelId('com.zsubera.browser'); } catch (err) {}
   try { nativeTheme.themeSource = 'light'; } catch (err) {}
   dataDir = process.env.ZSUBERA_DATA_DIR || app.getPath('userData');
   const codec = buildCodec();
   store = new Store(dataDir, codec);
+  await initAgentd();
   registerIpc();
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on('before-quit', () => {
+  if (agentd) { agentd.close(); agentd = null; }
 });
 
 app.on('window-all-closed', () => {

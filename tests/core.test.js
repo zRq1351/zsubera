@@ -101,6 +101,13 @@ test('store codec encrypts API key at rest and migrates legacy plaintext', () =>
   const raw2 = JSON.parse(fs.readFileSync(path.join(dir2, 'data.json'), 'utf8'));
   assert.equal(raw2.settings.apiKey, undefined);
   assert.equal(legacy.getSettings().apiKey, 'legacy-key');
+
+  // Reopening an encrypted store must preserve apiKeyEnc, not clear it.
+  const reopened = new Store(dir, codec);
+  assert.equal(reopened.getSettings().apiKey, 'sk-secret');
+  const rawAgain = JSON.parse(fs.readFileSync(path.join(dir, 'data.json'), 'utf8'));
+  assert.ok(rawAgain.settings.apiKeyEnc.startsWith('enc:'));
+
   fs.rmSync(dir, { recursive: true, force: true });
   fs.rmSync(dir2, { recursive: true, force: true });
 });

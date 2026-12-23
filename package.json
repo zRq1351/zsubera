@@ -1,16 +1,17 @@
 {
   "name": "zsubera",
   "productName": "Zsubera",
-  "version": "0.2.2",
-  "description": "Zsubera - an open-source intent-first AI browser for the desktop.",
+  "version": "0.3.0",
+  "description": "Zsubera - an open-source intent-first AI browser with a Rust policy/audit sidecar.",
   "main": "src/main.js",
   "license": "MIT",
   "author": "Zsubera contributors",
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node --test tests/core.test.js",
-    "pack": "electron-packager . Zsubera --platform=win32 --arch=x64 --out=release --overwrite --asar --prune=true --icon=assets/icon.ico",
+    "test": "node --test tests/core.test.js tests/agentd-client.test.js tests/failure.test.js",
+    "test:integration": "node --test tests/integration.test.js",
+    "pack": "electron-packager . Zsubera --platform=win32 --arch=x64 --out=release --overwrite --asar --prune=true --icon=assets/icon.ico --extra-resource=../agentd/target/release/agentd.exe",
     "dist": "electron-builder --win nsis --x64 --publish never",
     "dist:dir": "electron-builder --win dir --x64 --publish never"
   },
@@ -31,6 +32,12 @@
       "assets/**/*",
       "package.json",
       "LICENSE"
+    ],
+    "extraResources": [
+      {
+        "from": "../agentd/target/release/agentd.exe",
+        "to": "agentd.exe"
+      }
     ],
     "asar": true,
     "win": {

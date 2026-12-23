@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('zsubera', {
   cancelTask: (taskId) => ipcRenderer.invoke('tasks:cancel', taskId),
   clearData: () => ipcRenderer.invoke('data:clear'),
   exportAudit: (taskId) => ipcRenderer.invoke('audit:export', taskId),
+  exportAuditData: (taskId) => ipcRenderer.invoke('audit:exportData', taskId),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   appInfo: () => ipcRenderer.invoke('app:info'),
   onTaskUpdate: (callback) => {

@@ -126,6 +126,16 @@ const EXTRACT_SCRIPT = `(() => {
   };
 })()`;
 
+function normalizePageData(data, fallbackUrl) {
+  const source = data && typeof data === 'object' ? data : {};
+  return {
+    title: String(source.title || fallbackUrl),
+    url: String(source.url || fallbackUrl),
+    description: String(source.description || ''),
+    text: String(source.text || '')
+  };
+}
+
 class TaskBrowser {
   constructor(taskId) {
     const safe = String(taskId).replace(/[^a-zA-Z0-9-]/g, '');
@@ -166,12 +176,7 @@ class TaskBrowser {
     await Promise.race([loading, timeout]);
     await new Promise((resolve) => setTimeout(resolve, 700));
     const data = await win.webContents.executeJavaScript(EXTRACT_SCRIPT, true);
-    return {
-      title: String(data.title || target),
-      url: String(data.url || target),
-      description: String(data.description || ''),
-      text: String(data.text || '')
-    };
+    return normalizePageData(data, target);
   }
 
   async close() {
@@ -187,4 +192,4 @@ class TaskBrowser {
   }
 }
 
-module.exports = { searchWeb, parseBing, parseDuckDuckGo, normalizeUrl, TaskBrowser, stripTags, decodeEntities };
+module.exports = { searchWeb, parseBing, parseDuckDuckGo, normalizeUrl, TaskBrowser, stripTags, decodeEntities, normalizePageData };
