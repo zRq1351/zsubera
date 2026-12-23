@@ -25,12 +25,21 @@ npm install
 npm start
 ```
 
-打包为可分发桌面程序（Windows 便携目录）：
+构建 Windows 安装器（NSIS，当前用户安装，自动创建开始菜单与桌面快捷方式）：
+
+```bash
+npm run dist
+# 产物：dist/Zsubera-Setup-<version>.exe（未配置证书时为未签名构建）
+```
+
+构建免安装便携目录：
 
 ```bash
 npm run pack
 # 产物：release/Zsubera-win32-x64/Zsubera.exe
 ```
+
+签名：设置环境变量 `CSC_LINK`（.pfx 路径）与 `CSC_KEY_PASSWORD` 后重新执行 `npm run dist`，electron-builder 会自动签名 exe 与安装器；没有证书时跳过签名。
 
 如果你所在环境设置了 `ELECTRON_RUN_AS_NODE=1`，请先清除该环境变量再启动桌面程序。
 
@@ -79,6 +88,7 @@ tests/          node:test 单元测试与离线端到端假模型端点
 - API Key 通过 Electron `safeStorage` 加密后写入 `userData/data.json` 的 `apiKeyEnc` 字段（Windows 上由 DPAPI 保护；旧版明文 Key 首次启动自动迁移）；任务与审计为本地 JSON，不上传、无遥测。共享机器仍建议使用受限 Key，或用环境变量 `ZSUBERA_DATA_DIR` 指定独立数据目录。
 - 当前版本**不自动执行**写操作（点击、填写、提交、下单、发送、删除）：批准后只打开目标页面，由用户本人完成最后一步。这避免提示注入直接触发不可逆操作，也意味着它不是网页自动化 RPA。
 - 搜索依赖 Bing / DuckDuckGo 的公开 HTML 结果，可能因网络环境、验证码或页面改版失败；失败会显示在轨迹中。需要登录、强反爬或纯客户端渲染的页面可能读取不全。
+- 当前 NSIS 安装器与便携版均未做代码签名，Windows SmartScreen 可能提示未知发布者；正式分发前请配置签名证书。
 - 结论质量取决于所选模型与公开网页，请用证据卡核对关键事实。
 
 ## 开发与测试
@@ -88,15 +98,14 @@ npm test
 node tests/fake-provider.js   # 可选：离线端到端联调，Base URL 填 http://127.0.0.1:8790/v1
 ```
 
-CI 见 `.github/workflows/build.yml`：Windows 上运行 `npm test` 与 `npm run pack` 并上传便携构建产物。
+CI 见 `.github/workflows/build.yml`：Windows 上运行 `npm test`、`npm run pack` 与 `npm run dist`，并上传便携目录与 NSIS 安装器产物。
 
 ## 路线图
 
 - 受控的可见网页写操作工具（逐次确认、试运行预览与回滚）。
-- Windows NSIS 安装包、代码签名与自动更新。
-- 自动更新与代码签名发行渠道。
+- 代码签名发行与自动更新通道。
 - 更多搜索源与句子级证据定位。
-- 任务取消、重试与导入/导出。
+- 任务导入/导出与批量管理。
 
 ## 贡献与许可
 
