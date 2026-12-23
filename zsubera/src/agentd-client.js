@@ -42,6 +42,17 @@ function resolveAgentdBinary() {
   return null;
 }
 
+function resolvePolicyFile() {
+  const override = process.env.ZSUBERA_POLICY_FILE;
+  if (override) return override;
+  if (process.resourcesPath) {
+    const packaged = path.join(process.resourcesPath, 'policy.toml');
+    if (fs.existsSync(packaged)) return packaged;
+  }
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  return path.join(repoRoot, 'policy.toml');
+}
+
 function parseAmount(text) {
   const source = String(text || '');
   const patterns = [
@@ -101,13 +112,15 @@ function buildAction({ tool, args = {}, stepSeq = 1, riskInfo = null, fields = [
 }
 
 class AgentdClient {
-  constructor({ socket, child, pipe, token, auditFile, binary }) {
+  constructor({ socket, child, pipe, token, auditFile, binary, onUnexpectedClose = null }) {
     this.socket = socket;
     this.child = child;
     this.pipe = pipe;
     this.token = token;
     this.auditFile = auditFile;
     this.binary = binary;
+    this.onUnexpectedClose = onUnexpectedClose;
+    this.notifiedClose = false;
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = '';
@@ -116,19 +129,34 @@ class AgentdClient {
 
     socket.setEncoding('utf8');
     socket.on('data', (chunk) => this._onData(chunk));
-    socket.on('close', () => this._failAll(new AgentdUnavailableError('agentd 管道已断开')));
-    socket.on('error', (err) => this._failAll(new AgentdUnavailableError('agentd 管道错误：' + err.message)));
+    socket.on('close', () => {
+      this._failAll(new AgentdUnavailableError('agentd 管道已断开'));
+      this._notifyUnexpectedClose('agentd 管道已断开');
+    });
+    socket.on('error', (err) => {
+      this._failAll(new AgentdUnavailableError('agentd 管道错误：' + err.message));
+      this._notifyUnexpectedClose('agentd 管道错误：' + err.message);
+    });
     if (child && child.stderr) {
       child.stderr.on('data', (chunk) => {
         this.stderr = (this.stderr + String(chunk)).slice(-2000);
       });
     }
     if (child) {
-      child.on('exit', (code) => this._failAll(new AgentdUnavailableError('agentd 进程退出（code=' + code + '）')));
+      child.on('exit', (code) => {
+        this._failAll(new AgentdUnavailableError('agentd 进程退出（code=' + code + '）'));
+        this._notifyUnexpectedClose('agentd 进程意外退出（code=' + code + '）');
+      });
     }
   }
 
-  static async start({ dataDir, binary = null, policyFile = null, connectTimeoutMs = 5000 }) {
+  _notifyUnexpectedClose(reason) {
+    if (this.closed || this.notifiedClose) return;
+    this.notifiedClose = true;
+    if (typeof this.onUnexpectedClose === 'function') this.onUnexpectedClose(reason);
+  }
+
+  static async start({ dataDir, binary = null, policyFile = null, connectTimeoutMs = 5000, onUnexpectedClose = null }) {
     const exe = binary || resolveAgentdBinary();
     if (!exe) {
       throw new AgentdUnavailableError('未找到 agentd 策略服务二进制，任务已阻止');
@@ -167,7 +195,7 @@ class AgentdClient {
       const detail = spawnError ? spawnError.message : stderr.trim() || (childExited !== null ? 'exit=' + childExited : 'timeout');
       throw new AgentdUnavailableError('无法启动 agentd 策略服务：' + detail);
     }
-    const client = new AgentdClient({ socket, child, pipe, token, auditFile, binary: exe });
+    const client = new AgentdClient({ socket, child, pipe, token, auditFile, binary: exe, onUnexpectedClose });
     try {
       const health = await client.request('health.ping', {}, 3000);
       if (!health || health.status !== 'ok') throw new Error('health.ping 未返回 ok');
@@ -282,6 +310,7 @@ module.exports = {
   AgentdUnavailableError,
   AuditWriteError,
   resolveAgentdBinary,
+  resolvePolicyFile,
   buildAction,
   parseAmount,
   PROTOCOL_VERSION

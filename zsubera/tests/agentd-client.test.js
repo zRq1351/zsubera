@@ -9,6 +9,7 @@ const {
   AgentdClient,
   AgentdUnavailableError,
   resolveAgentdBinary,
+  resolvePolicyFile,
   buildAction,
   parseAmount,
   PROTOCOL_VERSION
@@ -122,6 +123,84 @@ test('agentd refuses to start when existing audit chain is tampered', { skip: !c
     fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('committed', 'rejected'));
     await assert.rejects(() => AgentdClient.start({ dataDir: dir, binary }), (err) => err instanceof AgentdUnavailableError);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agentd startup fails closed on invalid binary or missing formal policy', { skip: !canRun }, async () => {
+  const dir = tempDir();
+  try {
+    const badBinary = process.platform === 'win32' ? 'C:\\Windows\\System32\\cmd.exe' : '/bin/false';
+    await assert.rejects(
+      () => AgentdClient.start({ dataDir: dir, binary: badBinary, connectTimeoutMs: 2000 }),
+      (err) => err instanceof AgentdUnavailableError
+    );
+    await assert.rejects(
+      () => AgentdClient.start({ dataDir: dir, binary, policyFile: path.join(dir, 'no-such-policy.toml') }),
+      (err) => err instanceof AgentdUnavailableError
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sidecar crash notifies owner and blocks authorization', { skip: !canRun }, async () => {
+  const dir = tempDir();
+  let closeReason = null;
+  const client = await AgentdClient.start({
+    dataDir: dir,
+    binary,
+    onUnexpectedClose: (reason) => { closeReason = reason; }
+  });
+  try {
+    await client.handshake('task-crash', 'prof-crash');
+    client.child.kill();
+    const deadline = Date.now() + 4000;
+    while (!closeReason && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.match(closeReason || '', /意外退出|断开|错误/);
+    await assert.rejects(
+      () => client.authorize('task-crash', buildAction({ tool: 'web_search', args: { query: 'q' }, stepSeq: 1 })),
+      (err) => err instanceof AgentdUnavailableError
+    );
+  } finally {
+    client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('formal policy.toml 500 CNY limit is enforced by agentd', { skip: !canRun }, async () => {
+  const policyFile = resolvePolicyFile();
+  assert.ok(fs.existsSync(policyFile), 'formal policy.toml must exist at workspace root');
+  assert.match(fs.readFileSync(policyFile, 'utf8'), /max_single_amount_cny\s*=\s*500/);
+  const dir = tempDir();
+  const client = await AgentdClient.start({ dataDir: dir, binary, policyFile });
+  try {
+    await client.handshake('task-policy', 'prof-policy');
+    const over = await client.authorize('task-policy', buildAction({
+      tool: 'request_manual_action',
+      args: { title: '支付订单', summary: '付款 800 元', impact: '金额 ¥800' },
+      stepSeq: 1,
+      riskInfo: { risk: 'funds_identity' },
+      fields: ['动作：支付订单', '影响：金额 ¥800'],
+      amount: 800,
+      currency: 'CNY'
+    }));
+    assert.equal(over.decision, 'deny');
+    assert.equal(over.reason, 'amount_exceeds_limit');
+    const within = await client.authorize('task-policy', buildAction({
+      tool: 'request_manual_action',
+      args: { title: '支付订单', summary: '付款 400 元', impact: '金额 ¥400' },
+      stepSeq: 2,
+      riskInfo: { risk: 'funds_identity' },
+      fields: ['动作：支付订单', '影响：金额 ¥400'],
+      amount: 400,
+      currency: 'CNY'
+    }));
+    assert.equal(within.decision, 'confirm');
+  } finally {
+    client.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>为什么浏览器需要策略层</title>
+  <meta name="description" content="AI 浏览器不只是聊天框：读可以静默，写必须先预览再确认，最后用哈希链留下可验证的证据。">
+  <link rel="stylesheet" href="/sites/site.css">
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "Article", "headline": "浏览器真正需要保护的是「写动作」", "description": "为什么 AI 浏览器必须有一层本地策略层：只读静默、写操作先预览、确认后审计入链。", "keyPoints": ["只读动作可以静默放行：代价低、可回滚，确认应该留给真正改变外部状态的步骤。", "写操作必须先出预览再执行：把将提交的字段、金额与影响范围变成一张可读的变更卡。", "模型只提出建议动作，放行与审计由本地确定性代码完成；哈希链让事后举证成为可能。"]}</script>
+</head>
+<body>
+  <header class="site-head">
+    <a class="brand" href="/sites/docs/">Zsubera Docs <span>示例文档</span></a>
+    <span class="head-note">演示文章 · 读写分离 · 策略优先</span>
+  </header>
+  <article class="doc-wrap">
+    <p class="kicker">AGENT BROWSER · 架构随笔</p>
+    <h1>为什么浏览器需要策略层</h1>
+    <p class="doc-meta">示例文档 · 约 2 分钟读完 · 主题：读写分离与可审计</p>
+    <p>过去浏览器只负责把页面画出来；当 Agent 代替人点击之后，权限与举证就成了浏览器的核心能力。聊天框只是界面，真正决定信任的，是界面之下那一层策略。</p>
+    <p>纯模型判断无法承担放行责任：模型会幻觉，也会被页面里的提示注入带偏。策略层用确定性规则把动作分成 read、write_same_site、write_cross_site 与 funds_identity 四档，越接近资金与身份，确认越严格。</p>
+    <div class="doc-quote">只读动作可以静默放行，因为代价低、可回滚；写操作必须先出预览，把要提交的字段、金额与影响范围摊开给人看一眼。</div>
+    <h2>确认之前，什么都不发生</h2>
+    <p>凡是改变外部状态的动作，都先由策略层生成预览并等待人工确认；确认前不落地任何写操作。未确认的写请求拿不到执行通道，被拒绝的动作直接中止并留痕。</p>
+    <h2>确认之后，留下证据</h2>
+    <p>确认之后，审计记录带有用户身份、时间与预览哈希，并以上一条哈希串联，首条固定为 64 个 0。任何一条被改动，链条校验都会失败，事后举证不再依赖“相信我们”。</p>
+    <p>结论：引擎是买来的，信任是自己做的。一个面向未来的浏览器，应该把确认留给真正改变世界的动作，把其余时间还给人。</p>
+    <p class="site-foot">这是用于演示 Zsubera Agent Browser 的本地示例文档；页面包含结构化 Article 数据（headline、keyPoints），供 Agent 读取并提炼要点。</p>
+  </article>
+</body>
+</html>

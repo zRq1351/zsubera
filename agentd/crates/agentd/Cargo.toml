@@ -1,0 +1,23 @@
+[package]
+name = "agentd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "agentd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentd"
+path = "src/main.rs"
+
+[dependencies]
+agent-core = { workspace = true }
+agent-policy = { workspace = true }
+agent-audit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-browser.local/schema/rpc.schema.json",
+  "title": "Agent browser IPC JSON-RPC 2.0 envelope (protocol 0.1, Appendix A.1/A.2)",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/response" }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id", "method"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["integer", "string"] },
+        "method": {
+          "enum": [
+            "session.start", "health.ping", "action.authorize",
+            "confirmation.resolve", "preview.get", "audit.query", "task.event"
+          ]
+        },
+        "params": { "type": "object" }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jsonrpc", "id"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["integer", "string", "null"] },
+        "result": {},
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "integer" },
+            "message": { "type": "string" }
+          }
+        }
+      },
+      "oneOf": [
+        { "required": ["result"], "not": { "required": ["error"] } },
+        { "required": ["error"], "not": { "required": ["result"] } }
+      ]
+    },
+    "session_start_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "profile_id", "protocol_version", "token"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "profile_id": { "type": "string", "minLength": 1 },
+        "protocol_version": { "const": "0.1" },
+        "token": { "type": "string", "minLength": 1 }
+      }
+    },
+    "action_authorize_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "action"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "action": { "$ref": "action.schema.json" }
+      }
+    },
+    "confirmation_resolve_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["confirmation_id", "approved"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "confirmation_id": { "type": "string", "minLength": 1 },
+        "approved": { "type": "boolean" }
+      }
+    },
+    "preview_get_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preview_id"],
+      "properties": { "preview_id": { "type": "string", "minLength": 1 } }
+    },
+    "audit_query_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "cursor": { "type": "string" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+      }
+    },
+    "task_event_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "event"],
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "event": { "enum": ["cancel", "error"] },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

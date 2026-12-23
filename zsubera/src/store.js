@@ -190,11 +190,11 @@ class Store {
     return record;
   }
 
-  verifyChain() {
+  verifyChainRecords(records) {
     let prev = ZERO_HASH;
     let lastSeq = 0;
-    for (const rec of this.data.audit) {
-      if (rec.prev_hash !== prev) return false;
+    for (const rec of records) {
+      if (!rec || rec.prev_hash !== prev) return false;
       if (rec.seq !== lastSeq + 1) return false;
       const body = { ...rec };
       delete body.hash;
@@ -203,6 +203,41 @@ class Store {
       lastSeq = rec.seq;
     }
     return true;
+  }
+
+  verifyChain() {
+    return this.verifyChainRecords(this.data.audit);
+  }
+
+  /**
+   * Rebuild the synchronized display copy (data.json.audit) from agentd's
+   * authoritative audit.jsonl. Fail closed if the authoritative chain is broken.
+   */
+  reconcileAuditFromAuthoritative(auditFile) {
+    let records;
+    try {
+      const text = fs.readFileSync(auditFile, 'utf8').trim();
+      records = text ? text.split(/\r?\n/).map((line) => JSON.parse(line)) : [];
+    } catch (err) {
+      throw new Error('权威审计链不可读：' + err.message);
+    }
+    if (!this.verifyChainRecords(records)) {
+      throw new Error('权威审计链损坏，已阻止任务继续');
+    }
+    const same = records.length === this.data.audit.length &&
+      records.every((rec, i) => rec.hash === this.data.audit[i].hash);
+    if (same) {
+      return { recovered: false, authoritative: records.length, local: this.data.audit.length };
+    }
+    const previous = this.data.audit;
+    this.data.audit = records;
+    try {
+      this.save();
+    } catch (err) {
+      this.data.audit = previous;
+      throw err;
+    }
+    return { recovered: true, authoritative: records.length, local: previous.length };
   }
 
   publicTask(task) {

@@ -12,32 +12,88 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify workspace root layout
+        shell: pwsh
+        run: |
+          $required = @(
+            'policy.toml',
+            'agentd/Cargo.toml',
+            'agentd/Cargo.lock',
+            'zsubera/package.json',
+            'zsubera/package-lock.json',
+            '.github/workflows/build.yml'
+          )
+          foreach ($p in $required) {
+            if (-not (Test-Path $p)) { throw "Missing required root path: $p" }
+          }
+          if (Test-Path 'zsubera/.github') {
+            throw 'Stale nested zsubera/.github found; workflows must live at the workspace root.'
+          }
+          if (Test-Path 'product/policy.toml') {
+            throw 'Stale product/policy.toml found; policy.toml at the workspace root is the single source.'
+          }
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: zsubera/package-lock.json
+
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build agentd policy/audit sidecar
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agentd
+
+      - name: Test Rust agentd workspace
+        working-directory: agentd
+        run: cargo test --locked
+
+      - name: Build Rust agentd sidecar (release)
+        working-directory: agentd
         run: |
-          if (-not (Test-Path "Cargo.toml")) {
-            throw "Missing agentd workspace: checkout the full workspace root containing agentd and zsubera."
+          cargo build --release --locked
+          if (-not (Test-Path 'target/release/agentd.exe')) {
+            throw 'agentd.exe was not produced.'
           }
-          cargo build --release
-          if (-not (Test-Path "target/release/agentd.exe")) {
-            throw "agentd.exe was not produced."
-          }
-        working-directory: ../agentd
-      - run: npm ci
-      - run: npm test
-      - run: npm run pack
-      - run: npm run dist
+
+      - name: Install Electron dependencies
+        working-directory: zsubera
+        run: npm ci
+
+      - name: Unit and failure tests
+        working-directory: zsubera
+        run: npm test
+
+      - name: Electron + agentd integration tests
+        working-directory: zsubera
+        run: npm run test:integration
+
+      - name: Pack portable app
+        working-directory: zsubera
+        run: |
+          npm run pack
+          $exe = 'release/Zsubera-win32-x64/resources/agentd.exe'
+          if (-not (Test-Path $exe)) { throw "Portable package missing sidecar: $exe" }
+          $policy = 'release/Zsubera-win32-x64/resources/policy.toml'
+          if (-not (Test-Path $policy)) { throw "Portable package missing policy: $policy" }
+
+      - name: Build NSIS installer
+        working-directory: zsubera
+        run: |
+          npm run dist
+          $setup = Get-ChildItem 'dist/Zsubera-Setup-*.exe' -ErrorAction SilentlyContinue
+          if (-not $setup) { throw 'NSIS installer was not produced.' }
+
       - uses: actions/upload-artifact@v4
         with:
           name: Zsubera-win32-x64
-          path: release/Zsubera-win32-x64
+          path: zsubera/release/Zsubera-win32-x64
+
       - uses: actions/upload-artifact@v4
         with:
           name: Zsubera-windows-installer
           path: |
-            dist/Zsubera-Setup-*.exe
-            dist/Zsubera-Setup-*.exe.blockmap
+            zsubera/dist/Zsubera-Setup-*.exe
+            zsubera/dist/Zsubera-Setup-*.exe.blockmap

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-browser.local/schema/action.schema.json",
+  "title": "Action object (protocol 0.1, Appendix A.3)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "type", "risk", "target", "summary"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "type": {
+      "enum": ["navigate", "read_page", "query_ax", "query_dom", "click", "fill", "call_api", "snapshot"]
+    },
+    "risk": {
+      "enum": ["read", "write_same_site", "write_cross_site", "funds_identity"]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tab_id", "frame_id"],
+      "properties": {
+        "tab_id": { "type": "integer", "minimum": 0 },
+        "frame_id": { "type": "string", "minLength": 1 },
+        "ax_node_id": { "type": "string" },
+        "selector": { "type": "string" }
+      }
+    },
+    "summary": { "type": "string", "minLength": 1 },
+    "expected_effect": { "type": "string" },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields"],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "amount": { "type": "number", "exclusiveMinimum": 0 },
+        "currency": { "type": "string", "minLength": 1 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "risk": { "enum": ["write_same_site", "write_cross_site", "funds_identity"] } },
+        "required": ["risk"]
+      },
+      "then": { "required": ["expected_effect", "preview"] }
+    },
+    {
+      "if": {
+        "properties": { "risk": { "const": "funds_identity" } },
+        "required": ["risk"]
+      },
+      "then": {
+        "properties": {
+          "preview": { "required": ["fields", "amount", "currency"] }
+        }
+      }
+    }
+  ]
+}
