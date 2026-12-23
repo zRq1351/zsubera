@@ -1,7 +1,7 @@
 {
   "name": "zsubera",
   "productName": "Zsubera",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zsubera - an open-source intent-first AI browser for the desktop.",
   "main": "src/main.js",
   "license": "MIT",

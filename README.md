@@ -1,6 +1,6 @@
 # Zsubera · 意图优先的开源 AI 浏览器
 
-> 说出目标，剩下的交给它。接入你自己的 OpenAI 兼容模型，让 Agent 在真实 Chromium 里搜索、打开并阅读网页，给出带原文出处的结论；写操作只提建议并交给你确认，全程写入本地哈希审计链。
+> 把想查的事写下来，接入你自己的 OpenAI 兼容模型，让它去翻网页、读原文，给出带出处的结论；写操作只提建议、由你本人确认，全程写入本地哈希审计链。
 
 **License: MIT** · Electron (Chromium) · Node.js 20+ · Windows / macOS / Linux
 
@@ -15,6 +15,19 @@
 - **哈希链审计**：每次搜索、读取、人工确认都追加记录，`prev_hash` 串联、规范化 JSON + SHA-256，首条 64 个 0；可校验、可导出 JSON。
 - **密钥保护与数据治理**：API Key 通过 Electron `safeStorage`（Windows 上为 DPAPI）加密落盘；内置「清空历史数据」只清任务与审计、保留模型设置。
 - **开源**：MIT 协议，代码全部在本仓库，无遥测、无广告、无账号系统。
+- **纸感编辑风界面**：暖纸底色、墨黑文字、衬线标题、朱红印章式标识；无深色霓虹、渐变、发光与英文小标签，界面文案为中文。
+
+## 界面
+
+界面按「可审阅的文档」而非「控制台/仪表盘」排版：左侧任务会话列表、右侧结论与证据卡、确认卡、执行轨迹与审计日志共用一套细边框卡片。主进程强制浅色主题（`nativeTheme.themeSource = 'light'`），窗口背景与页面底色一致，避免系统深色模式造成割裂。无前端构建步骤，`src/ui/` 下三个文件可直接修改后 `npm start` 查看。
+
+## 版本记录
+
+| 版本 | 主要内容 |
+|---|---|
+| 0.2.0 | 首个完整开源版本：真实网页检索与读取、OpenAI 兼容模型 tool calling、人工确认、哈希链审计、内置网页面板、MIT / README / CI / Windows 便携版。 |
+| 0.2.1 | 任务取消与重试、API Key `safeStorage` 加密、搜索重试与实体解码、清空历史、程序图标、NSIS 安装器与 CI 上传。 |
+| 0.2.2 | 界面重做为纸感编辑风（CSS 全量重写、文案去模板感、浅色主题）；修复任务结束广播被隐藏窗口关闭阻塞、导致确认卡不自动出现的问题。 |
 
 ## 快速开始
 
@@ -40,6 +53,13 @@ npm run pack
 ```
 
 签名：设置环境变量 `CSC_LINK`（.pfx 路径）与 `CSC_KEY_PASSWORD` 后重新执行 `npm run dist`，electron-builder 会自动签名 exe 与安装器；没有证书时跳过签名。
+
+国内网络若构建时卡在 Electron 校验文件下载（GitHub 502），可指定镜像：
+
+```bash
+ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/" ELECTRON_CUSTOM_DIR="{{ version }}" \
+ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder-binaries/" npm run dist
+```
 
 如果你所在环境设置了 `ELECTRON_RUN_AS_NODE=1`，请先清除该环境变量再启动桌面程序。
 

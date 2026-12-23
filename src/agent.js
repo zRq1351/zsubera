@@ -408,11 +408,14 @@ class AgentRunner {
       task.current_round = 0;
       task.finished_at = task.finished_at || nowIso();
       task.profile_destroyed = true;
-      try {
-        await browser.close();
-      } catch (err) {}
       store.save();
       this.emitTask();
+      try {
+        await Promise.race([
+          browser.close(),
+          new Promise((resolve) => setTimeout(resolve, 1500))
+        ]);
+      } catch (err) {}
     }
   }
 }

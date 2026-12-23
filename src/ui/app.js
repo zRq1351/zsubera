@@ -15,10 +15,10 @@ const STATUS = {
 };
 
 const SAMPLES = [
-  { num: '01', tag: 'RESEARCH', title: '调研 Rust 与 Go', desc: '对比 2026 年后端开发现状、典型场景与代表公司，给出有来源的结论。', intent: '调研 2026 年 Rust 与 Go 在后端开发中的主要差异、典型使用场景与代表公司，给出 3 条有来源的结论' },
-  { num: '02', tag: 'COMPARE', title: '对比前端框架', desc: 'React、Vue、Svelte 在 2026 年的现状与各自适合的场景。', intent: '对比 React、Vue、Svelte 三个前端框架在 2026 年的现状与各自适合的场景' },
-  { num: '03', tag: 'READ URL', title: '阅读一个网页', desc: '打开 example.com 读取正文，用三句话说明它是什么网站。', intent: '打开 https://example.com 阅读这个页面，并用三句话总结它是什么网站' },
-  { num: '04', tag: 'PRICE', title: '查最新订阅价格', desc: '对比 GitHub Copilot、Cursor、Claude Code 的定位与订阅价格。', intent: '查询 GitHub Copilot、Cursor、Claude Code 在 2026 年的定位差异与订阅价格，给出有来源的对比' }
+  { num: '01', tag: '调研', title: '调研 Rust 与 Go', desc: '对比 2026 年后端开发现状、典型场景与代表公司，给出有来源的结论。', intent: '调研 2026 年 Rust 与 Go 在后端开发中的主要差异、典型使用场景与代表公司，给出 3 条有来源的结论' },
+  { num: '02', tag: '对比', title: '对比前端框架', desc: 'React、Vue、Svelte 在 2026 年的现状与各自适合的场景。', intent: '对比 React、Vue、Svelte 三个前端框架在 2026 年的现状与各自适合的场景' },
+  { num: '03', tag: '阅读', title: '阅读一个网页', desc: '打开 example.com 读取正文，用三句话说明它是什么网站。', intent: '打开 https://example.com 阅读这个页面，并用三句话总结它是什么网站' },
+  { num: '04', tag: '比价', title: '查最新订阅价格', desc: '对比 GitHub Copilot、Cursor、Claude Code 的定位与订阅价格。', intent: '查询 GitHub Copilot、Cursor、Claude Code 在 2026 年的定位差异与订阅价格，给出有来源的对比' }
 ];
 
 const state = { tasks: [], activeId: null, tab: 'overview', busy: false, settings: { baseUrl: '', apiKey: '', model: '', maxRounds: 6, temperature: 0.2 }, chainOk: true, auditCount: 0 };
@@ -43,7 +43,7 @@ function renderTaskList() {
   const list = $('#task-list');
   $('#task-count').textContent = String(state.tasks.length);
   if (!state.tasks.length) {
-    list.innerHTML = '<div class="task-empty">还没有任务会话。说出目标，或点下面推荐任务开始。</div>';
+    list.innerHTML = '<div class="task-empty">还没有任务。写下要查的事，或从下面挑一个开始。</div>';
     return;
   }
   list.innerHTML = state.tasks.map((t) => {
@@ -79,26 +79,26 @@ function renderEmpty() {
     </button>`).join('');
   $('#view').innerHTML = `<section class="hero">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="pulse"></span>INTENT-FIRST AI BROWSER · 开源</div>
-        <h1>说出目标，<br><span class="grad">剩下的交给它。</span></h1>
-        <p class="lede">接入任意 OpenAI 兼容模型，让 Agent 在真实 Chromium 里搜索、打开并阅读网页，给出带原文出处的结论；写操作只提建议并交给你确认，全程写入本地哈希审计链。</p>
+        <div class="eyebrow"><span class="pulse"></span>开源 · 本地优先的意图浏览器</div>
+        <h1>把想查的事写下来，<br><span class="grad">剩下的交给它去读。</span></h1>
+        <p class="lede">Zsubera 是一个本地运行的 AI 浏览器：接入你自己的模型，它会搜索、打开并阅读真实网页，把结论和原文出处放在一起。写操作只提建议，由你确认。</p>
         <div class="chips"><span class="chip"><i></i>真实网页检索与渲染</span><span class="chip"><i></i>每任务临时 Profile</span><span class="chip"><i></i>原生网页标签</span><span class="chip"><i></i>MIT 开源</span></div>
       </div>
-      <aside class="pipeline" aria-label="工作流程">
-        <div class="pipeline-top"><span>Agent loop</span><span>local + yours</span></div>
-        <div class="layer hot"><span class="idx">01</span><b>意图</b><span>你只需说出目标</span><em>intent</em></div>
-        <div class="layer"><span class="idx">02</span><b>模型规划</b><span>调用你的 OpenAI 兼容模型</span><em>tool calls</em></div>
-        <div class="layer hot"><span class="idx">03</span><b>浏览与证据</b><span>真实搜索与 Chromium 读取正文</span><em>search / open_url</em></div>
-        <div class="layer"><span class="idx">04</span><b>策略与审计</b><span>写操作需人工确认 · 哈希链留痕</span><em>policy / audit</em></div>
-        <div class="layer dim"><span class="idx">05</span><b>结论</b><span>答案 + 证据卡 + 可回放轨迹</span><em>answer</em></div>
+      <aside class="pipeline" aria-label="工作方式">
+        <div class="pipeline-top"><span>它会这样工作</span><span>本地 + 你的模型</span></div>
+        <div class="layer hot"><span class="idx">01</span><b>读懂问题</b><span>把目标拆成检索与阅读的步骤</span><em>你的模型</em></div>
+        <div class="layer"><span class="idx">02</span><b>翻网页</b><span>搜索、打开、读原文，而不是凭记忆</span><em>Chromium</em></div>
+        <div class="layer"><span class="idx">03</span><b>留出处</b><span>结论旁边附可点开的证据卡</span><em>可核对</em></div>
+        <div class="layer"><span class="idx">04</span><b>守边界</b><span>写操作只提建议，等你确认；全程记账</span><em>本地策略</em></div>
+        <p class="pipeline-foot">引擎是买来的，信任是自己做的。</p>
       </aside>
     </section>
     <section class="prompts">
-      <div class="section-head"><h2>试试这些真实任务</h2><span>会真实检索网页 · 需要已配置模型</span></div>
+      <div class="section-head"><h2>可以这样用</h2><span>点一下直接运行 · 会真实检索网页</span></div>
       ${banner}
       <div class="prompt-grid">${prompts}</div>
     </section>
-    <p class="fineprint">Zsubera v0.2 · 开源 MIT · 结论依赖所选模型与公开网页，请用证据卡核对关键事实</p>`;
+    <p class="fineprint">开源 MIT · 结论取决于所选模型与公开网页，关键事实请点开原文核对</p>`;
 }
 
 function statusBadge(statusKey) {
@@ -123,7 +123,7 @@ function riskTag(r) {
 function renderRunning(t) {
   const steps = (t.steps || []).slice(-4);
   const list = steps.map((s) => `<div class="run-step"><span class="trace-idx">${String(s.seq).padStart(2, '0')}</span><span>${esc(s.title)}</span><span>${esc(s.ms ?? 0)} ms</span></div>`).join('');
-  return `<section class="card conclusion"><div class="card-kicker"><span>执行中 · Round ${esc(t.current_round || 1)}</span><span class="conf">真实网页</span></div><h2>Agent 正在搜索与阅读网页<span class="dots"></span></h2><div class="run-steps">${list || '<div class="muted-note">正在连接模型并规划步骤…</div>'}</div><p class="muted-note">搜索与打开网页会实时显示在「执行轨迹」；可随时用新任务并行发起别的目标。</p></section>`;
+  return `<section class="card conclusion"><div class="card-kicker"><span>执行中 · 第 ${esc(t.current_round || 1)} 轮</span><span class="conf">真实网页</span></div><h2>正在翻网页、读原文<span class="dots"></span></h2><div class="run-steps">${list || '<div class="muted-note">正在连接模型并规划步骤…</div>'}</div><p class="muted-note">搜索和读取会实时出现在「执行轨迹」里。</p></section>`;
 }
 
 function renderConclusion(t) {
@@ -131,7 +131,7 @@ function renderConclusion(t) {
   if (!c) return '';
   const conf = Math.round((c.confidence ?? 0) * 100);
   return `<section class="card conclusion">
-    <div class="card-kicker"><span>结论 · Conclusion</span><span class="conf">置信度 ${conf}%</span></div>
+    <div class="card-kicker"><span>结论</span><span class="conf">置信度 ${conf}%</span></div>
     <h2>${esc(c.headline)}</h2>
     <ul class="bullets">${(c.bullets || []).map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
   </section>`;
@@ -151,7 +151,7 @@ function renderConfirm(t) {
     return `<div class="preview-item ${isAmount ? 'amount' : ''}">${labelHtml}${esc(val)}</div>`;
   }).join('');
   return `<section class="card confirm-card" id="confirm-card">
-    <div class="confirm-top"><div class="warn-ico">!</div><div><div class="confirm-kicker">等待你的确认 · 写操作被拦在门外</div><h3>${esc(a.summary || '需要你确认的操作')}</h3></div></div>
+    <div class="confirm-top"><div class="warn-ico">!</div><div><div class="confirm-kicker">需要你确认</div><h3>${esc(a.summary || '需要你确认的操作')}</h3></div></div>
     <div class="preview-list">${items}</div>
     <div class="impact">${esc(a.expected_effect || '')}</div>
     <div class="confirm-actions">
@@ -188,7 +188,7 @@ function renderTrace(t) {
       </div>
       <span class="trace-ms">${esc(s.ms ?? 0)} ms</span>
     </li>`).join('')}</ol>` : '<div class="empty-panel" style="margin-top:12px">还没有执行步骤</div>';
-  return `<section class="card trace-card"><div class="card-kicker"><span>执行轨迹 · Trace</span><span class="conf">${steps.length} 步</span></div>${list}</section>`;
+  return `<section class="card trace-card"><div class="card-kicker"><span>执行轨迹</span><span class="conf">${steps.length} 步</span></div>${list}</section>`;
 }
 
 function renderAudit(t) {
@@ -209,7 +209,7 @@ function renderAudit(t) {
     </div>`).join('')}</div>` : '<div class="empty-panel" style="margin-top:12px">本次任务还没有产生审计记录</div>';
   return `<section class="card audit-card">
     <div class="audit-head">
-      <div><div class="card-kicker" style="margin-bottom:4px"><span>审计日志 · Audit</span></div><span class="muted-note">追加式哈希链：prev_hash 串联，首条为 64 个 0；任一条被改动，链校验都会失败。</span></div>
+      <div><div class="card-kicker" style="margin-bottom:4px"><span>审计日志</span></div><span class="muted-note">追加式哈希链：prev_hash 串联，首条为 64 个 0；任一条被改动，链校验都会失败。</span></div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="chain-pill ${ok ? '' : 'bad'}"><i></i>${ok ? '哈希链校验通过' : '哈希链校验失败'} · ${recs.length} 条</span><button class="tiny-btn" id="export-audit" type="button">导出 JSON</button></div>
     </div>${records}
   </section>`;

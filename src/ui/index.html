@@ -3,19 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; script-src 'self'">
-  <title>Zsubera · AI 浏览器</title>
+  <title>Zsubera · 意图浏览器</title>
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <div id="app" class="shell">
   <aside class="sidebar">
     <a class="brand" href="#" id="brand-home" aria-label="Zsubera 首页">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none"><path d="M12 2L21 12L12 22L3 12Z" stroke="#8ff7e8" stroke-width="1.4" fill="rgba(94,234,212,.16)"/><path d="M12 7.2L16.8 12L12 16.8L7.2 12Z" fill="#5eead4"/></svg>
-      </span>
-      <span class="brand-text"><strong>Zsubera</strong><em>AI Browser</em></span>
+      <span class="brand-seal" aria-hidden="true">Z</span>
+      <span class="brand-text"><strong>Zsubera</strong><em>开源意图浏览器</em></span>
     </a>
     <button class="new-task" id="new-task" type="button"><span>＋</span> 新任务</button>
     <div class="side-label"><span>任务会话</span><span class="count" id="task-count">0</span></div>
@@ -27,21 +25,21 @@
       <div class="runtime-row"><i class="dot blue" id="model-dot"></i><span>模型</span><b id="model-text">未配置</b></div>
       <div class="runtime-row"><i class="dot ok"></i><span>任务身份</span><b>临时 Profile</b></div>
     </div>
-    <p class="side-foot">开源 MIT · 意图优先<br>引擎是买来的，信任是自己做的。</p>
+    <p class="side-foot">开源 MIT · 本地优先<br>引擎是买来的，信任是自己做的。</p>
   </aside>
 
   <main class="main">
     <header class="topbar">
       <form id="intent-form" class="intent-bar" autocomplete="off">
-        <svg class="spark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l1.9 5.4L19.3 9l-5.4 1.6L12 16l-1.9-5.4L4.7 9l5.4-1.6L12 2z" fill="currentColor"/><circle cx="18.5" cy="17.5" r="1.6" fill="currentColor" opacity=".75"/></svg>
-        <input id="intent-input" class="intent-input" maxlength="600" placeholder="说出你要做的事，例如：对比 2026 年 Rust 与 Go 在后端开发中的差异，并给出有来源的结论" aria-label="意图输入">
+        <span class="intent-mark" aria-hidden="true">/</span>
+        <input id="intent-input" class="intent-input" maxlength="600" placeholder="写下你要查的事，例如：Rust 和 Go 在后端开发上有什么不同？" aria-label="意图输入">
         <span class="hint" aria-hidden="true">Enter</span>
-        <button id="run-btn" class="run-btn" type="submit">执行
+        <button id="run-btn" class="run-btn" type="submit">开始
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h13M12 5l7 7-7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </form>
       <div class="top-meta-row">
-        <div class="top-meta"><span class="live-dot"></span> 本地运行 <span class="sep">/</span> 真实 Chromium 网页 + OpenAI 兼容模型</div>
+        <div class="top-meta"><span class="live-dot"></span> 本地运行 <span class="sep">/</span> 真实网页与 Chromium <span class="sep">/</span> 你的模型</div>
         <div class="top-actions">
           <button class="top-btn" id="browser-toggle" type="button">网页</button>
           <button class="top-btn" id="settings-btn" type="button">设置</button>
@@ -69,7 +67,7 @@
   <div class="modal-backdrop" data-close-settings></div>
   <section class="modal-card">
     <div class="modal-head">
-      <div><div class="confirm-kicker" style="color:var(--mint)">PROVIDER · 模型配置</div><h2 id="settings-title">连接你的模型</h2></div>
+      <div><div class="confirm-kicker" style="color:var(--accent)">模型配置</div><h2 id="settings-title">连接你的模型</h2></div>
       <button class="icon-close" id="settings-close" type="button" aria-label="关闭设置">✕</button>
     </div>
     <p class="modal-desc">不绑定供应商：任意 OpenAI 兼容的 Chat Completions 接口都可用（DeepSeek、OpenAI、通义、Moonshot、本地 Ollama / LM Studio 等）。配置只保存在本机 userData 目录，API Key 在系统支持时通过安全存储加密保存。</p>

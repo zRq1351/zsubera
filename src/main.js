@@ -2,7 +2,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, nativeTheme } = require('electron');
 const { Store, sha256Json, nowIso } = require('./store');
 const { TaskBrowser } = require('./web');
 const { AgentRunner, chatCompletion } = require('./agent');
@@ -41,8 +41,8 @@ function createWindow() {
     minWidth: 1000,
     minHeight: 680,
     show: false,
-    backgroundColor: '#060b14',
-    title: 'Zsubera — AI 浏览器',
+    backgroundColor: '#f4f0e7',
+    title: 'Zsubera — 意图浏览器',
     icon: path.join(__dirname, '..', 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
@@ -320,6 +320,7 @@ function registerIpc() {
 
 app.whenReady().then(() => {
   try { app.setAppUserModelId('com.zsubera.browser'); } catch (err) {}
+  try { nativeTheme.themeSource = 'light'; } catch (err) {}
   dataDir = process.env.ZSUBERA_DATA_DIR || app.getPath('userData');
   const codec = buildCodec();
   store = new Store(dataDir, codec);
