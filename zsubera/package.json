@@ -1,7 +1,7 @@
 {
   "name": "zsubera",
   "productName": "Zsubera",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zsubera - an open-source intent-first AI browser with a Rust policy/audit sidecar.",
   "main": "src/main.js",
   "license": "MIT",
@@ -9,9 +9,9 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "test": "node --test tests/core.test.js tests/agentd-client.test.js tests/failure.test.js",
+    "test": "node --test tests/core.test.js tests/agentd-client.test.js tests/failure.test.js tests/audit-recovery.test.js",
     "test:integration": "node --test tests/integration.test.js",
-    "pack": "electron-packager . Zsubera --platform=win32 --arch=x64 --out=release --overwrite --asar --prune=true --icon=assets/icon.ico --extra-resource=../agentd/target/release/agentd.exe",
+    "pack": "electron-packager . Zsubera --platform=win32 --arch=x64 --out=release --overwrite --asar --prune=true --icon=assets/icon.ico --extra-resource=../agentd/target/release/agentd.exe --extra-resource=../policy.toml",
     "dist": "electron-builder --win nsis --x64 --publish never",
     "dist:dir": "electron-builder --win dir --x64 --publish never"
   },
@@ -37,6 +37,10 @@
       {
         "from": "../agentd/target/release/agentd.exe",
         "to": "agentd.exe"
+      },
+      {
+        "from": "../policy.toml",
+        "to": "policy.toml"
       }
     ],
     "asar": true,

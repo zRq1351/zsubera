@@ -1,0 +1,22 @@
+# Zsubera formal policy (protocol 0.1).
+# Single authoritative source for both the Rust agentd sidecar and the Electron product.
+# agent-policy::DEFAULT_POLICY_TOML is verified against this file by cargo test.
+
+[protocol]
+version = "0.1"
+
+[policy]
+default = "deny"
+
+[policy.read]
+decision = "allow"
+
+[policy.write_same_site]
+decision = "allow_with_preview"
+
+[policy.write_cross_site]
+decision = "require_human"
+
+[policy.funds_identity]
+decision = "require_human_hard"
+max_single_amount_cny = 500

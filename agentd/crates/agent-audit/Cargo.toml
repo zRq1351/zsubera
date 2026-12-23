@@ -1,0 +1,9 @@
+[package]
+name = "agent-audit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-core = { workspace = true }
+serde_json = { workspace = true }

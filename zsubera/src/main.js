@@ -6,7 +6,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage, native
 const { Store, nowIso } = require('./store');
 const { TaskBrowser } = require('./web');
 const { AgentRunner, chatCompletion } = require('./agent');
-const { AgentdClient, AgentdUnavailableError, AuditWriteError } = require('./agentd-client');
+const { AgentdClient, AgentdUnavailableError, AuditWriteError, resolvePolicyFile } = require('./agentd-client');
 
 let mainWindow = null;
 let store = null;
@@ -133,7 +133,31 @@ async function initAgentd() {
   }
   if (agentd) agentd.close();
   try {
-    agentd = await AgentdClient.start({ dataDir });
+    const policyFile = resolvePolicyFile();
+    if (!fs.existsSync(policyFile)) {
+      throw new AgentdUnavailableError('正式策略文件缺失：' + policyFile);
+    }
+    const client = await AgentdClient.start({
+      dataDir,
+      policyFile,
+      onUnexpectedClose: (reason) => {
+        if (agentd === client) {
+          agentd = null;
+          agentdError = reason;
+          console.error('[agentd] unexpected exit:', reason);
+        }
+      }
+    });
+    try {
+      const reconcile = store.reconcileAuditFromAuthoritative(client.auditFile);
+      if (reconcile.recovered) {
+        console.warn('[agentd] 已从权威审计链恢复同步副本', reconcile);
+      }
+    } catch (err) {
+      client.close();
+      throw err;
+    }
+    agentd = client;
   } catch (err) {
     agentd = null;
     agentdError = err.message || String(err);
@@ -418,6 +442,8 @@ function registerIpc() {
     node: process.versions.node,
     agentd_protocol: '0.1',
     agentd_ok: !!agentd,
+    agentd_pid: agentd && agentd.child ? agentd.child.pid : null,
+    policy_file: resolvePolicyFile(),
     license: 'MIT'
   }));
 }

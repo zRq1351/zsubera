@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-browser.local/schema/policy.schema.json",
+  "title": "Policy configuration (protocol 0.1, Appendix A.6; TOML mirror in policy.toml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "policy"],
+  "properties": {
+    "protocol": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version"],
+      "properties": { "version": { "const": "0.1" } }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default", "read", "write_same_site", "write_cross_site", "funds_identity"],
+      "properties": {
+        "default": { "const": "deny" },
+        "read": { "$ref": "#/$defs/read_rule" },
+        "write_same_site": { "$ref": "#/$defs/same_site_rule" },
+        "write_cross_site": { "$ref": "#/$defs/cross_site_rule" },
+        "funds_identity": { "$ref": "#/$defs/funds_rule" }
+      }
+    }
+  },
+  "$defs": {
+    "read_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": { "decision": { "enum": ["allow", "deny"] } }
+    },
+    "same_site_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": { "decision": { "enum": ["allow_with_preview", "require_human", "deny"] } }
+    },
+    "cross_site_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": { "decision": { "enum": ["require_human", "deny"] } }
+    },
+    "funds_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": {
+        "decision": { "enum": ["require_human_hard", "require_human", "deny"] },
+        "max_single_amount_cny": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

@@ -1,6 +1,16 @@
+# Rust
+agentd/target/
+
+# Node / Electron
 node_modules/
-release/
-dist/
+zsubera/release/
+zsubera/dist/
+zsubera/node_modules/
+
+# Demo runtime state
+product/.profiles/
+
+# Logs and OS artifacts
 *.log
 .DS_Store
 Thumbs.db

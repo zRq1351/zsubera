@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-browser.local/schema/audit.schema.json",
+  "title": "Audit record (protocol 0.1, Appendix A.5)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seq", "task_id", "action_id", "type", "target", "risk", "decision",
+    "result", "prev_hash", "hash", "recorded_at"
+  ],
+  "properties": {
+    "seq": { "type": "integer", "minimum": 1 },
+    "task_id": { "type": "string", "minLength": 1 },
+    "action_id": { "type": "string", "minLength": 1 },
+    "type": { "type": "string", "minLength": 1 },
+    "target": { "type": "string", "minLength": 1 },
+    "risk": { "enum": ["read", "write_same_site", "write_cross_site", "funds_identity"] },
+    "decision": { "enum": ["allow", "deny"] },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["by", "at"],
+      "properties": {
+        "by": { "enum": ["user", "system"] },
+        "at": { "type": "string", "minLength": 1 },
+        "preview_hash": { "type": "string", "minLength": 1 }
+      }
+    },
+    "result": { "enum": ["committed", "rejected", "aborted", "failed"] },
+    "prev_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "recorded_at": { "type": "string", "minLength": 1 }
+  }
+}
