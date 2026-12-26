@@ -1,7 +1,7 @@
 //! Deterministic policy engine (Appendix A.4 / A.6).
 //! Pure functions: no I/O, no network, no model calls.
 
-use agent_core::action::{validate_action, Action, Risk};
+use agent_core::action::{validate_action, Action, Risk, SitePolicy};
 use agent_core::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
@@ -164,6 +164,14 @@ impl PolicyConfig {
             return Decision::deny(err.reason_code());
         }
 
+        // Browser settings deny-list ("禁止写入的站点"): deny any non-read
+        // action outright, before the risk table is consulted (so a write on
+        // such a site is never offered for human confirmation). Read actions
+        // are unaffected.
+        if action.site_policy == Some(SitePolicy::DenyWrite) && action.risk != Risk::Read {
+            return Decision::deny("site_policy_denied");
+        }
+
         match action.risk {
             Risk::Read => match self.policy.read.decision.as_str() {
                 "allow" => Decision::allow("ok"),
@@ -220,6 +228,7 @@ mod tests {
                 amount: Some(2399.0),
                 currency: Some("CNY".into()),
             }),
+            site_policy: None,
         }
     }
 
@@ -238,7 +247,10 @@ mod tests {
         let formal = PolicyConfig::from_toml_str(formal_text).expect("root policy.toml must parse");
         formal.verify().unwrap();
         assert_eq!(cfg(), formal);
-        assert_eq!(formal.policy.funds_identity.max_single_amount_cny, Some(500));
+        assert_eq!(
+            formal.policy.funds_identity.max_single_amount_cny,
+            Some(500)
+        );
     }
 
     #[test]
@@ -309,6 +321,52 @@ mod tests {
     fn write_without_expected_effect_is_schema_invalid() {
         let mut action = base_action("click", Risk::WriteCrossSite);
         action.expected_effect = None;
+        assert_eq!(cfg().evaluate(&action), Decision::deny("schema_invalid"));
+    }
+
+    #[test]
+    fn close_tab_is_cross_site_write_and_requires_human() {
+        let action = base_action("close_tab", Risk::WriteCrossSite);
+        assert_eq!(
+            cfg().evaluate(&action),
+            Decision::confirm("write_cross_site_requires_human")
+        );
+    }
+
+    #[test]
+    fn site_policy_deny_write_denies_same_site_write() {
+        let mut action = base_action("fill", Risk::WriteSameSite);
+        action.site_policy = Some(SitePolicy::DenyWrite);
+        assert_eq!(
+            cfg().evaluate(&action),
+            Decision::deny("site_policy_denied")
+        );
+    }
+
+    #[test]
+    fn site_policy_deny_write_denies_funds_action_too() {
+        let mut action = base_action("click", Risk::FundsIdentity);
+        action.site_policy = Some(SitePolicy::DenyWrite);
+        assert_eq!(
+            cfg().evaluate(&action),
+            Decision::deny("site_policy_denied")
+        );
+    }
+
+    #[test]
+    fn site_policy_deny_write_does_not_affect_reads() {
+        let mut action = base_action("read_page", Risk::Read);
+        action.expected_effect = None;
+        action.preview = None;
+        action.site_policy = Some(SitePolicy::DenyWrite);
+        assert_eq!(cfg().evaluate(&action), Decision::allow("ok"));
+    }
+
+    #[test]
+    fn site_policy_deny_write_still_requires_valid_schema() {
+        let mut action = base_action("fill", Risk::WriteSameSite);
+        action.expected_effect = None;
+        action.site_policy = Some(SitePolicy::DenyWrite);
         assert_eq!(cfg().evaluate(&action), Decision::deny("schema_invalid"));
     }
 

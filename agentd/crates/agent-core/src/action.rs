@@ -22,6 +22,17 @@ impl Risk {
     }
 }
 
+/// Browser-side site policy attached to an action by the browser's settings
+/// view (chrome://agent → 安全策略). It can only tighten the policy.toml risk
+/// table; the policy engine still makes (and audits) the final decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SitePolicy {
+    /// The page or target host is in the user's "禁止写入的站点" list: any
+    /// non-read action is denied outright and never offered for confirmation.
+    DenyWrite,
+}
+
 /// Whitelist of executable action types (Appendix A.3).
 pub const ALLOWED_ACTION_TYPES: &[&str] = &[
     "navigate",
@@ -30,11 +41,14 @@ pub const ALLOWED_ACTION_TYPES: &[&str] = &[
     "query_dom",
     "click",
     "fill",
+    "select_option",
+    "press_key",
+    "close_tab",
     "call_api",
     "snapshot",
 ];
 
-const LOCATOR_ACTION_TYPES: &[&str] = &["query_ax", "query_dom", "click", "fill"];
+const LOCATOR_ACTION_TYPES: &[&str] = &["query_ax", "query_dom", "click", "fill", "select_option"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Target {
@@ -86,6 +100,10 @@ pub struct Action {
     pub expected_effect: Option<String>,
     #[serde(default)]
     pub preview: Option<Preview>,
+    /// Optional browser-side site policy (e.g. `deny_write` when the page or
+    /// target host is in the settings view's "禁止写入的站点" list).
+    #[serde(default)]
+    pub site_policy: Option<SitePolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
