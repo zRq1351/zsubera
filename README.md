@@ -2,7 +2,7 @@
 
 ## 下载与安装（Windows x64 便携版）
 
-- 最新发布包：`release/Zsubera-0.4.0-win64.zip`（约 396 MB，解压后约 921 MB）。
+- 最新发布包：`release/Zsubera-0.4.1-win64.zip`（约 396 MB，解压后约 921 MB）。
 - 解压到任意可写目录，双击 `Zsubera.cmd` 启动（不要直接双击 `chrome.exe`：首次启动脚本会用 `icacls` 为当前目录授予 Chromium 沙箱所需的只读/执行权限，缺失会导致沙箱拒绝启动）。
 - 首次使用：在新标签页意图栏输入任意任务 → 右侧面板自动弹出两步引导（或直接打开 `chrome://agent/`），填写 API 地址 / 模型 / API Key，`保存并测试连接` → `保存并继续` → `我已了解，开始使用`。数据保存在解压目录的 `UserData` 中，可整目录拷贝迁移。
 - 自行构建发布包：先完成 Chromium 与 agentd 构建，再运行 `node scripts/package-release.mjs`（可用 `--skip-zip` 只生成目录）→ `node scripts/package-setup.mjs` → `node scripts/release-check.mjs --package`。版本号见 `VERSION`，完整步骤见 `RELEASING.md`，变更见 `CHANGELOG.md`。
@@ -10,7 +10,7 @@
 ## 验证结果
 
 - 机器汇总：由 `node scripts/eval-summary.mjs` 生成（输出到本地 `docs/eval-summary.md`；`docs/` 是本地项目说明与推进日志，不随仓库分发）。
-- 最终构建（0.4.0 修订版，已恢复浏览器基本功能主菜单 + SPA 点击等待渲染 + 会话条折叠单行/历史抽屉）：fake-LLM **36 个 E2E 套件 / 309 处断言全部 PASS**；真实模型本地 `eval-real.mjs` **7/7 PASS**；真实站点只读 `eval-real-sites.mjs` **3/3 PASS**；真实站点交互 `eval-real-sites-interactive.mjs` **3/3 PASS**（百度搜索、MDN Shadow DOM 搜索、百度结果翻页）。
+- 最终构建（0.4.1，修复上游 402 余额不足提示与测试连接说明）：fake-LLM **37 个 E2E 套件 / 319 处断言全部 PASS**；真实模型本地 `eval-real.mjs` **7/7 PASS**（0.4.0 基线；0.4.1 在 DeepSeek 充值到账后复测真实任务通过）；真实站点只读 `eval-real-sites.mjs` **3/3 PASS**；真实站点交互 `eval-real-sites-interactive.mjs` **3/3 PASS**（百度搜索、MDN Shadow DOM 搜索、百度结果翻页）。
 - 发布包验证：解压后 `Zsubera.cmd` 首次启动成功创建 `UserData`；用解压版 `chrome.exe + agentd.exe + policy.toml` 实跑新标签页意图栏任务，完成结论、`agentd` 审计写入与任务报告自动导出均通过。
 
 
@@ -20,7 +20,7 @@
 |---|---|---|
 | `agentd/` | **正式策略与审计 sidecar** | Rust workspace（`agent-core` / `agent-policy` / `agent-audit` / `agentd` 等），命名管道 JSON-RPC v0.1，动作授权、人工确认与文件落盘哈希链审计 |
 | `policy.toml` | **正式策略唯一来源** | `agentd` 使用的 v0.1 策略（单笔资金上限 ¥500）；`cargo test` 验证内置默认策略与该文件一致，打包带入发布目录 `policy.toml` |
-| `.github/workflows/build.yml` | CI（仓库根） | 两个 job：`repo-checks`（`scripts/release-check.mjs` 仓库/发布清单校验）与 `agentd`（Windows：fmt / clippy / test / release 构建并上传 `agentd.exe`）；Chromium 薄 fork 与 36 个 E2E 不在托管 CI 跑，见 `RELEASING.md` |
+| `.github/workflows/build.yml` | CI（仓库根） | 两个 job：`repo-checks`（`scripts/release-check.mjs` 仓库/发布清单校验）与 `agentd`（Windows：fmt / clippy / test / release 构建并上传 `agentd.exe`）；Chromium 薄 fork 与 37 个 E2E 不在托管 CI 跑，见 `RELEASING.md` |
 | `chromium-patches/` | **Chromium 薄 fork 源码改动（补丁集）** | 相对 upstream `1d756d08`（Chromium 162.0.8236.0）的两份二进制补丁（`0001-toolchain-env` / `0002-zsubera-product`）+ 应用/rebase 说明；`chromium/` 检出目录不入库（本地 `chromium/src` 分支 `zsubera-0.4.0`） |
 | `installer/` | **安装器源码与素材** | `*.cs`（解压安装器 / 启动器 / 卸载器）与 `installer/bin/`（`package-setup.mjs` 打包用的 stub + `Zsubera.exe` + `uninstall.exe`） |
 | `scripts/` | 构建 / 打包 / 校验 / 评测脚本 | `package-release.mjs`、`package-setup.mjs`、`release-check.mjs`、`eval-summary.mjs` + 36 个 fake-LLM E2E 与 4 个真实模型评测脚本 |
@@ -58,7 +58,7 @@ node scripts/release-check.mjs
 node scripts/release-check.mjs --package
 ```
 
-完整发版步骤（36 个 E2E 回归、打包、交付）见 `RELEASING.md`。
+完整发版步骤（37 个 E2E 回归、打包、交付）见 `RELEASING.md`。
 
 ## 路线约束
 

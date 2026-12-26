@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1 — 2026-12-26
+
+### 上游 HTTP 402（余额不足）诊断与恢复
+- 聊天请求收到上游 402 时改为可操作的错误提示：`模型请求失败: HTTP 402（上游账户余额不足或充值未到账：请确认充值已到账，且 API Key 与充值账号一致；到账后重试即可，无需重启）`（`agent_llm_client.cc` 的 `OnResponse`），不再只显示 `HTTP 402 (net::ERR_HTTP_RESPONSE_CODE_FAILURE)`。
+- 「测试连接」成功文案补充「仅验证地址与鉴权，不校验账户余额」（DeepSeek `/models` 在余额为 0 时仍返回 200，此前会被误读为充值/配置已生效）；`/models` 返回 402 时明确提示「账户余额不足（充值到账后重试）」。
+- 客户端对 402/余额不做任何缓存：每次 `Chat()` / `Plan()` / `TestConnection()` 都重新读取设置、解密密钥并请求上游；充值到账后同一窗口、同一配置重试即可成功，保存新 Key 后下一任务立即使用新 Key。
+- 新增 `scripts/m7_llm402_e2e.mjs`（10 项断言）：测试连接 `/models` 200 与 402 文案、聊天 402 的余额/到账/Key 归属指引、上游恢复后同窗口不重启任务成功（同一 Key 被再次使用、无 402 残留）、更换并保存新 API Key 后下一任务立即生效。
+- 回归：fake-LLM **37 个 E2E 套件 / 319 处断言全部 PASS**；真实 DeepSeek 账户充值到账（3.30 CNY）后，用已保存 Key 实测 `/user/balance` 可用、`/chat/completions` HTTP 200、Zsubera 客户端任务完成（结论「复测通过」）。
+
 ## 0.4.0 — Chromium 内核版（2026-12-26）
 
 Zsubera 从 Electron 原型（0.3.x）迁移为 Chromium 薄 fork 的 AI 浏览器，本版本为首个可分发构建。
