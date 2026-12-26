@@ -14,3 +14,13 @@ product/.profiles/
 *.log
 .DS_Store
 Thumbs.db
+
+# Chromium checkout (huge, generated locally by M0/M1 builds)
+chromium/
+
+# Release artifacts: portable folder, zip and installer (~1.7 GB, rebuilt by
+# scripts/package-release.mjs; never commit)
+/release/
+
+# Local project notes and work logs (kept on disk only, never tracked)
+/docs/
