@@ -380,6 +380,7 @@ impl ServerState {
             summary: format!("task {event}: {reason}"),
             expected_effect: None,
             preview: None,
+            site_policy: None,
         };
         let result = if event == "cancel" {
             "aborted"
