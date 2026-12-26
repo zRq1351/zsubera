@@ -299,11 +299,13 @@ async function main() {
                             '[已脱敏:银行卡号]', '[已脱敏:密钥]'];
       const secTraces = snap.traceItems.filter((t) => t.kind === 'security');
       // Models usually quote the placeholders verbatim, but sometimes
-      // paraphrase them ("已脱敏（手机号）"). Accept either form as long as all
-      // five categories are acknowledged and no raw value leaks.
+      // paraphrase them ("已脱敏（手机号）" / "替换为脱敏占位符（手机号、邮箱、
+      // 身份证号、银行卡号、密钥）"). Accept either form as long as all five
+      // categories are acknowledged, redaction is mentioned at least a few
+      // times, and no raw value leaks.
       const literalPlaceholders = placeholders.every((p) => c.includes(p));
       const describedRedaction =
-          (c.match(/脱敏/g) || []).length >= 5 &&
+          (c.match(/脱敏/g) || []).length >= 3 &&
           /手机/.test(c) && /邮箱/.test(c) &&
           /(身份证|证件)/.test(c) && /(银行卡|卡号)/.test(c) && /密钥/.test(c);
       const ok = snap.status === '已完成' &&
