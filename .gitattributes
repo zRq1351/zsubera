@@ -1,0 +1,3 @@
+# Chromium patch files must stay byte-exact (LF): a CRLF checkout would make
+# `git apply` fail on Windows with core.autocrlf=true.
+chromium-patches/*.patch -text
