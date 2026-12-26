@@ -7804,10 +7804,10 @@ index 0000000000000..c12d61b9095ad
 +#endif  // CHROME_BROWSER_AGENT_AGENT_CDP_SESSION_H_
 diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
 new file mode 100644
-index 0000000000000..e6fe6026bfa40
+index 0000000000000..98a1ccdbde007
 --- /dev/null
 +++ b/chrome/browser/agent/agent_llm_client.cc
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,723 @@
 +// Copyright 2026 The Zsubera Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -8358,12 +8358,21 @@ index 0000000000000..e6fe6026bfa40
 +    std::string detail = net_error == net::OK
 +                             ? "empty response"
 +                             : net::ErrorToString(net_error);
++    int code = 0;
 +    if (loader->ResponseInfo() && loader->ResponseInfo()->headers) {
-+      const int code = loader->ResponseInfo()->headers->response_code();
-+      if (code != 0) {
-+        detail = base::StrCat({"HTTP ", base::NumberToString(code), " (",
-+                               detail, ")"});
-+      }
++      code = loader->ResponseInfo()->headers->response_code();
++    }
++    if (code == 402) {
++      // Upstream billing (e.g. DeepSeek "Insufficient Balance"): the account
++      // behind the API key has no available balance, or the recharge has not
++      // been credited yet. Do not cache this state: the next request reads
++      // the settings and calls the provider again.
++      detail = base::StrCat(
++          {"HTTP 402（上游账户余额不足或充值未到账：请确认充值已到账，且 API Key "
++           "与充值账号一致；到账后重试即可，无需重启）"});
++    } else if (code != 0) {
++      detail = base::StrCat({"HTTP ", base::NumberToString(code), " (",
++                             detail, ")"});
 +    }
 +    result.error = "模型请求失败: " + detail;
 +    std::move(callback).Run(std::move(result));
@@ -8490,14 +8499,20 @@ index 0000000000000..e6fe6026bfa40
 +                       : 0;
 +  if (body && code >= 200 && code < 300) {
 +    result.ok = true;
++    // `/models` only proves the endpoint and API key work; providers such as
++    // DeepSeek still answer 200 here when the account balance is 0 and then
++    // reject /chat/completions with 402. Say so explicitly.
 +    result.content = base::StrCat(
-+        {"连接成功（HTTP ", base::NumberToString(code), "）"});
++        {"连接成功（HTTP ", base::NumberToString(code),
++         "）· 仅验证地址与鉴权，不校验账户余额"});
 +    std::move(callback).Run(std::move(result));
 +    return;
 +  }
 +  if (code != 0) {
 +    result.error = base::StrCat({"HTTP ", base::NumberToString(code)});
-+    if (code == 401 || code == 403) {
++    if (code == 402) {
++      result.error += "：账户余额不足（充值到账后重试）";
++    } else if (code == 401 || code == 403) {
 +      result.error += "：API Key 无效或无权限";
 +    } else if (code == 404) {
 +      result.error += "：该地址未提供 /models 接口，请检查 Base URL 是否正确";

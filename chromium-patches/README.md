@@ -1,4 +1,4 @@
-# Zsubera Chromium 薄 fork 补丁集（0.4.0）
+# Zsubera Chromium 薄 fork 补丁集（0.4.0 / 0.4.1）
 
 本目录保存 Zsubera 相对 Chromium 上游的全部源码改动，便于重建与升级上游时 rebase。
 `chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录两份补丁为准；
@@ -10,15 +10,15 @@
 |---|---|
 | Chromium 版本 | `162.0.8236.0`（`--version` 实测） |
 | upstream 基线 | `main` @ `1d756d086f0e13f96525a8d781545190752cda09`（`refs/heads/main@{#1781327}`，2026-12-23 检出） |
-| 本地分支与提交 | `chromium/src` 分支 `zsubera-0.4.0`，提交 `cc6c45406faf720fe917a1a5d9722b6ac0825e69`（父提交即基线） |
-| 汇总 | 88 个文件，+14777 / -770（含图标等二进制） |
+| 本地分支与提交 | `chromium/src` 分支 `zsubera-0.4.0`，提交 `7e3ba7baa97602e9a2a073df378c190d3a10b241`（0.4.0 实现 + 0.4.1 的 402 文案/测试连接说明；父提交即基线） |
+| 汇总 | 88 个文件，+14792 / -770（含图标等二进制） |
 
 ## 补丁清单
 
 | 补丁 | 范围 | 内容 |
 |---|---|---|
 | `0001-toolchain-env.patch` | 1 个文件，+8 | 工具链适配：`ui/gfx/color_space_win.cc` 为 Windows SDK 10.0.28000.3231 新增的 `DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P3`（P3/GAMMA22/FULL）与 `..._G22EXT_NONE_P709`（返回空 ColorSpace）补 switch 分支，消除 `-Werror,-Wswitch` |
-| `0002-zsubera-product.patch` | 87 个文件，+14769 / -770（含二进制） | 产品改动，见下 |
+| `0002-zsubera-product.patch` | 87 个文件，+14784 / -770（含二进制） | 产品改动，见下（含 0.4.1：`agent_llm_client.cc` 的 402 余额不足提示与测试连接说明） |
 
 `0002-zsubera-product.patch` 包含：
 

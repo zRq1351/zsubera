@@ -69,7 +69,12 @@ export function readZip(buf, label = 'zip') {
       extAttr: buf.readUInt32LE(p + 38),
       localOffset: buf.readUInt32LE(p + 42),
     };
-    entry.name = buf.subarray(p + 46, p + 46 + entry.nameLen).toString('utf8');
+    // Windows PowerShell 5's Compress-Archive writes backslash separators in
+    // the central directory; normalize to forward slashes so lookups and the
+    // normalized zip rebuilt by package-setup.mjs are consistent.
+    entry.name = buf.subarray(p + 46, p + 46 + entry.nameLen)
+                     .toString('utf8')
+                     .replace(/\\/g, '/');
     if (entry.localOffset + 30 > buf.length ||
         buf.readUInt32LE(entry.localOffset) !== 0x04034b50) {
       throw new Error(`${label}: bad local header for ${entry.name}`);
