@@ -145,6 +145,7 @@ md.push('');
 md.push(`合计：**${inv.files.length}** 个套件，**${inv.total}** 处断言。`);
 md.push('');
 
+fs.mkdirSync(DOCS, {recursive: true});
 fs.writeFileSync(path.join(DOCS, 'eval-summary.md'), md.join('\n'), 'utf8');
 console.log(`[eval-summary] wrote docs/eval-summary.md (${inv.files.length} E2E suites, ${inv.total} checks)`);
 if (real) {
