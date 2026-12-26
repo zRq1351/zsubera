@@ -7,98 +7,50 @@ on:
   pull_request:
   workflow_dispatch:
 
-env:
-  ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
-  ELECTRON_CUSTOM_DIR: "40.10.2"
-  ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+# The Chromium thin fork itself is not built on hosted runners (full Chromium
+# source tree + ~20 GB out dir, hours of build time); release builds and the
+# E2E regression (scripts/m*_e2e.mjs) run locally / on a self-hosted Windows
+# builder. See RELEASING.md. CI covers the lightweight invariants:
+# repository/release checklist + the Rust agentd sidecar.
 
 jobs:
-  test-and-pack-windows:
-    runs-on: windows-latest
+  repo-checks:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify workspace root layout
-        shell: pwsh
-        run: |
-          $required = @(
-            'policy.toml',
-            'agentd/Cargo.toml',
-            'agentd/Cargo.lock',
-            'zsubera/package.json',
-            'zsubera/package-lock.json',
-            '.github/workflows/build.yml'
-          )
-          foreach ($p in $required) {
-            if (-not (Test-Path $p)) { throw "Missing required root path: $p" }
-          }
-          if (Test-Path 'zsubera/.github') {
-            throw 'Stale nested zsubera/.github found; workflows must live at the workspace root.'
-          }
-          if (Test-Path 'product/policy.toml') {
-            throw 'Stale product/policy.toml found; policy.toml at the workspace root is the single source.'
-          }
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: zsubera/package-lock.json
+      - name: Repository and release checklist
+        run: node scripts/release-check.mjs
 
+  agentd:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: agentd
-
-      - name: Test Rust agentd workspace
+      - name: Format check
+        working-directory: agentd
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: agentd
+        run: cargo clippy --all-targets --locked
+      - name: Test
         working-directory: agentd
         run: cargo test --locked
-
-      - name: Build Rust agentd sidecar (release)
+      - name: Build release sidecar
         working-directory: agentd
         run: |
           cargo build --release --locked
           if (-not (Test-Path 'target/release/agentd.exe')) {
             throw 'agentd.exe was not produced.'
           }
-
-      - name: Install Electron dependencies
-        working-directory: zsubera
-        run: npm ci
-
-      - name: Unit and failure tests
-        working-directory: zsubera
-        run: npm test
-
-      - name: Electron + agentd integration tests
-        working-directory: zsubera
-        run: npm run test:integration
-
-      - name: Pack portable app
-        working-directory: zsubera
-        run: |
-          npm run pack
-          $exe = 'release/Zsubera-win32-x64/resources/agentd.exe'
-          if (-not (Test-Path $exe)) { throw "Portable package missing sidecar: $exe" }
-          $policy = 'release/Zsubera-win32-x64/resources/policy.toml'
-          if (-not (Test-Path $policy)) { throw "Portable package missing policy: $policy" }
-
-      - name: Build NSIS installer
-        working-directory: zsubera
-        run: |
-          npm run dist
-          $setup = Get-ChildItem 'dist/Zsubera-Setup-*.exe' -ErrorAction SilentlyContinue
-          if (-not $setup) { throw 'NSIS installer was not produced.' }
-
       - uses: actions/upload-artifact@v4
         with:
-          name: Zsubera-win32-x64
-          path: zsubera/release/Zsubera-win32-x64
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Zsubera-windows-installer
-          path: |
-            zsubera/dist/Zsubera-Setup-*.exe
-            zsubera/dist/Zsubera-Setup-*.exe.blockmap
+          name: agentd-windows-x64
+          path: agentd/target/release/agentd.exe

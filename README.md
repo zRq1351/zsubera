@@ -5,7 +5,7 @@
 - 最新发布包：`release/Zsubera-0.4.0-win64.zip`（约 396 MB，解压后约 921 MB）。
 - 解压到任意可写目录，双击 `Zsubera.cmd` 启动（不要直接双击 `chrome.exe`：首次启动脚本会用 `icacls` 为当前目录授予 Chromium 沙箱所需的只读/执行权限，缺失会导致沙箱拒绝启动）。
 - 首次使用：在新标签页意图栏输入任意任务 → 右侧面板自动弹出两步引导（或直接打开 `chrome://agent/`），填写 API 地址 / 模型 / API Key，`保存并测试连接` → `保存并继续` → `我已了解，开始使用`。数据保存在解压目录的 `UserData` 中，可整目录拷贝迁移。
-- 自行构建发布包：先完成 Chromium 与 agentd 构建，再运行 `node scripts/package-release.mjs`（可用 `--skip-zip` 只生成目录）。版本号见 `VERSION`，变更见 `CHANGELOG.md`。
+- 自行构建发布包：先完成 Chromium 与 agentd 构建，再运行 `node scripts/package-release.mjs`（可用 `--skip-zip` 只生成目录）→ `node scripts/package-setup.mjs` → `node scripts/release-check.mjs --package`。版本号见 `VERSION`，完整步骤见 `RELEASING.md`，变更见 `CHANGELOG.md`。
 
 ## 验证结果
 
@@ -14,23 +14,25 @@
 - 发布包验证：解压后 `Zsubera.cmd` 首次启动成功创建 `UserData`；用解压版 `chrome.exe + agentd.exe + policy.toml` 实跑新标签页意图栏任务，完成结论、`agentd` 审计写入与任务报告自动导出均通过。
 
 
-正式产品采用 **Electron / Chromium 桌面外壳 + Rust `agentd` 策略与审计 sidecar** 的双进程结构：
+当前发布主线为 **Chromium 薄 fork（内核与界面）+ Rust `agentd` 策略与审计 sidecar**；早期 Electron 原型（`zsubera/`）与 `product/` 演示仅作历史保留，不参与构建与发布。完整发版/验证流程见 `RELEASING.md`。
 
-| 目录 | 定位 | 说明 |
+| 目录 / 文件 | 定位 | 说明 |
 |---|---|---|
-| `zsubera/` | **正式产品主线** | Electron 40 / Chromium 144 桌面应用，MIT 开源；含 Windows 便携版与 NSIS 安装器 |
-| `agentd/` | **正式产品主线** | Rust workspace（`agent-core` / `agent-policy` / `agent-audit` / `agentd` 等），命名管道 JSON-RPC v0.1，动作授权、人工确认与文件落盘哈希链审计 |
-| `policy.toml` | **正式策略唯一来源** | `agentd` 与 Electron 共用同一份 v0.1 策略（单笔资金上限 ¥500）；`cargo test` 验证内置默认策略与该文件一致，打包带入 `resources/policy.toml` |
-| `.github/workflows/build.yml` | CI（仓库根） | 干净 Windows runner 上验证布局、构建并测试 Rust sidecar、执行单元/集成测试、打包便携版与 NSIS 安装器并上传产物 |
-| `docs/` / `scripts/` | 工程文档与检查脚本 | M0 构建机体检与检查表、架构与开发文档配套；调试/评测脚本与 36 个 E2E 套件 |
+| `agentd/` | **正式策略与审计 sidecar** | Rust workspace（`agent-core` / `agent-policy` / `agent-audit` / `agentd` 等），命名管道 JSON-RPC v0.1，动作授权、人工确认与文件落盘哈希链审计 |
+| `policy.toml` | **正式策略唯一来源** | `agentd` 使用的 v0.1 策略（单笔资金上限 ¥500）；`cargo test` 验证内置默认策略与该文件一致，打包带入发布目录 `policy.toml` |
+| `.github/workflows/build.yml` | CI（仓库根） | 两个 job：`repo-checks`（`scripts/release-check.mjs` 仓库/发布清单校验）与 `agentd`（Windows：fmt / clippy / test / release 构建并上传 `agentd.exe`）；Chromium 薄 fork 与 36 个 E2E 不在托管 CI 跑，见 `RELEASING.md` |
 | `chromium-patches/` | **Chromium 薄 fork 源码改动（补丁集）** | 相对 upstream `1d756d08`（Chromium 162.0.8236.0）的两份二进制补丁（`0001-toolchain-env` / `0002-zsubera-product`）+ 应用/rebase 说明；`chromium/` 检出目录不入库（本地 `chromium/src` 分支 `zsubera-0.4.0`） |
-| `product/` | **仅演示工具** | 早期 Python 原型，已降级为概念演示，读取根 `policy.toml`，不参与构建、发布与维护，详见 `product/README.md` |
+| `installer/` | **安装器源码与素材** | `*.cs`（解压安装器 / 启动器 / 卸载器）与 `installer/bin/`（`package-setup.mjs` 打包用的 stub + `Zsubera.exe` + `uninstall.exe`） |
+| `scripts/` | 构建 / 打包 / 校验 / 评测脚本 | `package-release.mjs`、`package-setup.mjs`、`release-check.mjs`、`eval-summary.mjs` + 36 个 fake-LLM E2E 与 4 个真实模型评测脚本 |
+| `RELEASING.md` | **发版清单（入库）** | 版本约定、构建 / 回归 / 打包 / 校验 / 交付步骤与已知限制 |
+| `docs/` | **本地文档（不入库）** | 项目说明、架构设计、M0–M3 记录与推进日志、评测结果；`.gitignore` 已忽略，仅留在本机 |
+| `zsubera/` / `product/` | 历史原型（未删） | 早期 Electron 桌面应用（0.2.x–0.3.x）与 Python 概念演示，不再构建/发布 |
 
-启动正式产品便携版：`start-zsubera.cmd`（若尚未打包，先在 `zsubera/` 执行 `npm run pack`）。
+启动正式产品便携版：解压 `release/Zsubera-<VERSION>-win64.zip` 后双击 `Zsubera.cmd`（见上方「下载与安装」）。
 
 ## 统一授权与审计
 
-Electron 不自行裁决动作，所有动作（搜索、打开网页、写操作建议、取消/错误终态）都经 `agentd`：
+浏览器侧（`chrome/browser/agent`）不自行裁决动作，所有动作（打开页面、读取、点击、填写、取消/错误终态）都经 `agentd`：
 
 1. `session.start` 建立任务会话；
 2. `action.authorize` 按 v0.1 策略表返回 `allow` / `confirm` / `deny`；
@@ -38,20 +40,25 @@ Electron 不自行裁决动作，所有动作（搜索、打开网页、写操�
 4. `audit.query` 将 agentd 的权威审计链同步到界面与导出文件；
 5. `task.event` 记录取消/错误终态。
 
-`agentd/audit.jsonl` 是**权威副本**，Electron `data.json` 中的 `audit` 是**同步展示副本**。启动时若两者不一致（同步副本缺失、过期或被篡改），且权威链校验通过，会自动从权威链重建同步副本；若权威链损坏，则 fail-closed 拒绝启动与任务。
+`agentd` 的审计文件（profile 下 `Default/zsubera-agentd-audit.jsonl`）是**权威副本**，哈希链在启动时校验；界面「审计回放」与任务报告中的审计表由 `audit.query` 同步展示（会话归档里的审计只是展示快照，权威以 agentd 文件为准）；权威链损坏时 fail-closed 拒绝任务。
 
 **fail-closed**：`agentd` 二进制缺失、策略文件缺失、管道断开、进程崩溃、握手失败、审计文件损坏或任何一次审计落盘失败（含 `audit_write_failed`）都会立即阻止任务继续，不允许静默降级为内存审计。
 
 ## 构建与测试
 
 ```bash
-# Rust sidecar（先构建 release，供 Electron 打包带入 resources/agentd.exe）
-cd agentd && cargo fmt && cargo clippy --all-targets && cargo test --locked && cargo build --release --locked
+# Rust sidecar（release 二进制供发布包带入 agentd.exe）
+cd agentd && cargo fmt --check && cargo clippy --all-targets --locked && cargo test --locked && cargo build --release --locked
 
-# Electron 产品
-cd zsubera && npm ci && npm test && npm run test:integration
-npm run pack && npm run dist
+# Chromium 薄 fork（补丁应用与构建环境见 chromium-patches/README.md）
+autoninja -C chromium/src/out/Agent chrome
+
+# 仓库清单 / 发布包校验
+node scripts/release-check.mjs
+node scripts/release-check.mjs --package
 ```
+
+完整发版步骤（36 个 E2E 回归、打包、交付）见 `RELEASING.md`。
 
 ## 路线约束
 
@@ -98,4 +105,4 @@ npm run pack && npm run dist
 - **体验增强：意图历史 / 自定义报告目录 / 历史筛选（2026-12-26）**：新标签页意图栏记住最近 5 条意图（localStorage，去重最新在前）——chips 点击回填输入框，「重跑上次」一键重新提交最新意图；任务报告设置新增自定义导出目录（须绝对路径，留空保持默认；`ZSUBERA_EXPORT_DIR` 仍优先，自动导出与手动导出写入同一目录，并显示当前生效目录）；历史会话条新增按状态筛选（全部/已完成/失败/已取消）与意图关键词搜索，带计数与「没有匹配的历史任务」提示。新增 `m3_intent_history_e2e`、`m3_reportdir_e2e`、`m3_historyfilter_e2e` → 各 5 项 PASS；最终二进制 **31 个 E2E 套件全部回归 PASS**；真实模型 `eval-real.mjs` 最终构建复跑 **7/7 PASS**（HUD 停止 97ms 取消）。详见 `docs/M3-shell.md`。
 - **任务队列 + 打开导出目录 + 评测汇总（2026-12-26）**：任务运行期间可点「加入队列」（最多 5 个，可移除），当前任务结束/失败/取消后自动按 FIFO 顺序启动下一个任务，复用同一策略、确认与审计链路；导出状态旁新增「打开所在文件夹」，在线程池中解析最近一次报告所在目录并调用资源管理器（测试可 `ZSUBERA_NO_SHELL_OPEN=1` 干跑）；新增 `scripts/eval-summary.mjs` 生成 `docs/eval-summary.md`（真实模型本地 7/7、站点只读 3/3、交互 2/2、32 个 E2E 套件共 279 处断言）。新增 `m3_queue_e2e` → 7 项 PASS，`m3_reportdir_e2e` 扩为 6 项 PASS；最终二进制 **32 个 E2E 套件全部回归 PASS**；真实模型 `eval-real.mjs` 最终构建复跑 **7/7 PASS**（HUD 停止 99ms 取消）。详见 `docs/M3-shell.md`、`docs/eval-summary.md`。
 - **首次启动引导 + 分页优先 + 交互基线 3 例（2026-12-26）**：首次使用且未配置 Key 时 `chrome://agent` 自动弹出两步引导（API 地址/模型/Key → 保存并测试连接/保存并继续/跳过；隐私脱敏与确认策略说明 → 开始使用并预填示例任务）；未配置 Key 时顶部常驻提示条，设置页可「重新打开新手引导」。快照新增分页/导航链接优先（`pn=/page=`、下一页/上一页、`img alt` 回退、`nav/#page/pagination` 提升 P1）。新增 `scripts/m4_onboarding_e2e.mjs` → PASS（6 项）；`eval-real-sites-interactive.mjs` 新增百度结果翻页 S3，真实模型最终构建 **3/3 PASS**（S1 百度搜索 completed；S2 MDN Shadow DOM 搜索 completed；S3 翻页到 `pn=10` 第二页 completed）；`eval-real.mjs` 最终构建 **7/7 PASS**（HUD 停止 97ms 取消）；最终二进制 **33 个 E2E 套件全部回归 PASS**，`docs/eval-summary.md` 已更新。详见 `docs/M3-shell.md`。
-- **下一步**：打包与发布（zip/安装包、CHANGELOG、版本检查）、意图历史单条删除/固定、导出文件夹选择器、HUD 计划进度与暂停/恢复、真实站点更多交互场景（表单提交/验证码 blocked 分类稳定性）。
+- **发布工程（2026-12-26）**：`RELEASING.md` 固化发版清单；`scripts/package-setup.mjs` 可由 `installer/bin/` 重建 zip / `Setup.exe`；`scripts/release-check.mjs` 校验仓库清单（版本/补丁/计数/忽略规则/脚本语法/CI）与发布包（zip CRC、docs-free、二进制一致性、Setup 容器）；CI 改为 `repo-checks` + `agentd` 两个 job。**下一步**：真实模型回归、代码签名与更新通道、M3 地址栏意图/标签条、M4 凭据金库与检查点回滚。
