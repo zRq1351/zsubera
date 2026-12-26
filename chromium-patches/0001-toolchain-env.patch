@@ -1,0 +1,19 @@
+diff --git a/ui/gfx/color_space_win.cc b/ui/gfx/color_space_win.cc
+index ead72a2bf47f8..c31c413b130eb 100644
+--- a/ui/gfx/color_space_win.cc
++++ b/ui/gfx/color_space_win.cc
+@@ -404,6 +404,14 @@ ColorSpace ColorSpaceWin::FromDXGIColorSpace(
+       return ColorSpace(ColorSpace::PrimaryID::BT2020,
+                         ColorSpace::TransferID::LINEAR,
+                         ColorSpace::MatrixID::RGB, ColorSpace::RangeID::FULL);
++    // Added in Windows SDK 10.0.28000.3231 (not in the 28000.2270 SDK that
++    // Chromium pins); map to the closest gfx color spaces.
++    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P3:
++      return ColorSpace(ColorSpace::PrimaryID::P3,
++                        ColorSpace::TransferID::GAMMA22,
++                        ColorSpace::MatrixID::RGB, ColorSpace::RangeID::FULL);
++    case DXGI_COLOR_SPACE_RGB_FULL_G22EXT_NONE_P709:
++      return ColorSpace();
+     case DXGI_COLOR_SPACE_RESERVED:
+     case DXGI_COLOR_SPACE_CUSTOM:
+       return ColorSpace();
