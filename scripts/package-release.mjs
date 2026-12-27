@@ -63,7 +63,7 @@ const README_TXT = `Zsubera ${VERSION}（Windows x64 便携版）
 因此请保持本目录可写；不要直接双击 chrome.exe（会因沙箱权限不足而退出）。
 首次启动：在新标签页的意图栏里输入任意任务并执行，或直接打开 chrome://agent/，
 按两步引导填写模型 API 地址 / 模型名 / API Key（如 DeepSeek：
-https://api.deepseek.com/v1 、deepseek-chat），点「保存并测试连接」→「保存并继续」→
+https://api.deepseek.com/v1 、deepseek-flash），点「保存并测试连接」→「保存并继续」→
 「我已了解，开始使用」。之后即可在 chrome://agent 或新标签页意图栏使用。
 
 内容

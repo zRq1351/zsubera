@@ -56,7 +56,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
    - `Zsubera-<版本>-win64.zip`（便携版，约 396 MB，解压后约 921 MB）。
 2. 便携版解压后双击 **`Zsubera.cmd`**（不要直接双击 `chrome.exe`：脚本首次会用 `icacls` 授予 Chromium 沙箱所需的 AppContainer 只读/执行权限）。
 3. 在新标签页意图栏输入任务，或打开 `chrome://agent/`：
-   - 首次使用会弹出两步引导：填写 **API 地址 / 模型名称 / API Key**（DeepSeek 可填 `https://api.deepseek.com/v1`、`deepseek-chat`）→「保存并测试连接」；
+   - 首次使用会弹出两步引导：填写 **API 地址 / 模型名称 / API Key**（DeepSeek 可填 `https://api.deepseek.com/v1`、`deepseek-flash`）→「保存并测试连接」；
    - API Key 会保存到 Windows 凭据管理器；配置与历史保存在当前浏览器 profile / 便携版 `UserData` 目录。
 4. 运行任务：Agent 会先做试运行预览，写操作弹出确认卡片，允许后执行；遇到验证码/登录墙会自动暂停等你接管。
 
@@ -64,7 +64,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 
 ## 真实模型评测（0.5.5）
 
-使用 DeepSeek 真实模型（`deepseek-chat`）在 0.5.5 上全量复跑：
+使用 DeepSeek 真实模型（`deepseek-flash`）在 0.5.5 上全量复跑：
 
 | 评测 | 结果 | 说明 |
 |---|---|---|
