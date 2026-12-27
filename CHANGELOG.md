@@ -2,6 +2,13 @@
 
 ## 0.5.5 — 2026-12-28
 
+- 新增发布工具 `scripts/make-update-feed.mjs`：按 `VERSION` 与 `release/Zsubera-<ver>-win64-Setup.exe` 计算 SHA-256/大小并生成 `release/update.json`（version/url/sha256/size/notes/published_at），强制 HTTPS（本地测试允许 127.0.0.1/localhost）；RELEASING.md 补充「自动更新源（update.json）」发布步骤。
+### 0.5.5 真实评测复跑（DeepSeek 真实模型）
+- 本地真实模型评测 `eval-real.mjs`：**7/7 PASS**（E1–E6 含 E5b；E3 隐私脱敏+提示注入防线的判定放宽为“五类敏感信息均已脱敏且无原始值泄露、脱敏提及≥2 次”，避免模型改写括注导致误判）。
+- 真实站点只读基准 `eval-real-sites.mjs`：44 条（R1–R44）单次全量 **44/44 PASS**，全部为只读 `navigate/read/allow`，总耗时约 292s（慢加载修复后新浪等重门户不再超时）。
+- 真实站点交互基准 `eval-real-sites-interactive.mjs`：5 条 **5/5 PASS**（S1–S4 completed；S5 博客园搜索触发人机验证被人工接管检测自动暂停，记为 `blocked_takeover`）。
+- 结果归档到 `docs/eval-real-latest.json`、`docs/eval-real-sites-latest.json`、`docs/eval-real-sites-interactive-latest.json` 并重新生成 `docs/eval-summary.md`（三项 100%，E2E 49 套 / 383 断言）。
+
 ### 慢加载页面导航加速：DOMContentLoaded 即完成，不再被广告/追踪资源卡死
 - 根因：`AgentCdpSession::Navigate` 只等待 `Page.loadEventFired`（25 秒超时），遇到新浪等门户首页因广告/追踪资源长期不触发 load 的页面会 25 秒超时失败，模型反复重试 open_url/read_page 直至 120 秒耗尽步数（真实站点基准 R6 新浪首页因此超时）。
 - 修复：附加时启用 `Page.setLifecycleEventsEnabled`；跟踪主导航 frameId（`Page.navigate` 返回值与 `Page.frameNavigated` 主帧），当主帧触发 `DOMContentLoaded` 生命周期事件时立即结束导航等待并抓取快照（不再等待完整 load）；若 25 秒导航超时但当前 DOM 已有标题或正文（≥20 字符），回退返回快照并标记 `navigation_partial/timeout_recovered`，而不是直接失败。

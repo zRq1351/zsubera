@@ -68,6 +68,24 @@ node scripts/release-check.mjs --package  # 发布包校验（见第 3 节）
 
 > 网络受限时：若 `github.com:443` 不可用而 `api.github.com` 可用，可通过 Git Data API 推送（blob/tree/commit + 更新 ref + 重建 tag）。注意 API 会把 commit 的 author/committer 时区规范为 UTC，远端 commit SHA 与本地不同（树/内容相同）；网络恢复后 `git fetch origin && git reset --hard origin/main` 对齐，或 `git push --force-with-lease origin main` 以本地 SHA 覆盖。
 
+## 2.8 自动更新源（update.json）
+
+应用内更新（设置页「软件更新」/ `AgentUpdater::Check`）读取一个 HTTPS 上的 JSON 清单：
+
+```json
+{ "version": "0.5.5", "url": "https://downloads.example.com/zsubera/Zsubera-0.5.5-win64-Setup.exe",
+  "sha256": "<64 位小写十六进制>", "size": 415302883, "notes": "...", "published_at": "..." }
+```
+
+生成方式（Setup.exe 打包完成后）：
+
+```powershell
+node scripts/make-update-feed.mjs --base-url https://downloads.example.com/zsubera/0.5.5 --notes "0.5.5 更新说明"
+# 输出 release/update.json；--setup/--version/--out 可覆盖默认值
+```
+
+发布步骤：把 `Zsubera-<VERSION>-win64-Setup.exe` 与 `update.json` 上传到同一 HTTPS 静态目录（或对象存储/CDN），确保 `url` 可匿名下载；用户在 Agent 设置页「软件更新」填入 update.json 地址即可检测到新版本，应用会下载并校验 `size` 与 `sha256` 后静默安装并重启。本地联调可用 `http://127.0.0.1` 或 `http://localhost` 作为 `--base-url`（其他 HTTP 源会被更新器拒绝）。当前安装包未做代码签名，SmartScreen 仍可能提示。
+
 ## 3. `scripts/release-check.mjs --package` 校验内容
 
 - **发布 zip**：EOCD/中央目录/本地头一致；解压每个条目并校验 CRC 与大小；不得含任何 `docs/` 路径；必含 `chrome.exe / chrome.dll / chrome_renderer.dll / resources.pak / icudtl.dat / agentd.exe / policy.toml / VERSION / README.txt / Zsubera.cmd / Zsubera.exe / uninstall.exe` 与 `<version>.manifest`；`VERSION` 与仓库一致；`policy.toml` 与根 `policy.toml` 逐字节一致。
