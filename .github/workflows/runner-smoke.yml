@@ -5,9 +5,10 @@ on:
 
 jobs:
   smoke:
-    runs-on: [self-hosted, Windows, X64, zsubera-builder]
+    runs-on: self-hosted
     steps:
       - name: Echo runner info
         shell: pwsh
         run: |
           Write-Host "runner smoke ok on $env:COMPUTERNAME user=$env:USERNAME"
+
