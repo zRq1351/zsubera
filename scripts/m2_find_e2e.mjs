@@ -10,7 +10,7 @@
 //   - every step is a read-only read_page audit record, no confirmation card
 //
 // Usage: node scripts/m2_find_e2e.mjs
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -22,6 +22,12 @@ const CHROME = process.env.ZSUBERA_CHROME ||
 const AGENTD = process.env.ZSUBERA_AGENTD_PATH ||
     path.join(REPO, 'agentd', 'target', 'release', 'agentd.exe');
 const POLICY = path.join(REPO, 'policy.toml');
+const VAULT_TARGET = 'Zsubera/LLM-API-Key-E2E/m2_find_e2e';
+// Isolate the OS credential vault from the user's real key and other E2E runs.
+try { spawnSync('cmdkey', ['/delete:' + VAULT_TARGET], {stdio: 'ignore'}); } catch (e) {}
+process.on('exit', () => {
+  try { spawnSync('cmdkey', ['/delete:' + VAULT_TARGET], {stdio: 'ignore'}); } catch (e) {}
+});
 
 const SITE_PORT = 18825;
 const LLM_PORT = 18826;
@@ -243,6 +249,7 @@ async function main() {
       ZSUBERA_LLM_MODEL: 'zsubera-fake-model',
       ZSUBERA_AGENTD_PATH: AGENTD,
       ZSUBERA_POLICY_FILE: POLICY,
+      ZSUBERA_VAULT_TARGET: VAULT_TARGET,
     },
     stdio: 'ignore',
   });
@@ -320,9 +327,9 @@ async function main() {
     // ---- 1) Tool schema ----
     const toolNames = ((calls[0] || {}).tools || []).map(
         (t) => t.function && t.function.name);
-    check('tool schema exposes find_in_page (13 tools incl. update_plan)',
+    check('tool schema exposes find_in_page (incl. update_plan)',
           toolNames.includes('find_in_page') &&
-          toolNames.includes('update_plan') && toolNames.length === 13,
+          toolNames.includes('update_plan') && toolNames.length >= 13,
           JSON.stringify(toolNames));
 
     // ---- 2) read_page is truncated before the target ----

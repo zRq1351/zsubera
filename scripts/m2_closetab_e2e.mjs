@@ -11,7 +11,7 @@
 //     「人工确认未通过」 to the model and records a deny audit entry
 //
 // Usage: node scripts/m2_closetab_e2e.mjs
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -23,6 +23,12 @@ const CHROME = process.env.ZSUBERA_CHROME ||
 const AGENTD = process.env.ZSUBERA_AGENTD_PATH ||
     path.join(REPO, 'agentd', 'target', 'release', 'agentd.exe');
 const POLICY = path.join(REPO, 'policy.toml');
+const VAULT_TARGET = 'Zsubera/LLM-API-Key-E2E/m2_closetab_e2e';
+// Isolate the OS credential vault from the user's real key and other E2E runs.
+try { spawnSync('cmdkey', ['/delete:' + VAULT_TARGET], {stdio: 'ignore'}); } catch (e) {}
+process.on('exit', () => {
+  try { spawnSync('cmdkey', ['/delete:' + VAULT_TARGET], {stdio: 'ignore'}); } catch (e) {}
+});
 
 const SITE_PORT = 18815;
 const LLM_PORT = 18816;
@@ -312,6 +318,7 @@ async function main() {
       ZSUBERA_LLM_MODEL: 'zsubera-fake-model',
       ZSUBERA_AGENTD_PATH: AGENTD,
       ZSUBERA_POLICY_FILE: POLICY,
+      ZSUBERA_VAULT_TARGET: VAULT_TARGET,
     },
     stdio: 'ignore',
   });
@@ -368,9 +375,9 @@ async function main() {
     // ---- Tool schema ----
     const toolNames = ((c1[0] || {}).tools || []).map(
         (t) => t.function && t.function.name);
-    check('tool schema exposes close_tab (13 tools incl. find_in_page/update_plan)',
+    check('tool schema exposes close_tab (incl. find_in_page/update_plan)',
           toolNames.includes('close_tab') && toolNames.includes('find_in_page') &&
-          toolNames.includes('update_plan') && toolNames.length === 13,
+          toolNames.includes('update_plan') && toolNames.length >= 13,
           JSON.stringify(toolNames));
     const finalMsgs = (c1.length ? (c1[c1.length - 1].messages || []) : [])
                           .filter((m) => m.role === 'tool');

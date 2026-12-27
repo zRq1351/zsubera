@@ -10,7 +10,7 @@
 //   - a normal task finishes within budget and shows its final counters
 //
 // Usage: node scripts/m3_budget_e2e.mjs
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -22,6 +22,12 @@ const CHROME = process.env.ZSUBERA_CHROME ||
 const AGENTD = process.env.ZSUBERA_AGENTD_PATH ||
     path.join(REPO, 'agentd', 'target', 'release', 'agentd.exe');
 const POLICY = path.join(REPO, 'policy.toml');
+const VAULT_TARGET = 'Zsubera/LLM-API-Key-E2E/m3_budget_e2e';
+// Isolate the OS credential vault from the user's real key and other E2E runs.
+try { spawnSync('cmdkey', ['/delete:' + VAULT_TARGET], {stdio: 'ignore'}); } catch (e) {}
+process.on('exit', () => {
+  try { spawnSync('cmdkey', ['/delete:' + VAULT_TARGET], {stdio: 'ignore'}); } catch (e) {}
+});
 
 const SITE_PORT = 18813;
 const LLM_PORT = 18814;
@@ -282,6 +288,7 @@ async function main() {
       ZSUBERA_LLM_MODEL: 'zsubera-fake-model',
       ZSUBERA_AGENTD_PATH: AGENTD,
       ZSUBERA_POLICY_FILE: POLICY,
+      ZSUBERA_VAULT_TARGET: VAULT_TARGET,
     },
     stdio: 'ignore',
   });
