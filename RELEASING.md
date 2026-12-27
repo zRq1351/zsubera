@@ -86,6 +86,21 @@ node scripts/make-update-feed.mjs --base-url https://downloads.example.com/zsube
 
 发布步骤：把 `Zsubera-<VERSION>-win64-Setup.exe` 与 `update.json` 上传到同一 HTTPS 静态目录（或对象存储/CDN），确保 `url` 可匿名下载；用户在 Agent 设置页「软件更新」填入 update.json 地址即可检测到新版本，应用会下载并校验 `size` 与 `sha256` 后静默安装并重启。本地联调可用 `http://127.0.0.1` 或 `http://localhost` 作为 `--base-url`（其他 HTTP 源会被更新器拒绝）。当前安装包未做代码签名，SmartScreen 仍可能提示。
 
+## 2.9 GitHub Actions 标签发布（release.yml）
+
+推送一个与 `VERSION` 一致的标签（例如 `v0.5.5`）即自动触发 `.github/workflows/release.yml`，在本机 self-hosted Windows runner 上完成构建并发布 GitHub Release：
+
+1. 升级版本：修改 `VERSION`、`agent_updater.h` 的 `kZsuberaVersion`、`out\Agent\VERSION`、`installer/*.cs`、`scripts/m8_update_e2e.mjs`、`CHANGELOG.md`、`README.md`，提交并推送 main。
+2. 打标签并推送（标签必须等于 `v<VERSION>`，否则 job 直接失败）：
+   ```powershell
+   git tag -a v0.5.5 -m "Zsubera 0.5.5: ..."
+   git push origin v0.5.5
+   ```
+3. GitHub Actions 的 `release` workflow 自动执行：校验 tag==v<VERSION> → 关闭占用 out\Agent 的 Zsubera/agentd 进程 → `autoninja -C out\Agent chrome` → `cargo build --release --locked` → 重编 `installer/bin` 三个 exe → `package-release.mjs` / `package-setup.mjs` / `release-check.mjs --package` → `make-update-feed.mjs` 生成指向该 Release 下载地址的 `update.json` → `gh release create`（已存在则 edit + upload --clobber）上传 `Zsubera-<VERSION>-win64-Setup.exe`、`Zsubera-<VERSION>-win64.zip`、`update.json`，Release 说明取自 `CHANGELOG.md` 的 `## <VERSION>` 小节。
+4. 也可在 Actions 页面手动 `Run workflow`（`release`，输入 tag 与版本一致），用于重跑/补发同一版本的 Release。
+
+**Runner 前提**：完整 Chromium 构建无法在 GitHub 托管 runner 上完成，因此 `release` job 固定跑在 `runs-on: [self-hosted, windows, x64, zsubera-builder]` 的本机 runner 上（本机配置位于 `C:\actions-runner`，工作目录 `D:\actions-runner-work`，需要保持 `C:\actions-runner\run.cmd` 进程在运行；本机 `C:\actions-runner` 当前注册名 `zsubera-builder`）。Runner 需要：Windows x64、Node.js 22、Rust stable、.NET Framework `csc.exe`、GitHub CLI（`gh`，job 内使用自动 `github.token`）、Chromium 检出目录（默认 `D:\workspace\zsubera\chromium\src`，可用仓库变量 `ZSUBERA_CHROMIUM_SRC` 覆盖；`ZSUBERA_DEPOT_TOOLS_DIR` 默认 `D:\depot_tools`）。若 runner 版本过旧会一直收不到 job（本机已升级到 2.338.2）。`build.yml` 的 repo-checks / agentd 轻量检查仍运行在 GitHub 托管 runner 上。
+
 ## 3. `scripts/release-check.mjs --package` 校验内容
 
 - **发布 zip**：EOCD/中央目录/本地头一致；解压每个条目并校验 CRC 与大小；不得含任何 `docs/` 路径；必含 `chrome.exe / chrome.dll / chrome_renderer.dll / resources.pak / icudtl.dat / agentd.exe / policy.toml / VERSION / README.txt / Zsubera.cmd / Zsubera.exe / uninstall.exe` 与 `<version>.manifest`；`VERSION` 与仓库一致；`policy.toml` 与根 `policy.toml` 逐字节一致。
