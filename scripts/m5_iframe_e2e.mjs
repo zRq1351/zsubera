@@ -341,8 +341,11 @@ async function main() {
   });
   const xsiteServer = await serve(XSITE_PORT, {'/xframe.html': XFRAME_HTML});
   const {server: llmServer, calls, state: llmState} = await startFakeLlm();
-  const userDataDir =
-      fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m5-iframe-'));
+  const userDataDir = (() => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m5-iframe-'));
+  process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} });
+  return d;
+})();
 
   log('launching chrome with profile', userDataDir);
   const chrome = spawn(CHROME, [

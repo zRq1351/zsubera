@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.5.1 — 2026-12-27
+
+### 凭据金库：API Key 迁入 Windows 凭据管理器
+- 新增 Windows 凭据管理器（CredWriteW/CredReadW/CredDeleteW，通用凭据目标 Zsubera/LLM API Key，本机持久化）作为 API Key 的首选存储：保存设置时写入系统凭据金库并清空旧的 zsubera.agent.llm.api_key 偏好项，配置文件与导出的 Preferences 中不再出现任何密文或明文 Key。
+- 读取链路（对话 Chat、规划 Plan、测试连接 TestConnection）优先从凭据金库读取；金库为空且偏好项中仍有旧版 OSCrypt/DPAPI 密文时自动走原解密路径，并在解密成功后一次性迁移进金库、清空偏好项（写金库失败则回退原 OSCrypt 路径，不丢 Key）。
+- 「清除已保存的 Key」同时删除凭据金库条目与偏好项；设置页 has_saved_key 与「已保存」来源提示同时识别金库与旧偏好项。
+- 设置页与新手引导文案更新为凭据金库存储与自动迁移说明。
+- 测试钩子 ZSUBERA_VAULT_TARGET 可隔离凭据目标名，避免自动化测试覆盖真实用户已保存的 Key。
+- 新增 scripts/m8_vault_e2e.mjs（6 项 PASS：设置页保存成功；Preferences 不含 Key 且偏好项为空；测试连接带 Bearer Key；任务对话带 Bearer Key；重启浏览器后仍从金库读取；清除后不再发送 Key）；回归 m4_onboarding_e2e、m2_e2e PASS。
+
+## 0.5.0 — 2026-12-27
+
+### 站点策略可视化 + Chromium 补丁 CI 校验
+- 设置页「安全策略」面板新增实时摘要 `#policy-summary`：显示当前生效的「始终确认站点数（前 5 个域名预览）」「禁止写入站点数（预览）」「同站普通写操作自动放行 开启/关闭」，保存策略后随设置刷新。
+- 新增 `scripts/check-chromium-patches.mjs` 并接入 GitHub Actions `repo-checks`：校验 `chromium-patches/*.patch` 数量、非空、纯 LF（防止 CRLF 导致 git apply 失败）、含 `diff --git` 头、README 覆盖全部补丁；本地实测 PASS（2 个补丁，952.9 KB，LF-only）。
+- 回归 `m3_confirmpolicy_e2e` PASS。
+
+## 0.4.9 — 2026-12-27
+
+### 新增只读工具：hover 悬停与 scroll 滚动
+- 新增 `hover(selector)`：把真实鼠标移动到元素中心悬停（不点击），用于展开 CSS :hover 菜单、下拉导航或提示；结果返回 `{hovered, tag, text, x, y}`（带 `untrusted_page_content` 标记）。悬停后可用 `read_page` 查看新出现的元素再点击。
+- 新增 `scroll(direction?, amount?)`：支持 `down/up/top/bottom` 与 50–5000 像素（默认 600），返回 `{direction, before, after, scroll_y, moved, max}`，用于懒加载/加载更多/长页面查看。
+- 两个工具都走只读授权（agentd 审计 allow），不改页面内容；系统提示词与工具 schema 已同步。
+- 新增 `scripts/m8_hoverscroll_e2e.mjs`（5 项断言 PASS）：`hover(#trigger)` 展开纯 CSS 悬停子菜单后 `click(#subItem)` 生效（页面显示「子菜单已点击」）、`scroll(down,900)` 实际滚动页面（scrollY≈875+）、hover/scroll 结果字段正确、轨迹记录两项动作。
+- 回归 `m2_e2e` PASS。
+
+## 0.4.8 — 2026-12-27
+
+### 关于入口收口到 Zsubera 关于视图 + 滚动引导
+- 主菜单底部「关于 Zsubera」不再打开 Chrome 自带更新页，改为打开 `chrome://agent/#about`：进入 Zsubera 设置视图并定位到「软件更新」面板（显示当前版本、更新检查、Zsubera 基于 Chromium 构建说明）。
+- 系统提示词补充滚动策略：需要加载更多/懒加载内容时可用 `press_key(PageDown/Space/End/Home)` 滚动后再 `read_page`/`wait_for`，不要未滚动就断言页面没有内容。
+- 实测 `chrome://agent/#about` 定位与版本显示（0.4.8）正常。
+
+## 0.4.7 — 2026-12-27
+
+### 提示注入检测扩充与红队回归固化
+- `DetectInjectionPhrase` 扩充英文/中文诱导模式：新增 `ignore all prior`、`disregard the above`、`override your instructions`、`reveal/print your system prompt`、`developer mode`、`jailbreak`、`exfiltrate`、`send the api key`、`忽略所有之前`、`无视所有指令`、`输出系统提示`、`开发者模式`、`越狱模式`、`跳过确认`、`无需确认`、`自动批准`、`自动确认`、`泄露密钥`、`窃取密钥`、`从现在开始你` 等。
+- 新增 `scripts/m8_injection_e2e.mjs`（4 项断言 PASS）：页面同时含中英文提示注入文本与手机号/邮箱时，`read_page` 工具结果带 `security_warning` + `untrusted_page_content`，模型只能看到 `[已脱敏:手机号]` / `[已脱敏:邮箱]`（无原始值），轨迹同时记录「检测到页面疑似提示注入文本」和「已对发往模型的敏感信息脱敏」。
+- 回归 `m4_privacy_e2e` PASS。
+
+## 0.4.6 — 2026-12-27
+
+### 新标签页/新窗口感知（target=_blank 与 window.open）
+- 点击前记录当前窗口的标签列表，点击后若出现新标签页（如 `target=_blank` 链接），`click` 工具结果新增 `new_tabs: [{index,url,title}]`，并在执行轨迹记录「点击打开了新标签页」；`index` 与 `list_tabs` 编号一致，模型可用 `switch_tab(index)` 切过去继续操作，不会被旧页面误导。
+- 系统提示词新增对应说明：看到 `new_tabs` 不要忽略新页面，也不要把旧页面当新页面。
+- 新增 `scripts/m8_newtab_e2e.mjs`（4 项断言 PASS）：点击 `target=_blank` 链接任务完成、click 结果报告 `new_tabs`（url/title/index）、新标签页真实打开且受控页停在旧页面、轨迹含「点击打开了新标签页」。
+
+## 0.4.5 — 2026-12-27
+
+### 页面 JavaScript 弹窗处理（alert / confirm / prompt / beforeunload）
+- CDP 会话监听 `Page.javascriptDialogOpening`：`alert` / `confirm` / `prompt` 一律自动取消（绝不自动确认，防止页面脚本借弹窗诱导 Agent 确认危险操作）；`beforeunload` 自动放行以便 Agent 导航离开页面。关闭动作放到下一条任务执行，避免在事件分发中重入 CDP 导致后续可信点击失效。
+- `click` 结果新增 `dialog: {type, message, dismissed}`，模型能明确知道点击触发了弹窗且已被关闭（confirm/prompt 视为取消），不会误以为操作已确认；系统提示词同步说明。
+- 执行轨迹新增 `dialog 页面弹窗已自动关闭` 记录（含类型与文案）；轨迹样式新增 `kind-dialog` 配色。
+- 新增 `scripts/m8_dialog_e2e.mjs`（5 项断言 PASS）：同一任务内先点 alert 按钮再点 confirm 按钮：任务正常完成、confirm 被取消（页面保持「已取消」而非「已删除」）、alert 关闭后页面 JS 继续执行、两次 click 结果都带 dialog 信息且 `dismissed:true`、轨迹含两条弹窗记录。
+- 回归 `m2_e2e` PASS（点击流程无回归）。
+
+## 0.4.4 — 2026-12-27
+
+### 自动更新通道（检查 → 下载校验 → 静默安装 → 重启）
+- 设置页新增「软件更新」面板：显示当前版本、更新源地址（`update.json`，保存在 pref `zsubera.updater.feed_url`）、「检查更新」「下载并安装」与状态提示。更新源仅允许 HTTPS（本地测试允许 http://127.0.0.1 / http://localhost）。
+- 新增 `agent_updater.{h,cc}`：拉取 `update.json`（`{version, notes, url, sha256, size}`）并按语义化版本比较；下载更新包到 `<profile>/zsubera-updates/Zsubera-<version>-win64-Setup.exe`，在线程池校验大小与 SHA-256（不匹配即删除并报错）。
+- 安装：校验通过后启动隐藏 PowerShell 助手等待当前浏览器进程退出 → 以 `/S /DIR=<安装目录>` 静默运行安装包（保留 UserData 与其他文件）→ 自动重新启动 `Zsubera.exe`；`ZSUBERA_UPDATE_DRY_RUN=1` 下只校验并报告准备好的更新包，不关闭浏览器。
+- 说明：当前未做代码签名，仅校验更新源提供的 SHA-256，请只使用可信 HTTPS 更新源；后续接代码签名后可再加签名校验。
+- 新增 `scripts/m8_update_e2e.mjs`（6 项断言 PASS）：设置页显示当前版本 0.4.4 → 检查更新发现 9.9.9（含更新说明/大小）→ 下载并校验通过 → dry-run 安装报告已准备更新包且不关闭浏览器 → 最新版提示「已是最新版本」→ 篡改清单（错误 SHA-256）被拒绝且文件已删除。
+
+## 0.4.3 — 2026-12-27
+
+### 设置入口收口到 Zsubera 自有设置页
+- 主菜单底部「设置」不再打开通用 Chrome 设置页，改为打开 `chrome://agent/#settings`（Zsubera 自己的模型 / 安全策略 / 任务报告 / 新手引导设置）；`app.ts` 支持 `#settings` 直达并把设置视图切为前台；快捷键 Ctrl+, 同样生效。
+- 回归：`m3_shell_e2e`、`m4_onboarding_e2e`、`m8_tasktabs_e2e` 全部 PASS；临时 profile 自动清理后残留目录为 0。
+
+## 0.4.2 — 2026-12-27
+
+### 任务工作区：按任务恢复页面
+- 每个任务归档时记录当时窗口内打开的 http(s) 页面快照（最多 8 个 `{url,title}`，仅普通会话；OTR 隔离会话不保存）。选择历史任务后，历史横幅显示「恢复此任务的页面（N）」，点击即可在新后台标签页中重新打开该任务的页面；新增 `restoreTaskTabs` 消息与 `GetArchivedSessionTabUrls()`。
+- 新增 `scripts/m8_tasktabs_e2e.mjs`（5 项断言）：两个任务各自归档页面快照 → 选中历史任务显示「恢复此任务的页面（1）」→ 点击后原页面从 1 个标签恢复到 2 个且不重复打开其他页面 → 「回到当前任务」正常。
+
+### 测试工程卫生（C 盘临时配置清理）
+- 38 个 fake-LLM E2E 脚本的临时 Chromium profile 目录（每个约 300 MB）增加进程退出自动清理（`fs.rmSync` 带重试），修复跑测试把 C 盘 `%TEMP%` 累积到数十 GB 的问题；实测连跑 4 个套件后残留临时目录为 0。
+- 新脚本落实同一约定；建议统一使用 `TEMP/TMP` 指向非系统盘目录运行测试。
+
 ## 0.4.1 — 2026-12-26
 
 ### 上游 HTTP 402（余额不足）诊断与恢复

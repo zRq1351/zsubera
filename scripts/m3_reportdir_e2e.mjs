@@ -192,7 +192,7 @@ async function main() {
   if (!fs.existsSync(AGENTD)) {
     throw new Error('agentd.exe not found: ' + AGENTD);
   }
-  const customDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-custom-reports-'));
+  const customDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-custom-reports-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
   const siteServer = await startSiteServer();
   const llmServer = await startFakeLlm();
   const userDataDir =

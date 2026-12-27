@@ -231,8 +231,11 @@ async function main() {
   }
   const siteServer = await startSiteServer();
   const {server: llmServer, calls: llmCalls} = await startFakeLlm();
-  const userDataDir =
-      fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m7-spa-'));
+  const userDataDir = (() => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m7-spa-'));
+  process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} });
+  return d;
+})();
   log('launching chrome with profile', userDataDir);
   const chrome = spawn(CHROME, [
     `--user-data-dir=${userDataDir}`,

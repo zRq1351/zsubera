@@ -258,10 +258,10 @@ async function main() {
   if (!fs.existsSync(AGENTD)) {
     throw new Error('agentd.exe not found: ' + AGENTD);
   }
-  const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-exports-'));
+  const exportDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-exports-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
   const siteServer = await startSiteServer();
   const llmServer = await startFakeLlm();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m3-export-'));
+  const userDataDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m3-export-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
 
   log('launching chrome with profile', userDataDir, 'export dir', exportDir);
   const chrome = spawn(CHROME, [

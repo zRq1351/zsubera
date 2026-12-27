@@ -249,7 +249,7 @@ async function main() {
   }
   const {server: siteServer, stats} = await startSiteServer();
   const {server: llmServer, calls: llmCalls} = await startFakeLlm();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m3-plan-'));
+  const userDataDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m3-plan-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
   const sessionsFile =
       path.join(userDataDir, 'Default', 'zsubera-agent-sessions.json');
 

@@ -23,6 +23,8 @@ jobs:
           node-version: 22
       - name: Repository and release checklist
         run: node scripts/release-check.mjs
+      - name: Chromium patch set check (LF-only, headers, README coverage)
+        run: node scripts/check-chromium-patches.mjs
 
   agentd:
     runs-on: windows-latest

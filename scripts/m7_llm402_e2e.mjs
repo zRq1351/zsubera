@@ -252,7 +252,7 @@ async function main() {
     throw new Error('agentd.exe not found: ' + AGENTD);
   }
   const {server: llmServer, state: llm} = await startFakeLlm();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m7-llm402-'));
+  const userDataDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m7-llm402-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
   log('launching chrome with profile', userDataDir);
   const chrome = spawn(CHROME, [
     `--user-data-dir=${userDataDir}`,

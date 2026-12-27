@@ -1,5 +1,5 @@
 // Copyright 2026 The Zsubera Authors
-// Zsubera 0.4.0 per-user installer (no administrator rights required).
+// Zsubera 0.5.1 per-user installer (no administrator rights required).
 // The installer binary is a small stub with the portable release zip (plus the
 // launcher and uninstaller) appended, followed by a 32-byte footer:
 // magic "ZSUBERASETUP0001" + int64 payload offset + int64 payload size.
@@ -18,10 +18,9 @@ using Microsoft.Win32;
 static class SetupCore
 {
     public const string AppName = "Zsubera";
-    public const string AppVersion = "0.4.0";
+    public const string AppVersion = "0.5.1";
     public const string Publisher = "Zsubera";
     public const string Magic = "ZSUBERASETUP0001";
-    public const string PayloadFolder = "Zsubera-0.4.0-win64";
     public const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zsubera";
 
     public static string DefaultDir()
@@ -147,19 +146,24 @@ static class SetupCore
 
             long doneBytes = 0;
             int lastPercent = -1;
-            long rootLen = (PayloadFolder + "/").Length;
             using (ZipArchive zip = ZipFile.OpenRead(tmpZip))
             {
                 foreach (ZipArchiveEntry e in zip.Entries)
                 {
                     string name = e.FullName.Replace('\\', '/');
-                    // Strip the top-level release folder inside the zip.
-                    string rel;
-                    if (name == PayloadFolder || name == PayloadFolder + "/") continue;
-                    if (name.StartsWith(PayloadFolder + "/", StringComparison.OrdinalIgnoreCase))
-                        rel = name.Substring((int)rootLen);
-                    else
-                        rel = name;
+                    // Strip any top-level "Zsubera-<version>-win64/" release
+                    // folder inside the zip so version bumps need no rebuild.
+                    string rel = name;
+                    int slash = name.IndexOf('/');
+                    if (slash > 0)
+                    {
+                        string first = name.Substring(0, slash);
+                        if (first.StartsWith("Zsubera-", StringComparison.OrdinalIgnoreCase) &&
+                            first.EndsWith("-win64", StringComparison.OrdinalIgnoreCase))
+                        {
+                            rel = name.Substring(slash + 1);
+                        }
+                    }
                     rel = rel.Replace('/', Path.DirectorySeparatorChar);
                     if (rel.Length == 0) continue;
                     string dest = Path.GetFullPath(Path.Combine(targetDir, rel));

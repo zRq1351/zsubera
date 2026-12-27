@@ -328,7 +328,7 @@ async function main() {
   }
   const siteServer = await startSiteServer();
   const {server: llmServer} = await startFakeLlm();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m2-policy-'));
+  const userDataDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m2-policy-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
 
   log('launching chrome with profile', userDataDir);
   const chrome = spawn(CHROME, [

@@ -228,7 +228,7 @@ async function main() {
   }
   const siteServer = await startSiteServer();
   const llmServer = await startFakeLlm();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m3-historyfilter-'));
+  const userDataDir = (() => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m3-historyfilter-')); process.on('exit', () => { try { fs.rmSync(d, {recursive: true, force: true, maxRetries: 2}); } catch (e) {} }); return d; })();
   const env = {...process.env};
   delete env.ZSUBERA_EXPORT_DIR;
 
