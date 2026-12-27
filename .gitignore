@@ -1,12 +1,6 @@
 # Rust
 agentd/target/
 
-# Node / Electron
-node_modules/
-zsubera/release/
-zsubera/dist/
-zsubera/node_modules/
-
 # Demo runtime state
 product/.profiles/
 
