@@ -1,0 +1,13 @@
+name: runner-smoke
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: [self-hosted, Windows, X64, zsubera-builder]
+    steps:
+      - name: Echo runner info
+        shell: pwsh
+        run: |
+          Write-Host "runner smoke ok on $env:COMPUTERNAME user=$env:USERNAME"
