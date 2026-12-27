@@ -44,6 +44,8 @@ pub const ALLOWED_ACTION_TYPES: &[&str] = &[
     "select_option",
     "press_key",
     "close_tab",
+    "upload",
+    "download",
     "call_api",
     "snapshot",
 ];

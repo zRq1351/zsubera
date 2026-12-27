@@ -86,6 +86,7 @@ check('required tracked files present', () => {
     'chromium-patches/README.md',
     'chromium-patches/0001-toolchain-env.patch',
     'chromium-patches/0002-zsubera-product.patch',
+    'chromium-patches/0003-zsubera-0.5.1.patch',
     '.gitattributes', '.gitignore', '.github/workflows/build.yml',
     'scripts/package-release.mjs', 'scripts/package-setup.mjs',
     'scripts/eval-summary.mjs', 'scripts/lib/zip.mjs', 'scripts/release-check.mjs',
@@ -132,7 +133,8 @@ check('.gitattributes pins patch files to LF', () => {
 check('chromium patch set invariants', () => {
   const p1 = fs.readFileSync(path.join(REPO, 'chromium-patches/0001-toolchain-env.patch'));
   const p2 = fs.readFileSync(path.join(REPO, 'chromium-patches/0002-zsubera-product.patch'));
-  for (const [label, buf] of [['0001', p1], ['0002', p2]]) {
+  const p3 = fs.readFileSync(path.join(REPO, 'chromium-patches/0003-zsubera-0.5.1.patch'));
+  for (const [label, buf] of [['0001', p1], ['0002', p2], ['0003', p3]]) {
     if (buf.includes(0x0d)) {
       throw new Error(`${label}: contains CR bytes (patches must stay LF)`);
     }
@@ -143,13 +145,18 @@ check('chromium patch set invariants', () => {
   }
   const t1 = p1.toString('utf8');
   const t2 = p2.toString('utf8');
+  const t3 = p3.toString('utf8');
   const n1 = (t1.match(/^diff --git /gm) || []).length;
   const n2 = (t2.match(/^diff --git /gm) || []).length;
+  const n3 = (t3.match(/^diff --git /gm) || []).length;
   if (n1 !== 1) {
     throw new Error(`0001-toolchain-env.patch: expected 1 file, found ${n1}`);
   }
   if (n2 !== 87) {
     throw new Error(`0002-zsubera-product.patch: expected 87 files, found ${n2}`);
+  }
+  if (n3 !== 17) {
+    throw new Error(`0003-zsubera-0.5.1.patch: expected 17 files, found ${n3}`);
   }
   if (!t1.includes('ui/gfx/color_space_win.cc')) {
     throw new Error('0001: missing ui/gfx/color_space_win.cc');
@@ -157,7 +164,14 @@ check('chromium patch set invariants', () => {
   if (!t2.includes('chrome/browser/agent/agent_service.cc')) {
     throw new Error('0002: missing chrome/browser/agent/agent_service.cc');
   }
-  return '1 + 87 files, LF, no docs';
+  for (const p of ['chrome/browser/agent/agent_settings.cc',
+                   'chrome/browser/agent/agent_updater.cc',
+                   'chrome/browser/resources/agent/app.ts']) {
+    if (!t3.includes(p)) {
+      throw new Error(`0003: missing ${p}`);
+    }
+  }
+  return '1 + 87 + 17 files, LF, no docs';
 });
 
 check('E2E inventory matches README claims', () => {

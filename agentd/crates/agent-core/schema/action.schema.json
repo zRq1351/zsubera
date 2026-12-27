@@ -8,7 +8,7 @@
   "properties": {
     "id": { "type": "string", "minLength": 1 },
     "type": {
-      "enum": ["navigate", "read_page", "query_ax", "query_dom", "click", "fill", "call_api", "snapshot"]
+      "enum": ["navigate", "read_page", "query_ax", "query_dom", "click", "fill", "select_option", "press_key", "close_tab", "upload", "download", "call_api", "snapshot"]
     },
     "risk": {
       "enum": ["read", "write_same_site", "write_cross_site", "funds_identity"]

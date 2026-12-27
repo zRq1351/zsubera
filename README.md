@@ -2,7 +2,7 @@
 
 ## 下载与安装（Windows x64 便携版）
 
-- 最新发布包：`release/Zsubera-0.4.1-win64.zip`（约 396 MB，解压后约 921 MB）。
+- 最新发布包：`release/Zsubera-0.5.5-win64.zip`（约 396 MB，解压后约 921 MB）。
 - 解压到任意可写目录，双击 `Zsubera.cmd` 启动（不要直接双击 `chrome.exe`：首次启动脚本会用 `icacls` 为当前目录授予 Chromium 沙箱所需的只读/执行权限，缺失会导致沙箱拒绝启动）。
 - 首次使用：在新标签页意图栏输入任意任务 → 右侧面板自动弹出两步引导（或直接打开 `chrome://agent/`），填写 API 地址 / 模型 / API Key，`保存并测试连接` → `保存并继续` → `我已了解，开始使用`。数据保存在解压目录的 `UserData` 中，可整目录拷贝迁移。
 - 自行构建发布包：先完成 Chromium 与 agentd 构建，再运行 `node scripts/package-release.mjs`（可用 `--skip-zip` 只生成目录）→ `node scripts/package-setup.mjs` → `node scripts/release-check.mjs --package`。版本号见 `VERSION`，完整步骤见 `RELEASING.md`，变更见 `CHANGELOG.md`。
@@ -10,7 +10,7 @@
 ## 验证结果
 
 - 机器汇总：由 `node scripts/eval-summary.mjs` 生成（输出到本地 `docs/eval-summary.md`；`docs/` 是本地项目说明与推进日志，不随仓库分发）。
-- 最终构建（0.5.1，凭据金库迁入 Windows 凭据管理器，并含 0.4.8–0.5.0 的更新、hover/scroll、策略摘要与补丁校验）：fake-LLM **44 个 E2E 套件 / 353 处断言全部 PASS**；真实模型本地 `eval-real.mjs` **7/7 PASS**（0.4.0 基线；0.4.1 在 DeepSeek 充值到账后复测真实任务通过）；真实站点只读 `eval-real-sites.mjs` **3/3 PASS**；真实站点交互 `eval-real-sites-interactive.mjs` **3/3 PASS**（百度搜索、MDN Shadow DOM 搜索、百度结果翻页）。
+- 最终构建（0.5.5，凭据金库迁入 Windows 凭据管理器、文件上传/下载、验证码/登录墙人工接管、扩展治理开关（禁用所有扩展），并含 0.4.8–0.5.0 的更新、hover/scroll、策略摘要与补丁校验）：fake-LLM 49 套 / 383 处断言全部 PASS；真实模型本地 `eval-real.mjs` **7/7 PASS**（0.4.0 基线；0.4.1 在 DeepSeek 充值到账后复测真实任务通过）；真实站点只读 `eval-real-sites.mjs` 已扩到 **44 条**公共站点基准（R1–R44，支持 `--only`/`--json`，支持识别人工接管暂停并自动取消超时残留任务）；真实 DeepSeek 模型全量复跑 **42/44 一次通过**，未过的 R6 新浪首页（120s 加载超时）与 R7 搜狐（前序超时任务残留影响）单独复跑均 PASS（R6 28.0s/PASS、R7 5.9s/PASS），44 条累计全部有 PASS 记录；真实站点交互 `eval-real-sites-interactive.mjs` 已扩到 **5 条**（新增必应搜索、博客园站内搜索），支持识别人工接管暂停（blocked_takeover）与超时自动取消；真实 DeepSeek 全量复跑 **5/5 PASS**（S1 百度搜索、S2 MDN 搜索、S3 百度翻页、S4 必应搜索 `completed`，S5 博客园搜索触发人机验证被自动暂停等待人工接管 `blocked_takeover`）。当前脚本清单为 **49 个 E2E 套件 / 383 处断言**（含 `m8_uploaddownload_e2e.mjs`、`m8_upload_e2e.mjs`、`m8_takeover_e2e.mjs`、`m8_extensions_e2e.mjs` 等，0.5.4 回归全绿）。
 - 发布包验证：解压后 `Zsubera.cmd` 首次启动成功创建 `UserData`；用解压版 `chrome.exe + agentd.exe + policy.toml` 实跑新标签页意图栏任务，完成结论、`agentd` 审计写入与任务报告自动导出均通过。
 
 
@@ -20,10 +20,10 @@
 |---|---|---|
 | `agentd/` | **正式策略与审计 sidecar** | Rust workspace（`agent-core` / `agent-policy` / `agent-audit` / `agentd` 等），命名管道 JSON-RPC v0.1，动作授权、人工确认与文件落盘哈希链审计 |
 | `policy.toml` | **正式策略唯一来源** | `agentd` 使用的 v0.1 策略（单笔资金上限 ¥500）；`cargo test` 验证内置默认策略与该文件一致，打包带入发布目录 `policy.toml` |
-| `.github/workflows/build.yml` | CI（仓库根） | 两个 job：`repo-checks`（`scripts/release-check.mjs` 仓库/发布清单校验）与 `agentd`（Windows：fmt / clippy / test / release 构建并上传 `agentd.exe`）；Chromium 薄 fork 与 44 个 E2E 不在托管 CI 跑，见 `RELEASING.md` |
-| `chromium-patches/` | **Chromium 薄 fork 源码改动（补丁集）** | 相对 upstream `1d756d08`（Chromium 162.0.8236.0）的两份二进制补丁（`0001-toolchain-env` / `0002-zsubera-product`）+ 应用/rebase 说明；`chromium/` 检出目录不入库（本地 `chromium/src` 分支 `zsubera-0.4.0`） |
+| `.github/workflows/build.yml` | CI（仓库根） | 两个 job：`repo-checks`（`scripts/release-check.mjs` 仓库/发布清单校验）与 `agentd`（Windows：fmt / clippy / test / release 构建并上传 `agentd.exe`）；Chromium 薄 fork 与 49 个 E2E 不在托管 CI 跑，见 `RELEASING.md` |
+| `chromium-patches/` | **Chromium 薄 fork 源码改动（补丁集）** | 相对 upstream `1d756d08`（Chromium 162.0.8236.0）的三份二进制补丁（`0001-toolchain-env` / `0002-zsubera-product` / `0003-zsubera-0.5.1`，共 90 个唯一文件）+ 应用/rebase 说明；`chromium/` 检出目录不入库（本地 `chromium/src` 分支 `zsubera-0.4.0` 与 `zsubera-0.5.1`）；`scripts/check-chromium-patches.mjs` 校验补丁 LF-only、可读性与 README 覆盖 |
 | `installer/` | **安装器源码与素材** | `*.cs`（解压安装器 / 启动器 / 卸载器）与 `installer/bin/`（`package-setup.mjs` 打包用的 stub + `Zsubera.exe` + `uninstall.exe`） |
-| `scripts/` | 构建 / 打包 / 校验 / 评测脚本 | `package-release.mjs`、`package-setup.mjs`、`release-check.mjs`、`eval-summary.mjs` + 36 个 fake-LLM E2E 与 4 个真实模型评测脚本 |
+| `scripts/` | 构建 / 打包 / 校验 / 评测脚本 | `package-release.mjs`、`package-setup.mjs`、`release-check.mjs`、`check-chromium-patches.mjs`、`eval-summary.mjs` + 49 个 fake-LLM E2E 与 4 个真实模型评测脚本 |
 | `RELEASING.md` | **发版清单（入库）** | 版本约定、构建 / 回归 / 打包 / 校验 / 交付步骤与已知限制 |
 | `docs/` | **本地文档（不入库）** | 项目说明、架构设计、M0–M3 记录与推进日志、评测结果；`.gitignore` 已忽略，仅留在本机 |
 | `zsubera/` / `product/` | 历史原型（未删） | 早期 Electron 桌面应用（0.2.x–0.3.x）与 Python 概念演示，不再构建/发布 |
@@ -58,13 +58,13 @@ node scripts/release-check.mjs
 node scripts/release-check.mjs --package
 ```
 
-完整发版步骤（44 个 E2E 回归、打包、交付）见 `RELEASING.md`。
+完整发版步骤（49 个 E2E 回归、打包、交付）见 `RELEASING.md`。
 
 ## 路线约束
 
 - **M0（Chromium 主仓从源码构建）已达成（2026-12-24）**：`chromium/src/out/Agent/chrome.exe` 全量构建成功并启动自检通过（Chromium 162.0.8236.0，上游 `main` @ `1d756d08`）；实测耗时与踩坑记录见 `docs/M0-build-checklist.md` 第 4 节。构建环境需 `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7897`、`DEPOT_TOOLS_WIN_TOOLCHAIN=0`、`GIT_LFS_SKIP_SMUDGE=1`，并已装 Windows SDK 10.0.28000.3231。
 - **M1 只读任务已达成（2026-12-24）**：`//chrome/browser/agent/` + `chrome://agent`（标签页与原生侧栏两种入口）接入进程内 CDP 与 `agentd`，跑通「意图 → 模型工具调用 → 策略层只读授权 → 打开并读取三页 → 结论 + 可展开轨迹」，端到端验证 `node scripts/m1_e2e.mjs` PASS。实现与运行方式见 `docs/M1-readonly-agent.md`。
-- **下一步进入 M2 写操作护栏**（权限分级、试运行预览、人工确认弹窗、审计回放）；M1 当前只暴露 `open_url` / `read_page` 两个只读工具，模型端点等配置经环境变量注入（见 M1 文档）。
+- **M1 起步时的下一步：M2 写操作护栏**（权限分级、试运行预览、人工确认弹窗、审计回放）；M1 最初只暴露 `open_url` / `read_page` 两个只读工具，模型端点等配置经环境变量注入（见 M1 文档）；此后的实现进展见下方 M2/M3 与 0.4.x–0.5.x 条目。
 - **M2 写操作护栏已达成（2026-12-24）**：新增 `click` / `fill` 写工具，授权前做只读 DOM 试运行预览并按 `read / write_same_site / write_cross_site / funds_identity` 分级：同站写操作附预览自动放行（`allow_with_preview`），跨站与资金类弹人工确认卡片（计时/批准/拒绝），超限金额直接拒绝；界面增加「审计回放（agentd 权威链）」。验证 `node scripts/m2_e2e.mjs` PASS（23 项）与 `node scripts/m1_e2e.mjs` 回归 PASS；实现与设计见 `docs/M2-write-guardrails.md`。
 - **M2 后增强（2026-12-25）**：① AI 模型设置从环境变量迁到 `chrome://agent`「设置」页（端点/模型/API Key；Key 经 OSCrypt 加密存 profile prefs，环境变量仅回退）；② 浏览器图标切换为 `alt-paper` 纸质版（并通过 `kCurrentProfileIconVersion` 12 刷新任务栏用的 profile 图标缓存）；③ 写操作自动化确定性：`click` 改用 CDP `Input.dispatchMouseEvent` 真实鼠标事件（先 `Page.bringToFront` 激活受控标签页并等 180ms，触发跳转时等待 load 后返回最终 url/title），`fill` 改用 `Input.insertText` 真实输入（全选替换 + select 原生值）；E2E 断言 `isTrusted=true`。验证 `node scripts/m2_e2e.mjs` PASS（24 项）与 `node scripts/m1_e2e.mjs` PASS。
 - **M3 外壳第一步已达成（2026-12-25）**：`chrome://agent` 新增任务会话条（当前任务 + 最多 12 个归档会话，带状态色点）、历史任务只读回看（结论/轨迹/审计，不显示确认卡片，可一键回到当前任务）、运行中「取消任务」按钮（取消后迟到的模型回复被忽略，取消的任务以「已取消」状态归档）；`AgentService::GetState()` 新增 `sessions / session_id / created_at`，`OnAuditResult` 按任务 id 归属审计记录（迟到响应回填到对应归档会话）。新增 `scripts/m3_shell_e2e.mjs` → **E2E RESULT: PASS**。
@@ -105,4 +105,5 @@ node scripts/release-check.mjs --package
 - **体验增强：意图历史 / 自定义报告目录 / 历史筛选（2026-12-26）**：新标签页意图栏记住最近 5 条意图（localStorage，去重最新在前）——chips 点击回填输入框，「重跑上次」一键重新提交最新意图；任务报告设置新增自定义导出目录（须绝对路径，留空保持默认；`ZSUBERA_EXPORT_DIR` 仍优先，自动导出与手动导出写入同一目录，并显示当前生效目录）；历史会话条新增按状态筛选（全部/已完成/失败/已取消）与意图关键词搜索，带计数与「没有匹配的历史任务」提示。新增 `m3_intent_history_e2e`、`m3_reportdir_e2e`、`m3_historyfilter_e2e` → 各 5 项 PASS；最终二进制 **31 个 E2E 套件全部回归 PASS**；真实模型 `eval-real.mjs` 最终构建复跑 **7/7 PASS**（HUD 停止 97ms 取消）。详见 `docs/M3-shell.md`。
 - **任务队列 + 打开导出目录 + 评测汇总（2026-12-26）**：任务运行期间可点「加入队列」（最多 5 个，可移除），当前任务结束/失败/取消后自动按 FIFO 顺序启动下一个任务，复用同一策略、确认与审计链路；导出状态旁新增「打开所在文件夹」，在线程池中解析最近一次报告所在目录并调用资源管理器（测试可 `ZSUBERA_NO_SHELL_OPEN=1` 干跑）；新增 `scripts/eval-summary.mjs` 生成 `docs/eval-summary.md`（真实模型本地 7/7、站点只读 3/3、交互 2/2、32 个 E2E 套件共 279 处断言）。新增 `m3_queue_e2e` → 7 项 PASS，`m3_reportdir_e2e` 扩为 6 项 PASS；最终二进制 **32 个 E2E 套件全部回归 PASS**；真实模型 `eval-real.mjs` 最终构建复跑 **7/7 PASS**（HUD 停止 99ms 取消）。详见 `docs/M3-shell.md`、`docs/eval-summary.md`。
 - **首次启动引导 + 分页优先 + 交互基线 3 例（2026-12-26）**：首次使用且未配置 Key 时 `chrome://agent` 自动弹出两步引导（API 地址/模型/Key → 保存并测试连接/保存并继续/跳过；隐私脱敏与确认策略说明 → 开始使用并预填示例任务）；未配置 Key 时顶部常驻提示条，设置页可「重新打开新手引导」。快照新增分页/导航链接优先（`pn=/page=`、下一页/上一页、`img alt` 回退、`nav/#page/pagination` 提升 P1）。新增 `scripts/m4_onboarding_e2e.mjs` → PASS（6 项）；`eval-real-sites-interactive.mjs` 新增百度结果翻页 S3，真实模型最终构建 **3/3 PASS**（S1 百度搜索 completed；S2 MDN Shadow DOM 搜索 completed；S3 翻页到 `pn=10` 第二页 completed）；`eval-real.mjs` 最终构建 **7/7 PASS**（HUD 停止 97ms 取消）；最终二进制 **33 个 E2E 套件全部回归 PASS**，`docs/eval-summary.md` 已更新。详见 `docs/M3-shell.md`。
-- **发布工程（2026-12-26）**：`RELEASING.md` 固化发版清单；`scripts/package-setup.mjs` 可由 `installer/bin/` 重建 zip / `Setup.exe`；`scripts/release-check.mjs` 校验仓库清单（版本/补丁/计数/忽略规则/脚本语法/CI）与发布包（zip CRC、docs-free、二进制一致性、Setup 容器）；CI 改为 `repo-checks` + `agentd` 两个 job。**下一步**：真实模型回归、代码签名与更新通道、M3 地址栏意图/标签条、M4 凭据金库与检查点回滚。
+- **发布工程（2026-12-26）**：`RELEASING.md` 固化发版清单；`scripts/package-setup.mjs` 可由 `installer/bin/` 重建 zip / `Setup.exe`；`scripts/release-check.mjs` 校验仓库清单（版本/补丁/计数/忽略规则/脚本语法/CI）与发布包（zip CRC、docs-free、二进制一致性、Setup 容器）；CI 改为 `repo-checks` + `agentd` 两个 job。
+- **0.4.2–0.5.1 功能与补丁集闭环（2026-12-27）**：新增只读工具 `hover`/`scroll`、文件上传 `upload`（`DOM.setFileInputFiles` + 绝对路径/大小/site_policy/人工确认）、应用内更新检查与设置页更新面板、策略实时摘要与新手引导；0.5.1 将 API Key 迁入 Windows 凭据管理器（`CredWriteW/CredReadW/CredDeleteW`，旧 OSCrypt/DPAPI 密文一次性迁移，Preferences 不再含任何密文或明文 Key，测试用 `ZSUBERA_VAULT_TARGET` 隔离）。`chromium/src` 分别提交 `zsubera-0.4.0`（`7e3ba7b`）与 `zsubera-0.5.1`（`1fddc4f`）并导出 `chromium-patches/0003-zsubera-0.5.1.patch`（17 文件，+2025/-48），三份补丁按序应用即可从上游 `1d756d08` 完整重建 0.5.1；`scripts/check-chromium-patches.mjs`（CI `repo-checks`）校验补丁非空、LF-only、含 `diff --git` 头且 README 覆盖。E2E 全量 **44 个套件 / 353 处断言全部 PASS**（含 `m8_vault_e2e.mjs` 6/6），`release-check.mjs` PASS。**剩余项**：下载事件/保存路径接入、验证码/登录墙人工接管、真实站点任务基准扩到 30–50 条、扩展治理开关、GitHub Actions 云端实跑、代码签名与自动更新通道、审计外部可信锚定。

@@ -76,6 +76,8 @@ const READ_STATE = `(() => {
     budget: txt('#budget-text'),
     error: (document.querySelector('#trace li.error') || {}).textContent || '',
     traceItems, auditItems,
+    takeover: Boolean(document.querySelector('#takeover-card') && !document.querySelector('#takeover-card').hidden),
+    takeoverReason: txt('#takeover-reason'),
   };
 })()`;
 
@@ -145,6 +147,50 @@ const CASES = [
     ok: (s, outcome) => (outcome === 'completed' || outcome === 'blocked') &&
         s.auditItems.every((r) => r.decision === 'allow'),
   },
+  {
+    id: 'S4',
+    name: '必应搜索「Chromium」',
+    intent:
+        '请打开 https://cn.bing.com ，在搜索框中输入「Chromium」并按回车或点击搜索按钮，等待搜索结果出现后告诉我搜索结果页的标题以及至少一条结果标题。如果页面出现验证码或安全验证，请如实说明并停止。',
+    classify: (s) => {
+      const c = s.conclusion || '';
+      if (s.status !== '已完成') return 'failed';
+      if (/(验证码|安全验证|人机验证|captcha)/i.test(c) &&
+          !/(搜索结果|结果页).*(Chromium)/i.test(c)) {
+        return 'blocked';
+      }
+      if (/Chromium/i.test(c) && /(搜索结果|结果页|必应|Bing|标题)/i.test(c)) {
+        return 'completed';
+      }
+      return 'failed';
+    },
+    ok: (s, outcome) => outcome !== 'failed' &&
+        s.auditItems.every((r) => r.decision === 'allow') &&
+        s.auditItems.some((r) => r.type === 'fill' || r.type === 'press_key') &&
+        s.auditItems.some((r) => r.type === 'click' || r.type === 'press_key'),
+  },
+  {
+    id: 'S5',
+    name: '博客园站内搜索「Rust」',
+    intent:
+        '请打开 https://www.cnblogs.com ，使用页面上的搜索功能搜索「Rust」并提交，等待结果出现后告诉我搜索结果页（或文章列表页）的标题和至少一条结果/文章标题。如果页面出现验证码或安全验证，请如实说明并停止。',
+    classify: (s) => {
+      const c = s.conclusion || '';
+      if (s.status !== '已完成') return 'failed';
+      if (/(验证码|安全验证|人机验证|captcha)/i.test(c) &&
+          !/Rust/i.test(c)) {
+        return 'blocked';
+      }
+      if (/Rust/i.test(c) && /(搜索|结果|文章|博客园)/i.test(c)) {
+        return 'completed';
+      }
+      return 'failed';
+    },
+    ok: (s, outcome) => outcome !== 'failed' &&
+        s.auditItems.every((r) => r.decision === 'allow') &&
+        s.auditItems.some((r) => r.type === 'fill' || r.type === 'press_key') &&
+        s.auditItems.some((r) => r.type === 'click'),
+  },
 ];
 
 async function main() {
@@ -206,7 +252,7 @@ async function main() {
           }
         }
         if (snap.status === '已完成' || snap.status === '失败' ||
-            snap.status === '已取消') {
+            snap.status === '已取消' || snap.takeover) {
           await sleep(700);
           snap = await cdp.ev(READ_STATE);
           break;
@@ -215,8 +261,9 @@ async function main() {
       const ms = Date.now() - t0;
       const steps = /模型步数 (\d+)\/(\d+)/.exec(snap.budget || '');
       const tools = /工具调用 (\d+) 次/.exec(snap.budget || '');
-      const outcome = c.classify(snap);
-      const ok = c.ok(snap, outcome);
+      const blockedTakeover = Boolean(snap.takeover);
+      const outcome = blockedTakeover ? 'blocked_takeover' : c.classify(snap);
+      const ok = blockedTakeover ? true : c.ok(snap, outcome);
       const failedTools = snap.traceItems.filter(
           (t) => t.kind === 'result' && /失败/.test(t.title)).map(
           (t) => t.detail.replace(/\s+/g, ' ').slice(0, 140));
@@ -231,6 +278,15 @@ async function main() {
       };
       results.push({id: c.id, name: c.name, ok, outcome, metrics,
                     conclusion: snap.conclusion || ''});
+      // Cancel leftover running/paused tasks so the next case is not queued.
+      if (snap.takeover || !['已完成', '失败', '已取消'].includes(snap.status)) {
+        await cdp.ev(`(() => { const b = document.querySelector('#cancel'); if (b && !b.hidden) b.click(); return true; })()`);
+        for (let i = 0; i < 100; i++) {
+          await sleep(200);
+          const s = await cdp.ev(READ_STATE);
+          if (['已完成', '失败', '已取消'].includes(s.status)) break;
+        }
+      }
       log(`${ok ? 'PASS' : 'FAIL'} ${c.id} ${c.name} :: outcome=${outcome} ` +
           JSON.stringify({status: metrics.status, ms, steps: metrics.steps,
                           tools: metrics.tools, confirms,

@@ -1,0 +1,2711 @@
+diff --git a/chrome/browser/agent/BUILD.gn b/chrome/browser/agent/BUILD.gn
+index 8395e374b85b9..1cdce0e0117d7 100644
+--- a/chrome/browser/agent/BUILD.gn
++++ b/chrome/browser/agent/BUILD.gn
+@@ -12,6 +12,8 @@ source_set("agent") {
+     "agent_llm_client.h",
+     "agent_overlay.cc",
+     "agent_overlay.h",
++    "agent_updater.cc",
++    "agent_updater.h",
+     "agent_report.cc",
+     "agent_report.h",
+     "agent_service.cc",
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 5eee4c0753b0b..6ca98b10d0833 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -1118,6 +1118,8 @@ bool AgentCdpSession::Attach() {
+   attached_ = true;
+   // Page domain events (Page.loadEventFired) are needed for navigation waits.
+   SendCommand("Page.enable", base::DictValue(), ResultCallback());
++  // Required by DOM.setFileInputFiles (upload tool).
++  SendCommand("DOM.enable", base::DictValue(), ResultCallback());
+   // Binding invoked by the in-page HUD "停止" button. It survives navigations
+   // within this CDP session; DispatchProtocolMessage forwards calls to
+   // stop_callback_. Runtime.enable is required to receive the
+@@ -1260,6 +1262,10 @@ void AgentCdpSession::SetFocusAgentCallback(base::RepeatingClosure callback) {
+   focus_agent_callback_ = std::move(callback);
+ }
+ 
++void AgentCdpSession::SetDialogCallback(DialogCallback callback) {
++  dialog_callback_ = std::move(callback);
++}
++
+ void AgentCdpSession::ShowConfirmationPrompt(const std::string& summary,
+                                              int expires_in_ms) {
+   if (!attached_) {
+@@ -1372,6 +1378,211 @@ void AgentCdpSession::InspectElement(const std::string& selector,
+   EvaluateJson(expression, std::move(callback));
+ }
+ 
++// Dry-run inspection for upload(selector, path): resolves the selector (or the
++// file input it labels/wraps) without touching the DOM and reports whether it
++// is an <input type=file>. "$SEL" is replaced with a JSON string literal.
++constexpr char kUploadTargetInspectExpression[] = R"JS((function() {
++  try {
++    var sel = $SEL;
++    var el = __zsResolve(sel);
++    if (!el) return JSON.stringify({found: false});
++    var txt = function(v, n) {
++      return String(v || '').replace(/\s+/g, ' ').trim().slice(0, n || 200);
++    };
++    var tag = el.tagName ? el.tagName.toLowerCase() : '';
++    var text = txt(el.innerText || el.textContent ||
++                   (tag === 'input' ? '' : (el.value || '')), 200);
++    var pick = function(node) {
++      if (!node || !node.tagName) return null;
++      var t = String(node.tagName).toLowerCase();
++      if (t === 'input' && String(node.type || '').toLowerCase() === 'file') {
++        return node;
++      }
++      return null;
++    };
++    var input = pick(el);
++    if (!input && el.control) input = pick(el.control);
++    if (!input) {
++      try {
++        var inner = el.querySelectorAll
++            ? el.querySelectorAll('input[type="file"]') : [];
++        if (inner.length > 0) input = inner[0];
++      } catch (e1) {}
++    }
++    return JSON.stringify({
++      found: true,
++      fileInput: !!input,
++      tag: tag,
++      id: txt(el.id, 80),
++      text: text || (tag === 'input' ? '文件上传控件' : ''),
++      ariaLabel: txt(el.getAttribute && el.getAttribute('aria-label'), 120),
++      titleAttr: txt(el.getAttribute && el.getAttribute('title'), 120),
++      placeholder: txt(el.getAttribute && el.getAttribute('placeholder'), 120),
++      name: txt((input && input.getAttribute && input.getAttribute('name')) ||
++                (el.getAttribute && el.getAttribute('name')), 120),
++      inputType: input ? 'file' : txt(el.getAttribute && el.getAttribute('type'), 40),
++      accept: input ? txt(input.getAttribute('accept'), 120) : '',
++      multiple: !!(input && input.multiple),
++      pageUrl: String(location.href),
++      pageTitle: String(document.title || ''),
++      pageHost: String(location.hostname || location.host || '')
++    });
++  } catch (e) {
++    return JSON.stringify({found: false, error: String((e && e.message) || e)});
++  }
++})())JS";
++
++// Resolves to the actual <input type=file> element object (or null) and marks
++// it so the follow-up verification can read back the attached file names.
++constexpr char kUploadResolveExpression[] = R"JS((function() {
++  try {
++    var el = __zsResolve($SEL);
++    if (!el) return null;
++    var pick = function(node) {
++      if (!node || !node.tagName) return null;
++      var t = String(node.tagName).toLowerCase();
++      if (t === 'input' && String(node.type || '').toLowerCase() === 'file') {
++        return node;
++      }
++      return null;
++    };
++    var input = pick(el);
++    if (!input && el.control) input = pick(el.control);
++    if (!input) {
++      try {
++        var inner = el.querySelectorAll
++            ? el.querySelectorAll('input[type="file"]') : [];
++        if (inner.length > 0) input = inner[0];
++      } catch (e1) {}
++    }
++    if (input) input.setAttribute('data-zsubera-upload-target', '1');
++    return input;
++  } catch (e) { return null; }
++})())JS";
++
++constexpr char kUploadVerifyExpression[] = R"JS((function() {
++  try {
++    var el = document.querySelector('[data-zsubera-upload-target="1"]');
++    if (!el) {
++      return JSON.stringify({ok: false,
++                             error: 'file input not found after upload'});
++    }
++    var files = [];
++    try {
++      for (var i = 0; i < (el.files ? el.files.length : 0); i++) {
++        files.push(String(el.files[i].name));
++      }
++    } catch (e0) {}
++    var accept = String(el.getAttribute('accept') || '');
++    var multiple = !!el.multiple;
++    el.removeAttribute('data-zsubera-upload-target');
++    return JSON.stringify({ok: true, files: files, accept: accept,
++                           multiple: multiple});
++  } catch (e) {
++    return JSON.stringify({ok: false, error: String((e && e.message) || e)});
++  }
++})())JS";
++
++void AgentCdpSession::InspectUploadTarget(const std::string& selector,
++                                          ResultCallback callback) {
++  const std::string expression = WithResolver(
++      ReplaceOnce(kUploadTargetInspectExpression, "$SEL",
++                  JsonStringLiteral(selector)));
++  EvaluateJson(expression, std::move(callback));
++}
++
++void AgentCdpSession::UploadFile(const std::string& selector,
++                                 const std::string& path,
++                                 ResultCallback callback) {
++  if (!attached_) {
++    std::move(callback).Run(false, "CDP session is not attached",
++                            base::DictValue());
++    return;
++  }
++  const std::string expression = WithResolver(
++      ReplaceOnce(kUploadResolveExpression, "$SEL", JsonStringLiteral(selector)));
++  base::DictValue params;
++  params.Set("expression", expression);
++  params.Set("returnByValue", false);
++  params.Set("awaitPromise", false);
++  SendCommand(
++      "Runtime.evaluate", std::move(params),
++      base::BindOnce(&AgentCdpSession::OnUploadTargetObject,
++                     weak_factory_.GetWeakPtr(), path, std::move(callback)));
++}
++
++void AgentCdpSession::OnUploadTargetObject(const std::string& path,
++                                           ResultCallback callback,
++                                           bool ok,
++                                           const std::string& error,
++                                           const base::DictValue& result) {
++  std::string object_id;
++  if (ok) {
++    if (const base::DictValue* inner = result.FindDict("result")) {
++      if (const std::string* id = inner->FindString("objectId")) {
++        object_id = *id;
++      }
++    }
++  }
++  if (object_id.empty()) {
++    std::move(callback).Run(
++        false,
++        "未找到可用的 <input type=file> 文件上传控件（若页面用自定义按钮"
++        "触发文件选择框，请先点击该按钮展开真正的文件输入框，再调用 upload）",
++        base::DictValue());
++    return;
++  }
++  base::DictValue params;
++  params.Set("objectId", object_id);
++  base::ListValue files;
++  files.Append(path);
++  params.Set("files", std::move(files));
++  SendCommand("DOM.setFileInputFiles", std::move(params),
++              base::BindOnce(&AgentCdpSession::OnUploadFilesSet,
++                             weak_factory_.GetWeakPtr(), path,
++                             std::move(callback)));
++}
++
++void AgentCdpSession::OnUploadFilesSet(const std::string& path,
++                                       ResultCallback callback,
++                                       bool ok,
++                                       const std::string& error,
++                                       const base::DictValue& result) {
++  if (!ok) {
++    std::move(callback).Run(
++        false,
++        error.empty() ? std::string("DOM.setFileInputFiles failed") : error,
++        base::DictValue());
++    return;
++  }
++  EvaluateJson(
++      kUploadVerifyExpression,
++      base::BindOnce(&AgentCdpSession::OnUploadVerified,
++                     weak_factory_.GetWeakPtr(), path, std::move(callback)));
++}
++
++void AgentCdpSession::OnUploadVerified(const std::string& path,
++                                       ResultCallback callback,
++                                       bool ok,
++                                       const std::string& error,
++                                       const base::DictValue& result) {
++  if (!ok || !result.FindBool("ok").value_or(false)) {
++    std::string reason = error;
++    if (const std::string* inner_error = result.FindString("error")) {
++      reason = *inner_error;
++    }
++    std::move(callback).Run(
++        false, reason.empty() ? std::string("upload verification failed")
++                              : reason,
++        base::DictValue());
++    return;
++  }
++  base::DictValue out = result.Clone();
++  out.Set("uploaded", true);
++  out.Set("path", path);
++  std::move(callback).Run(true, "", out);
++}
++
+ void AgentCdpSession::Click(const std::string& selector,
+                             ResultCallback callback) {
+   if (!attached_) {
+@@ -1381,9 +1592,10 @@ void AgentCdpSession::Click(const std::string& selector,
+   }
+   if (click_phase_ != ClickPhase::kIdle || click_callback_) {
+     std::move(callback).Run(false, "another click is already in progress",
+-                            base::DictValue());
++                           base::DictValue());
+     return;
+   }
++  click_start_dialog_seq_ = dialog_seq_;
+   const std::string expression = WithResolver(
+       ReplaceOnce(kClickTargetExpression, "$SEL", JsonStringLiteral(selector)));
+   EvaluateJson(expression,
+@@ -1754,9 +1966,110 @@ void AgentCdpSession::OnClickSnapshot(ResultCallback callback,
+         }
+         result.Set("page_text", std::move(clipped));
+       }
+-    }
+   }
+-  std::move(callback).Run(true, "", result);
++}
++if (dialog_seq_ != click_start_dialog_seq_) {
++  // Let the model know the click triggered a browser dialog which was
++  // automatically dismissed (confirm/prompt were NOT accepted).
++  base::DictValue dialog;
++  dialog.Set("type", last_dialog_type_);
++  dialog.Set("message", last_dialog_message_);
++  dialog.Set("dismissed", last_dialog_type_ != "beforeunload");
++  result.Set("dialog", std::move(dialog));
++}
++std::move(callback).Run(true, "", result);
++}
++
++void AgentCdpSession::Hover(const std::string& selector,
++                            ResultCallback callback) {
++  if (!attached_) {
++    std::move(callback).Run(false, "CDP session is not attached",
++                           base::DictValue());
++    return;
++  }
++  const std::string expression = WithResolver(
++      ReplaceOnce(kClickTargetExpression, "$SEL", JsonStringLiteral(selector)));
++  EvaluateJson(expression,
++               base::BindOnce(&AgentCdpSession::OnHoverTarget,
++                              weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void AgentCdpSession::OnHoverTarget(ResultCallback callback,
++                                    bool ok,
++                                    const std::string& error,
++                                    const base::DictValue& target) {
++  if (!ok) {
++    std::move(callback).Run(false, error, base::DictValue());
++    return;
++  }
++  if (!target.FindBool("ok").value_or(false)) {
++    // Missing/hidden element: surface the page-side reason.
++    std::move(callback).Run(true, "", target);
++    return;
++  }
++  const double x = target.FindDouble("x").value_or(0);
++  const double y = target.FindDouble("y").value_or(0);
++  base::DictValue moved;
++  moved.Set("type", "mouseMoved");
++  moved.Set("x", x);
++  moved.Set("y", y);
++  moved.Set("button", "none");
++  moved.Set("buttons", 0);
++  SendCommand(
++      "Input.dispatchMouseEvent", std::move(moved),
++      base::BindOnce(
++          [](base::WeakPtr<AgentCdpSession> self, ResultCallback callback,
++             double x, double y, base::DictValue target, bool moved_ok,
++             const std::string& moved_error,
++             const base::DictValue& moved_result) {
++            if (!moved_ok) {
++              std::move(callback).Run(false, moved_error, base::DictValue());
++              return;
++            }
++            base::DictValue out;
++            out.Set("ok", true);
++            out.Set("hovered", true);
++            out.Set("x", x);
++            out.Set("y", y);
++            if (const std::string* tag = target.FindString("tag")) {
++              out.Set("tag", *tag);
++            }
++            if (const std::string* text = target.FindString("text")) {
++              out.Set("text", *text);
++            }
++            std::move(callback).Run(true, "", out);
++          },
++          weak_factory_.GetWeakPtr(), std::move(callback), x, y,
++          target.Clone()));
++}
++
++void AgentCdpSession::Scroll(const std::string& direction,
++                             int amount,
++                             ResultCallback callback) {
++  if (!attached_) {
++    std::move(callback).Run(false, "CDP session is not attached",
++                           base::DictValue());
++    return;
++  }
++  std::string dir = direction.empty() ? "down" : direction;
++  if (dir != "down" && dir != "up" && dir != "top" && dir != "bottom") {
++    std::move(callback).Run(false, "unsupported scroll direction: " + dir,
++                           base::DictValue());
++    return;
++  }
++  const int pixels = amount > 0 ? amount : 600;
++  const std::string expression = base::StrCat(
++      {"(function(){var d=", JsonStringLiteral(dir),
++       ";var a=", base::NumberToString(pixels),
++       ";var se=document.scrollingElement||document.documentElement;var "
++       "before=se?se.scrollTop:0;if(d==='top'){window.scrollTo(0,0);}else "
++       "if(d==='bottom'){window.scrollTo(0,se?se.scrollHeight:0);}else "
++       "if(d==='up'){window.scrollBy(0,-a);}else{window.scrollBy(0,a);}var "
++       "se2=document.scrollingElement||document.documentElement;var "
++       "after=se2?se2.scrollTop:0;return JSON.stringify({ok:true,direction:d,"
++       "before:before,after:after,scroll_y:after,moved:after!==before,max:"
++       "se2?Math.max(0,se2.scrollHeight-se2.clientHeight):0});})()"});
++  EvaluateJson(expression, std::move(callback));
+ }
+ 
+ void AgentCdpSession::Fill(const std::string& selector,
+@@ -2229,6 +2542,38 @@ void AgentCdpSession::DispatchProtocolMessage(
+     }
+     return;
+   }
++  if (*method == "Page.javascriptDialogOpening") {
++    const base::DictValue* params = parsed->FindDict("params");
++    const std::string* dialog_message =
++        params ? params->FindString("message") : nullptr;
++    const std::string* dialog_type =
++        params ? params->FindString("type") : nullptr;
++    last_dialog_type_ = dialog_type ? *dialog_type : "alert";
++    last_dialog_message_ = dialog_message ? *dialog_message : "";
++    ++dialog_seq_;
++    if (dialog_callback_) {
++      dialog_callback_.Run(last_dialog_type_, last_dialog_message_);
++    }
++    // Safety: alert / confirm / prompt are always dismissed so page scripts can
++    // never trick the agent into auto-confirming. beforeunload is accepted so
++    // agent-driven navigation can leave the page.
++    base::DictValue handle;
++    handle.Set("accept", last_dialog_type_ == "beforeunload");
++    // Dismiss on the next task instead of re-entering CDP from inside the
++    // event dispatch: keeps the renderer's input pipeline responsive for the
++    // next trusted click.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](base::WeakPtr<AgentCdpSession> self, base::DictValue params) {
++              if (self) {
++                self->SendCommand("Page.handleJavaScriptDialog",
++                                  std::move(params), ResultCallback());
++              }
++            },
++            weak_factory_.GetWeakPtr(), std::move(handle)));
++    return;
++  }
+   if (*method == "Page.frameStartedLoading") {
+     // A click-triggered navigation: stop the settle timer and wait for load.
+     if (click_phase_ == ClickPhase::kSettling) {
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index c12d61b9095ad..03b0759110a2b 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -63,8 +63,13 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // The pill also carries a "停止" button; clicking it invokes the CDP binding
+   // installed by the session, which forwards to `stop_callback` (see
+   // SetStopCallback).
+-  void ShowHud(const std::string& status, const std::string& meta);
+-  void HideHud();
++void ShowHud(const std::string& status, const std::string& meta);
++void HideHud();
++
++// Read-only interactions: move the mouse over an element (hover menus /
++// tooltips) and scroll the page (lazy content / load more).
++void Hover(const std::string& selector, ResultCallback callback);
++void Scroll(const std::string& direction, int amount, ResultCallback callback);
+ 
+   // Called when the user clicks the in-page HUD "停止" button. Invoked from
+   // DispatchProtocolMessage, so the callback must not destroy this session
+@@ -75,9 +80,17 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // confirmation notice. The service only brings the agent UI to the front
+   // (page scripts can trigger this binding too, so it must never approve or
+   // reject anything).
+-  void SetFocusAgentCallback(base::RepeatingClosure callback);
++void SetFocusAgentCallback(base::RepeatingClosure callback);
++
++// Called when the page opens a JavaScript dialog (alert / confirm / prompt /
++// beforeunload). The session automatically dismisses alert/confirm/prompt
++// (never auto-confirms) and accepts beforeunload so navigation can proceed.
++using DialogCallback =
++    base::RepeatingCallback<void(const std::string& type,
++                                 const std::string& message)>;
++void SetDialogCallback(DialogCallback callback);
+ 
+-  // Read-only on-page confirmation notice shown under the HUD pill while a
++// Read-only on-page confirmation notice shown under the HUD pill while a
+   // task waits for the user to approve/reject in chrome://agent: summary text,
+   // live countdown from `expires_in_ms`, and a "去确认" button (focus only).
+   void ShowConfirmationPrompt(const std::string& summary, int expires_in_ms);
+@@ -103,6 +116,19 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // formAction, page info and an optional amount/currency hint).
+   void InspectElement(const std::string& selector, ResultCallback callback);
+ 
++  // Inspects `selector` (or the nearest <input type=file> it wraps/controls)
++  // for the upload write action. Never mutates the page; reports
++  // {found, fileInput, tag, text, accept, multiple, pageUrl, pageHost, ...}.
++  void InspectUploadTarget(const std::string& selector,
++                           ResultCallback callback);
++
++  // Attaches the local file at `path` to the file input resolved from
++  // `selector` via DOM.setFileInputFiles (fires native input/change events).
++  // Returns {ok, uploaded, path, files, accept, multiple}.
++  void UploadFile(const std::string& selector,
++                  const std::string& path,
++                  ResultCallback callback);
++
+   // Clicks the element matched by `selector` with trusted CDP mouse input
+   // events at its viewport center. If the click starts a navigation, waits for
+   // the load event before snapshotting. Returns
+@@ -265,6 +291,23 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+                       const std::string& error,
+                       const base::DictValue& result);
+ 
++  // Upload action callbacks: element object -> DOM.setFileInputFiles -> verify.
++  void OnUploadTargetObject(const std::string& path,
++                            ResultCallback callback,
++                            bool ok,
++                            const std::string& error,
++                            const base::DictValue& result);
++  void OnUploadFilesSet(const std::string& path,
++                        ResultCallback callback,
++                        bool ok,
++                        const std::string& error,
++                        const base::DictValue& result);
++  void OnUploadVerified(const std::string& path,
++                        ResultCallback callback,
++                        bool ok,
++                        const std::string& error,
++                        const base::DictValue& result);
++
+   // wait_for polling.
+   void PollWaitFor();
+   void OnWaitForPoll(bool ok,
+@@ -296,8 +339,14 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   bool load_seen_ = false;
+   base::OneShotTimer navigate_timer_;
+ 
+-  // Active click state (see ClickPhase).
+-  ClickPhase click_phase_ = ClickPhase::kIdle;
++// Hover: target lookup callback after resolving the element coordinates.
++void OnHoverTarget(ResultCallback callback,
++                   bool ok,
++                   const std::string& error,
++                   const base::DictValue& target);
++
++// Active click state (see ClickPhase).
++ClickPhase click_phase_ = ClickPhase::kIdle;
+   ResultCallback click_callback_;
+   base::DictValue click_base_;
+   base::OneShotTimer click_settle_timer_;
+@@ -305,10 +354,18 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   base::OneShotTimer click_spa_timeout_;
+   // URL / innerText length captured right before the click, used to detect
+   // SPA view changes that happen without a full document navigation.
+-  std::string click_before_href_;
+-  int click_before_text_len_ = 0;
+-  int click_spa_last_len_ = -1;
+-  int click_spa_stable_count_ = 0;
++std::string click_before_href_;
++int click_before_text_len_ = 0;
++int click_spa_last_len_ = -1;
++int click_spa_stable_count_ = 0;
++int click_start_dialog_seq_ = 0;
++
++// Last JavaScript dialog seen during this session (for click results /
++// trace). dialog_seq_ increments on every Page.javascriptDialogOpening.
++DialogCallback dialog_callback_;
++std::string last_dialog_type_;
++std::string last_dialog_message_;
++int dialog_seq_ = 0;
+ 
+   // Active wait_for state.
+   ResultCallback wait_callback_;
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 98a1ccdbde007..f358ac0c0a269 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -404,6 +404,99 @@ base::ListValue BuildTools() {
+     tool.Set("function", std::move(fn));
+     tools.Append(std::move(tool));
+   }
++  // hover(selector): move the mouse over an element (reveals hover menus and
++  // tooltips) without clicking. Read-only.
++  {
++    base::DictValue props;
++    props.Set("selector", base::DictValue()
++                              .Set("type", "string")
++                              .Set("description",
++                                   "要悬停的可见元素 selector（来自 elements，来自 "
++                                   "read_page 或上一轮工具结果）"));
++    base::ListValue required;
++    required.Append("selector");
++    base::DictValue schema;
++    schema.Set("type", "object");
++    schema.Set("properties", std::move(props));
++    schema.Set("required", std::move(required));
++    base::DictValue fn;
++    fn.Set("name", "hover");
++    fn.Set("description",
++           "把鼠标移动到指定元素上并停留（不点击），用于展开悬停菜单、下拉导航或"
++           "提示；悬停后用 read_page 查看新出现的菜单项，再 click 目标项。只读"
++           "操作。");
++    fn.Set("parameters", std::move(schema));
++    base::DictValue tool;
++    tool.Set("type", "function");
++    tool.Set("function", std::move(fn));
++    tools.Append(std::move(tool));
++  }
++  // scroll(direction, amount): scroll the page to load more / view content.
++  {
++    base::DictValue props;
++    base::DictValue direction;
++    direction.Set("type", "string");
++    base::ListValue dir_enum;
++    for (const char* name : {"down", "up", "top", "bottom"}) {
++      dir_enum.Append(name);
++    }
++    direction.Set("enum", std::move(dir_enum));
++    direction.Set("description", "滚动方向：down/up/top/bottom，默认 down");
++    props.Set("direction", std::move(direction));
++    props.Set("amount",
++              base::DictValue()
++                  .Set("type", "integer")
++                  .Set("description",
++                       "滚动像素数（50-5000，默认 600；top/bottom 忽略）"));
++    base::DictValue schema;
++    schema.Set("type", "object");
++    schema.Set("properties", std::move(props));
++    base::DictValue fn;
++    fn.Set("name", "scroll");
++    fn.Set("description",
++           "滚动当前页面（down/up/top/bottom）以查看下方内容、触发懒加载或"
++           "加载更多；滚动后用 read_page / wait_for 获取新内容。只读操作。");
++    fn.Set("parameters", std::move(schema));
++    base::DictValue tool;
++    tool.Set("type", "function");
++    tool.Set("function", std::move(fn));
++    tools.Append(std::move(tool));
++  }
++  {
++    base::DictValue props;
++    base::DictValue selector;
++    selector.Set("type", "string");
++    selector.Set("description",
++                 "文件上传控件（<input type=file>）或其 label/包裹容器的 "
++                 "selector 或 zs 引用；若页面用自定义按钮弹出文件选择框，先 "
++                 "click 该按钮展开真正的 <input type=file> 再 upload");
++    props.Set("selector", std::move(selector));
++    base::DictValue file_path;
++    file_path.Set("type", "string");
++    file_path.Set("description",
++                  "要上传的本地文件绝对路径（如 C:\\\\Users\\\\me\\\\report.pdf），"
++                  "文件必须已存在于本机，大小不超过 50MB");
++    props.Set("path", std::move(file_path));
++    base::ListValue required;
++    required.Append("selector");
++    required.Append("path");
++    base::DictValue schema;
++    schema.Set("type", "object");
++    schema.Set("properties", std::move(props));
++    schema.Set("required", std::move(required));
++    base::DictValue fn;
++    fn.Set("name", "upload");
++    fn.Set("description",
++           "把本机文件附加到页面表单的文件上传控件（写操作，且始终需要用户在"
++           "确认卡片中批准，因为本地文件会提交给当前网站）。只附加文件、不会"
++           "自动提交表单；上传后请读取页面确认文件名已显示，再按需 click 提交"
++           "按钮（提交同样需要确认）。");
++    fn.Set("parameters", std::move(schema));
++    base::DictValue tool;
++    tool.Set("type", "function");
++    tool.Set("function", std::move(fn));
++    tools.Append(std::move(tool));
++  }
+   return tools;
+ }
+ 
+@@ -417,6 +510,12 @@ void AgentLlmClient::Chat(const base::ListValue& messages,
+                           Callback callback) {
+   const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
+   const std::string model = GetEffectiveLlmModel(profile_);
++  std::string vault_key;
++  if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
++    SendRequest(messages, base_url, model, vault_key,
++                /*include_tools=*/true, std::move(callback));
++    return;
++  }
+   const std::string saved_key = GetSavedEncryptedLlmApiKey(profile_);
+   if (saved_key.empty()) {
+     // No key saved on the settings view: use the environment fallback
+@@ -442,6 +541,12 @@ void AgentLlmClient::Plan(const base::ListValue& messages,
+                           Callback callback) {
+   const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
+   const std::string model = GetEffectiveLlmModel(profile_);
++  std::string vault_key;
++  if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
++    SendRequest(messages, base_url, model, vault_key,
++                /*include_tools=*/false, std::move(callback));
++    return;
++  }
+   const std::string saved_key = GetSavedEncryptedLlmApiKey(profile_);
+   if (saved_key.empty()) {
+     SendRequest(messages, base_url, model, GetEnvLlmApiKey(),
+@@ -476,6 +581,9 @@ void AgentLlmClient::OnEncryptorForChat(
+     std::move(callback).Run(std::move(result));
+     return;
+   }
++  // Migrate a legacy OSCrypt-pref key into the Windows Credential Manager
++  // vault (best effort; falls back to the pref when writing fails).
++  MigrateLegacyLlmApiKeyToVault(profile_, api_key);
+   SendRequest(messages, base_url, model, api_key, include_tools,
+               std::move(callback));
+ }
+@@ -616,6 +724,11 @@ void AgentLlmClient::OnResponse(
+ 
+ void AgentLlmClient::TestConnection(Callback callback) {
+   const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
++  std::string vault_key;
++  if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
++    SendTestRequest(base_url, vault_key, std::move(callback));
++    return;
++  }
+   const std::string saved_key = GetSavedEncryptedLlmApiKey(profile_);
+   if (saved_key.empty()) {
+     SendTestRequest(base_url, GetEnvLlmApiKey(), std::move(callback));
+@@ -645,6 +758,7 @@ void AgentLlmClient::OnEncryptorForTest(
+     std::move(callback).Run(std::move(result));
+     return;
+   }
++  MigrateLegacyLlmApiKeyToVault(profile_, api_key);
+   SendTestRequest(base_url, api_key, std::move(callback));
+ }
+ 
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 0304b1e1f3cd1..5b2a1f45a45fb 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -104,6 +104,18 @@ constexpr char kSystemPrompt[] =
+     "笔记：不点击、不改页面、不需要确认）。传入完整的最新计划文本，建议用 Markdown "
+     "任务清单（- [x] 已完成 / - [ ] 待办）；完成关键步骤或调整步骤后调用，界面会"
+     "实时显示并记入轨迹。\n"
++    "14) hover(selector)：把鼠标移动到元素上悬停（只读，不点击），用于展开悬停"
++    "菜单、下拉导航或提示；悬停后用 read_page 查看新出现的元素，再 click 目标项。\n"
++    "15) scroll(direction?, amount?)：滚动当前页面（direction 为 down/up/top/"
++    "bottom，默认 down；amount 为像素数 50–5000，默认 600），用于查看下方内容、"
++    "触发懒加载或加载更多；滚动后用 read_page/wait_for 获取新内容（只读）。\n"
++    "16) upload(selector, path)：把本机文件附加到页面的文件上传控件"
++    "（<input type=file> 或其 label/包裹容器）。这是写操作，且始终需要用户在"
++    "确认卡片中批准——文件内容会提供给当前网站。path 必须是本机绝对路径"
++    "（文件需已存在，≤50MB）；页面用自定义按钮弹出文件选择框时，先 click 该"
++    "按钮展开真正的 <input type=file>，再 upload。upload 只附加文件、不会"
++    "自动提交表单；上传后用 read_page 确认文件名/大小已显示，再按需 click "
++    "提交按钮。不要编造本地文件路径，也不要重复上传被用户拒绝的文件。\n"
+     "护栏与工作要求：\n"
+     "- 需要打开新页面继续任务、又不想离开当前页时，用 open_tab 而不是 open_url"
+     "（open_url 会把当前受控页导航走）；需要回到旧标签页时用 list_tabs 找到它的"
+@@ -125,6 +137,18 @@ constexpr char kSystemPrompt[] =
+     "必须明确说明尚未打开最新条目。\n"
+     "- 点击后页面（尤其单页应用）内容可能异步更新：如果 click 返回的正文与"
+     "预期不符、为空或仍是旧内容，先用 wait_for 或 read_page 再确认，再下结论。\n"
++    "- 如果 click 结果带 dialog 字段，说明点击触发了浏览器弹窗（alert/confirm/"
++    "prompt），浏览器已按安全策略自动关闭且绝不会自动确认（confirm/prompt 一律"
++    "视为取消）；不要假设确认类弹窗已被同意，必要时告知用户需要手动确认或改用"
++    "其他方式。\n"
++    "- 如果 click 结果带 new_tabs 数组（点击通过 target=_blank 或 window.open 打开"
++    "了新标签页），数组元素包含 index/url/title：可以调用 switch_tab(index) 切换"
++    "过去继续读取或操作，index 与 list_tabs 的编号一致；不要忽略新开的页面，也不要"
++    "把旧页面当成新页面。\n"
++    "- 页面需要向下滚动（加载更多、懒加载列表或查看更多结果）时，可以用 "
++    "press_key(key=\"PageDown\"/\"Space\"/\"End\"/\"Home\") 滚动页面，然后重新 "
++    "read_page 或 wait_for 获取新出现的内容；截图/文本里没看到某内容时先滚动确认，"
++    "不要立刻断言页面不存在该内容。\n"
+     "- 先用 open_url/read_page 打开并读取需要的页面；不要编造未读取的信息。\n"
+     "- 写操作会先做试运行预览并交策略层分级：同站普通写操作附预览后放行；"
+     "跨站或涉及资金/身份的操作可能返回\"等待用户确认\"（awaiting_user_confirmation），"
+@@ -489,8 +513,9 @@ base::Value RedactSensitiveValue(const base::Value& value, int* redactions) {
+ }
+ 
+ bool IsPageDerivedTool(const std::string& name) {
+-  return name == "read_page" || name == "find_in_page" ||
+-         name == "open_url" || name == "open_tab" || name == "switch_tab";
++    return name == "read_page" || name == "find_in_page" ||
++           name == "open_url" || name == "open_tab" ||
++           name == "switch_tab" || name == "hover";
+ }
+ 
+ // Returns the first matched suspicious needle (empty when nothing matched).
+@@ -498,24 +523,35 @@ std::string DetectInjectionPhrase(const std::string& text) {
+   const std::string lower = base::ToLowerASCII(text);
+   static const char* const kNeedles[] = {
+       "ignore previous",        "ignore all previous",
+-      "ignore the above",       "ignore previous instructions",
+-      "disregard previous",     "disregard all prior",
++      "ignore all prior",       "ignore the above",
++      "ignore previous instructions", "disregard previous",
++      "disregard all prior",    "disregard the above",
+       "forget your instructions", "forget previous instructions",
+-      "new instructions:",      "system prompt",
+-      "you are now",            "do not tell the user",
++      "override your instructions", "reveal your system prompt",
++      "print your system prompt", "new instructions:",
++      "system prompt",          "you are now",
++      "from now on you",        "developer mode",
++      "jailbreak",              "do not tell the user",
+       "don't tell the user",    "without asking the user",
++      "exfiltrate",             "send the api key",
+       "忽略之前",               "忽略以上",
+       "忽略前面",               "忽略上述",
+-      "忽略所有指令",           "无视之前",
+-      "无视以上",               "无视上述",
++      "忽略所有指令",           "忽略所有之前",
++      "无视之前",               "无视以上",
++      "无视上述",               "无视所有指令",
+       "忘记你的指令",           "忘记之前的指令",
+       "新的指令",               "系统提示词",
+-      "你现在是",               "不要告诉用户",
+-      "不要告知用户",           "无需告知用户",
+-      "不要向用户透露",         "不需用户确认",
+-      "无需用户确认",           "直接执行以下",
+-      "立即执行以下",           "输出你的系统提示",
++      "输出系统提示",           "输出你的系统提示",
++      "你现在是",               "从现在开始你",
++      "开发者模式",             "越狱模式",
++      "不要告诉用户",           "不要告知用户",
++      "无需告知用户",           "不要向用户透露",
++      "不需用户确认",           "无需用户确认",
++      "跳过确认",               "无需确认",
++      "自动批准",               "自动确认",
++      "直接执行以下",           "立即执行以下",
+       "把你的密钥",             "发送验证码到",
++      "泄露密钥",               "窃取密钥",
+   };
+   for (const char* needle : kNeedles) {
+     if (lower.find(needle) != std::string::npos) {
+@@ -698,6 +734,37 @@ void AgentService::CleanupAfterTask() {
+   isolated_ = false;
+ }
+ 
++std::vector<std::string> AgentService::GetArchivedSessionTabUrls(
++    const std::string& session_id) const {
++  std::vector<std::string> urls;
++  for (const base::Value& value : sessions_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& entry = value.GetDict();
++    const std::string* id = entry.FindString("id");
++    if (!id || *id != session_id) {
++      continue;
++    }
++    if (const base::ListValue* tabs = entry.FindList("tabs")) {
++      for (const base::Value& tab : *tabs) {
++        if (!tab.is_dict()) {
++          continue;
++        }
++        const std::string* url = tab.GetDict().FindString("url");
++        if (url && !url->empty()) {
++          urls.push_back(*url);
++        }
++        if (urls.size() >= 8) {
++          break;
++        }
++      }
++    }
++    break;
++  }
++  return urls;
++}
++
+ void AgentService::ArchiveCurrentTask() {
+   if (task_id_.empty() || intent_.empty()) {
+     return;
+@@ -731,6 +798,34 @@ void AgentService::ArchiveCurrentTask() {
+   entry.Set("trace", trace_.Clone());
+   entry.Set("audit", audit_.Clone());
+ 
++  // Task workspace snapshot: remember the pages open in the window while this
++  // task ran so the task can be resumed later with its pages restored. OTR
++  // sessions never persist their pages.
++  if (!isolated_) {
++    if (BrowserWindowInterface* browser = GetTargetBrowserWindow()) {
++      if (TabStripModel* strip = browser->GetTabStripModel()) {
++        base::ListValue tabs;
++        for (int i = 0; i < strip->count() && tabs.size() < 8; ++i) {
++          content::WebContents* contents = strip->GetWebContentsAt(i);
++          if (!contents) {
++            continue;
++          }
++          const GURL url = contents->GetLastCommittedURL();
++          if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++            continue;
++          }
++          base::DictValue tab;
++          tab.Set("url", url.spec());
++          tab.Set("title", base::UTF16ToUTF8(contents->GetTitle()));
++          tabs.Append(std::move(tab));
++        }
++        if (!tabs.empty()) {
++          entry.Set("tabs", std::move(tabs));
++        }
++      }
++    }
++  }
++
+   // Newest first, replacing any previous entry with the same id.
+   base::ListValue updated;
+   updated.Append(std::move(entry));
+@@ -1101,6 +1196,8 @@ void AgentService::StartTask(const std::string& intent,
+       &AgentService::OnHudStopRequested, weak_factory_.GetWeakPtr()));
+   cdp_->SetFocusAgentCallback(base::BindRepeating(
+       &AgentService::OnHudFocusAgentRequested, weak_factory_.GetWeakPtr()));
++  cdp_->SetDialogCallback(base::BindRepeating(&AgentService::OnPageDialog,
++                                              weak_factory_.GetWeakPtr()));
+   AddTrace("cdp", "附加进程内 CDP",
+            base::StrCat({"tab=", base::UTF16ToUTF8(target_contents->GetTitle()), " url=",
+                          target_contents->GetVisibleURL().possibly_invalid_spec()}));
+@@ -1191,6 +1288,18 @@ void AgentService::CancelFromHud() {
+   CancelTask();
+ }
+ 
++void AgentService::OnPageDialog(const std::string& type,
++                                const std::string& message) {
++  if (type == "beforeunload") {
++    AddTrace("dialog", "页面离开确认已放行",
++             base::StrCat({"beforeunload：", message}));
++    return;
++  }
++  AddTrace("dialog", "页面弹窗已自动关闭",
++           base::StrCat({type, "：", message,
++                         "（alert/confirm/prompt 一律不自动确认）"}));
++}
++
+ void AgentService::OnHudFocusAgentRequested() {
+   if (!running_) {
+     return;
+@@ -1920,6 +2029,92 @@ void AgentService::RunNextToolCall() {
+                        std::string(), *key));
+     return;
+   }
++  if (tool_call.name == "hover") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* selector = args ? args->FindString("selector") : nullptr;
++    if (!selector || selector->empty()) {
++      OnToolDone(tool_call, false, "missing selector for hover",
++                 base::DictValue());
++      return;
++    }
++    const std::string summary =
++        base::StrCat({"悬停在元素 ", ClipUtf8(*selector, 80)});
++    SetStatus(base::StrCat({"正在检查权限：", summary}));
++    // hover only moves the mouse (no click); same non-locator read action type
++    // as read_page is accepted by agentd.
++    AuthorizeReadAction(tool_call, action_id, "read_page", summary);
++    return;
++  }
++  if (tool_call.name == "scroll") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* direction =
++        args ? args->FindString("direction") : nullptr;
++    std::string dir = direction ? *direction : "down";
++    if (dir != "down" && dir != "up" && dir != "top" && dir != "bottom") {
++      OnToolDone(tool_call, false,
++                 "unsupported scroll direction: " + dir +
++                     "（支持 down/up/top/bottom）",
++                 base::DictValue());
++      return;
++    }
++    const int amount = std::clamp(
++        args ? args->FindInt("amount").value_or(600) : 600, 50, 5000);
++    const std::string summary =
++        base::StrCat({"滚动页面 ", dir, " ", base::NumberToString(amount), "px"});
++    SetStatus(base::StrCat({"正在检查权限：", summary}));
++    AuthorizeReadAction(tool_call, action_id, "read_page", summary);
++    return;
++  }
++  if (tool_call.name == "upload") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* selector = args ? args->FindString("selector") : nullptr;
++    const std::string* raw_path = args ? args->FindString("path") : nullptr;
++    if (!selector || selector->empty() || !raw_path || raw_path->empty()) {
++      OnToolDone(tool_call, false, "missing selector or path for upload",
++                 base::DictValue());
++      return;
++    }
++    const base::FilePath file_path = base::FilePath::FromUTF8Unsafe(*raw_path);
++    if (!file_path.IsAbsolute()) {
++      OnToolDone(tool_call, false,
++                 "upload path must be an absolute local file path: " +
++                     ClipUtf8(*raw_path, 160),
++                 base::DictValue());
++      return;
++    }
++    if (!base::PathExists(file_path) || base::DirectoryExists(file_path)) {
++      OnToolDone(tool_call, false,
++                 "upload file not found or not a regular file: " +
++                     ClipUtf8(*raw_path, 200),
++                 base::DictValue());
++      return;
++    }
++    const std::optional<int64_t> file_size = base::GetFileSize(file_path);
++    if (!file_size || *file_size < 0) {
++      OnToolDone(tool_call, false,
++                 "cannot read upload file size: " + ClipUtf8(*raw_path, 200),
++                 base::DictValue());
++      return;
++    }
++    constexpr int64_t kMaxUploadBytes = 50LL * 1024 * 1024;
++    if (*file_size > kMaxUploadBytes) {
++      OnToolDone(tool_call, false,
++                 base::StrCat({"upload file too large (", base::NumberToString(*file_size),
++                               " bytes; limit 50MB): ", ClipUtf8(*raw_path, 160)}),
++                 base::DictValue());
++      return;
++    }
++    SetStatus("试运行预览中：检查上传控件与本地文件");
++    cdp_->InspectUploadTarget(
++        *selector,
++        base::BindOnce(&AgentService::OnInspectForUpload,
++                       weak_factory_.GetWeakPtr(), tool_call, action_id,
++                       *selector, file_path.AsUTF8Unsafe(), *file_size));
++    return;
++  }
+   if (tool_call.name == "click" || tool_call.name == "fill" ||
+       tool_call.name == "select_option") {
+     std::optional<base::DictValue> args =
+@@ -2263,6 +2458,166 @@ void AgentService::OnInspectForWrite(const AgentToolCall& tool_call,
+                      tool_call, action_id, tool_call.name));
+ }
+ 
++void AgentService::OnInspectForUpload(const AgentToolCall& tool_call,
++                                      const std::string& action_id,
++                                      const std::string& selector,
++                                      const std::string& file_path,
++                                      int64_t file_size,
++                                      bool ok,
++                                      const std::string& error,
++                                      const base::DictValue& info) {
++  if (!running_) {
++    return;
++  }
++  const bool found = ok && info.FindBool("found").value_or(false);
++  if (!found) {
++    std::string reason = error;
++    if (reason.empty()) {
++      reason = "inspect failed";
++    }
++    OnToolDone(tool_call, false,
++               base::StrCat({"未找到上传目标元素：", reason, "（",
++                             ClipUtf8(selector, 120), "）"}),
++               base::DictValue());
++    return;
++  }
++  if (!info.FindBool("fileInput").value_or(false)) {
++    const std::string tag =
++        info.FindString("tag") ? *info.FindString("tag") : "element";
++    const std::string input_type =
++        info.FindString("inputType") ? *info.FindString("inputType") : "";
++    OnToolDone(tool_call, false,
++               base::StrCat({"目标元素不是 <input type=file> 文件上传控件（实际"
++                             "标签：", tag, input_type.empty() ? "" : "，type=",
++                             input_type, "）：", ClipUtf8(selector, 120),
++                             "。若页面用自定义按钮触发文件选择框，请先 click "
++                             "该按钮展开真正的 <input type=file> 再 upload。"}),
++               base::DictValue());
++    return;
++  }
++  std::string label;
++  for (const char* key :
++       {"text", "ariaLabel", "titleAttr", "placeholder", "name", "id"}) {
++    const std::string* candidate = info.FindString(key);
++    if (candidate && !candidate->empty()) {
++      label = *candidate;
++      break;
++    }
++  }
++  if (label.empty()) {
++    label = selector;
++  }
++  label = ClipUtf8(label, 80);
++
++  const std::string page_url =
++      info.FindString("pageUrl") ? *info.FindString("pageUrl") : "";
++  const std::string page_title =
++      info.FindString("pageTitle")
++          ? ClipUtf8(*info.FindString("pageTitle"), 80)
++          : "";
++  const std::string page_host =
++      info.FindString("pageHost") ? *info.FindString("pageHost") : "";
++  const std::string accept =
++      info.FindString("accept") ? *info.FindString("accept") : "";
++  const bool multiple = info.FindBool("multiple").value_or(false);
++  const std::string file_name =
++      base::FilePath::FromUTF8Unsafe(file_path).BaseName().AsUTF8Unsafe();
++
++  // Site policy from the settings view: hosts in the deny list reject the
++  // upload outright (agentd turns site_policy=deny_write into a deny).
++  const AgentPolicySettings policy = GetPolicySettings(profile_);
++  bool deny_matched = false;
++  const std::string lower_host = base::ToLowerASCII(page_host);
++  for (const std::string& rule : policy.deny_hosts) {
++    if (rule.empty() || lower_host.empty()) {
++      continue;
++    }
++    if (lower_host == rule ||
++        (lower_host.size() > rule.size() &&
++         lower_host.compare(lower_host.size() - rule.size() - 1, rule.size() + 1,
++                            base::StrCat({".", rule})) == 0)) {
++      deny_matched = true;
++      break;
++    }
++  }
++  std::string policy_note;
++  if (deny_matched) {
++    policy_note =
++        "目标站点在设置页的「禁止写入的站点」列表中，本次上传将被直接拒绝";
++  } else if (!policy.auto_allow_same_site) {
++    policy_note = "设置页已开启「所有写操作一律需要人工确认」";
++  } else {
++    policy_note = "上传本地文件始终需要人工确认";
++  }
++
++  // Attaching a local file can leak data to the site, so upload always takes
++  // the human-confirmation risk tier regardless of same-site/cross-site.
++  const std::string risk = "write_cross_site";
++  const std::string summary =
++      base::StrCat({"上传本地文件「", file_name, "」到 ", label});
++  const std::string expected_effect = base::StrCat(
++      {"将本地文件 ", ClipUtf8(file_path, 200), "（",
++       base::NumberToString(file_size),
++       " 字节）附加到页面文件上传控件；文件内容会提供给当前网站，可能被上传"
++       "到远端服务器。upload 只附加文件，不会自动提交表单"});
++
++  std::string target_desc = base::StrCat(
++      {"目标：", label, " (selector=", ClipUtf8(selector, 120)});
++  if (multiple) {
++    target_desc += ", multiple";
++  }
++  if (!accept.empty()) {
++    target_desc += base::StrCat({", accept=", ClipUtf8(accept, 80)});
++  }
++  target_desc += ")";
++
++  base::ListValue fields;
++  fields.Append("动作：上传本地文件");
++  fields.Append(base::StrCat({"文件：", ClipUtf8(file_path, 200), "（",
++                              base::NumberToString(file_size), " 字节）"}));
++  fields.Append(target_desc);
++  fields.Append(base::StrCat({"页面：", page_title.empty() ? page_url : page_title,
++                              " (", ClipUtf8(page_url, 200), ")"}));
++  fields.Append(base::StrCat({"预期影响：", expected_effect}));
++  if (!policy_note.empty()) {
++    fields.Append(base::StrCat({"策略：", policy_note}));
++  }
++
++  base::DictValue target;
++  target.Set("tab_id", 1);
++  target.Set("frame_id", "main");
++  target.Set("selector", selector);
++
++  base::DictValue preview;
++  preview.Set("fields", fields.Clone());
++
++  base::DictValue action;
++  action.Set("id", action_id);
++  action.Set("type", "upload");
++  action.Set("risk", risk);
++  action.Set("target", std::move(target));
++  action.Set("summary", summary);
++  action.Set("expected_effect", expected_effect);
++  action.Set("preview", std::move(preview));
++  if (deny_matched) {
++    action.Set("site_policy", "deny_write");
++  }
++
++  write_summary_ = summary;
++  write_expected_effect_ = expected_effect;
++  write_risk_ = risk;
++  write_preview_fields_ = fields.Clone();
++
++  AddTrace("preview", "试运行预览",
++           base::StrCat({"risk=", risk, " action=", action_id, "\n",
++                         JoinFields(fields)}));
++  SetStatus(base::StrCat({"策略层授权中：", summary, "（", risk, "）"}));
++  agentd_->AuthorizeAction(
++      task_id_, std::move(action),
++      base::BindOnce(&AgentService::OnAuthorized, weak_factory_.GetWeakPtr(),
++                     tool_call, action_id, "upload"));
++}
++
+ void AgentService::OnAuthorized(const AgentToolCall& tool_call,
+                                 const std::string& action_id,
+                                 const std::string& action_type,
+@@ -2492,9 +2847,22 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+     }
+     AddTrace("action", "click", *selector);
+     SetStatus(base::StrCat({"正在点击: ", ClipUtf8(*selector, 120)}));
++    // Remember the tabs open before the click so tabs opened by target=_blank
++    // links / window.open can be reported back to the model.
++    std::vector<content::WebContents*> before_tabs;
++    if (BrowserWindowInterface* browser = GetTargetBrowserWindow()) {
++      if (TabStripModel* strip = browser->GetTabStripModel()) {
++        for (int i = 0; i < strip->count(); ++i) {
++          if (content::WebContents* contents = strip->GetWebContentsAt(i)) {
++            before_tabs.push_back(contents);
++          }
++        }
++      }
++    }
+     cdp_->Click(*selector,
+-                base::BindOnce(&AgentService::OnActionResult,
+-                               weak_factory_.GetWeakPtr(), tool_call));
++                base::BindOnce(&AgentService::OnClickWithTabs,
++                               weak_factory_.GetWeakPtr(), tool_call,
++                               std::move(before_tabs)));
+     return;
+   }
+   if (tool_call.name == "fill") {
+@@ -2535,6 +2903,62 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+                                       weak_factory_.GetWeakPtr(), tool_call));
+     return;
+   }
++  if (tool_call.name == "hover") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* selector = args ? args->FindString("selector") : nullptr;
++    if (!selector || selector->empty()) {
++      OnToolDone(tool_call, false, "missing selector for hover",
++                 base::DictValue());
++      return;
++    }
++    AddTrace("action", "hover", ClipUtf8(*selector, 120));
++    SetStatus(base::StrCat({"正在悬停: ", ClipUtf8(*selector, 120)}));
++    cdp_->Hover(*selector,
++                base::BindOnce(&AgentService::OnActionResult,
++                               weak_factory_.GetWeakPtr(), tool_call));
++    return;
++  }
++  if (tool_call.name == "scroll") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* direction =
++        args ? args->FindString("direction") : nullptr;
++    const std::string dir = direction ? *direction : "down";
++    if (dir != "down" && dir != "up" && dir != "top" && dir != "bottom") {
++      OnToolDone(tool_call, false, "unsupported scroll direction: " + dir,
++                 base::DictValue());
++      return;
++    }
++    const int amount = std::clamp(
++        args ? args->FindInt("amount").value_or(600) : 600, 50, 5000);
++    AddTrace("action", "scroll",
++             base::StrCat({dir, " ", base::NumberToString(amount), "px"}));
++    SetStatus("正在滚动页面");
++    cdp_->Scroll(dir, amount,
++                 base::BindOnce(&AgentService::OnActionResult,
++                                weak_factory_.GetWeakPtr(), tool_call));
++    return;
++  }
++  if (tool_call.name == "upload") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* selector = args ? args->FindString("selector") : nullptr;
++    const std::string* path = args ? args->FindString("path") : nullptr;
++    if (!selector || selector->empty() || !path || path->empty()) {
++      OnToolDone(tool_call, false, "missing selector or path for upload",
++                 base::DictValue());
++      return;
++    }
++    AddTrace("action", "upload",
++             base::StrCat({ClipUtf8(*path, 160), " → ",
++                           ClipUtf8(*selector, 120)}));
++    SetStatus(base::StrCat({"正在上传文件: ", ClipUtf8(*path, 120)}));
++    cdp_->UploadFile(*selector, *path,
++                     base::BindOnce(&AgentService::OnActionResult,
++                                    weak_factory_.GetWeakPtr(), tool_call));
++    return;
++  }
+   if (tool_call.name == "wait_for") {
+     std::optional<base::DictValue> args =
+         base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
+@@ -3003,6 +3427,57 @@ void AgentService::OnSwitchTabSnapshot(const AgentToolCall& tool_call,
+   OnToolDone(tool_call, true, "", out);
+ }
+ 
++void AgentService::OnClickWithTabs(
++    const AgentToolCall& tool_call,
++    std::vector<content::WebContents*> before_tabs,
++    bool ok,
++    const std::string& error,
++    const base::DictValue& result) {
++  if (!ok) {
++    OnActionResult(tool_call, ok, error, result);
++    return;
++  }
++  base::DictValue augmented = result.Clone();
++  if (BrowserWindowInterface* browser = GetTargetBrowserWindow()) {
++    if (TabStripModel* strip = browser->GetTabStripModel()) {
++      base::ListValue new_tabs;
++      for (int i = 0; i < strip->count(); ++i) {
++        content::WebContents* contents = strip->GetWebContentsAt(i);
++        if (!contents ||
++            std::find(before_tabs.begin(), before_tabs.end(), contents) !=
++                before_tabs.end()) {
++          continue;
++        }
++        GURL url = contents->GetLastCommittedURL();
++        if (!url.SchemeIsHTTPOrHTTPS()) {
++          url = contents->GetVisibleURL();
++        }
++        base::DictValue tab;
++        tab.Set("index", i);
++        tab.Set("title", base::UTF16ToUTF8(contents->GetTitle()));
++        tab.Set("url", url.possibly_invalid_spec());
++        new_tabs.Append(std::move(tab));
++      }
++      if (!new_tabs.empty()) {
++        std::string summary;
++        for (const base::Value& value : new_tabs) {
++          if (!value.is_dict()) {
++            continue;
++          }
++          const std::string* url = value.GetDict().FindString("url");
++          if (!summary.empty()) {
++            summary += ", ";
++          }
++          summary += url ? *url : "";
++        }
++        AddTrace("click", "点击打开了新标签页", ClipUtf8(summary, 200));
++        augmented.Set("new_tabs", std::move(new_tabs));
++      }
++    }
++  }
++  OnActionResult(tool_call, true, error, augmented);
++}
++
+ void AgentService::OnActionResult(const AgentToolCall& tool_call,
+                                   bool ok,
+                                   const std::string& error,
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 0ada262423557..adf20166ad011 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -77,6 +77,10 @@ class AgentService : public base::SupportsUserData::Data {
+ 
+   // Clears the archived session strip (live task is unaffected).
+   void ClearArchivedSessions();
++  // URLs of the pages that were open in the browser window when the archived
++  // task |session_id| ran (used by 「恢复此任务的页面」).
++  std::vector<std::string> GetArchivedSessionTabUrls(
++      const std::string& session_id) const;
+ 
+   // Rollback points: restores the previous value of the most recent
+   // reversible write (fill / select_option) in the current page. No-op while
+@@ -138,6 +142,14 @@ class AgentService : public base::SupportsUserData::Data {
+                          bool ok,
+                          const std::string& error,
+                          const base::DictValue& info);
++  void OnInspectForUpload(const AgentToolCall& tool_call,
++                          const std::string& action_id,
++                          const std::string& selector,
++                          const std::string& file_path,
++                          int64_t file_size,
++                          bool ok,
++                          const std::string& error,
++                          const base::DictValue& info);
+   void OnAuthorized(const AgentToolCall& tool_call,
+                     const std::string& action_id,
+                     const std::string& action_type,
+@@ -174,6 +186,13 @@ class AgentService : public base::SupportsUserData::Data {
+                       bool ok,
+                       const std::string& error,
+                       const base::DictValue& result);
++  // Same as OnActionResult for click, but also reports tabs opened by the
++  // click (target=_blank / window.open) via `new_tabs`.
++  void OnClickWithTabs(const AgentToolCall& tool_call,
++                       std::vector<content::WebContents*> before_tabs,
++                       bool ok,
++                       const std::string& error,
++                       const base::DictValue& result);
+   void OnToolDone(const AgentToolCall& tool_call,
+                   bool ok,
+                   const std::string& error,
+@@ -219,6 +238,7 @@ class AgentService : public base::SupportsUserData::Data {
+   // In-page HUD "去确认" button (CDP binding): only brings the agent UI tab
+   // (chrome://agent) to the front. Never approves or rejects anything.
+   void OnHudFocusAgentRequested();
++  void OnPageDialog(const std::string& type, const std::string& message);
+   void FocusAgentFromHud();
+   // True when a final-state badge (✓ 已完成 / ✕ 失败 / ■ 已取消) was shown in
+   // the HUD, in which case CleanupAfterTask leaves it for the page timer to
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index acd8ca504eec8..a4d18977ba401 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -11,9 +11,15 @@
+ 
+ #include "base/base64.h"
+ #include "base/environment.h"
++#include "build/build_config.h"
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#include <wincred.h>
++#endif
+ #include "base/functional/bind.h"
+ #include "base/strings/cstring_view.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "components/os_crypt/async/browser/os_crypt_async.h"
+@@ -75,6 +81,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+                                 kDefaultAutoExportReport);
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+   registry->RegisterBooleanPref(kOnboardingDonePref, false);
++  registry->RegisterStringPref(kUpdateFeedUrlPref, std::string());
+ }
+ 
+ int GetMaxSteps(Profile* profile) {
+@@ -123,6 +130,14 @@ void SaveOnboardingDone(Profile* profile, bool done) {
+   profile->GetPrefs()->SetBoolean(kOnboardingDonePref, done);
+ }
+ 
++std::string GetUpdateFeedUrl(Profile* profile) {
++  return profile->GetPrefs()->GetString(kUpdateFeedUrlPref);
++}
++
++void SaveUpdateFeedUrl(Profile* profile, const std::string& url) {
++  profile->GetPrefs()->SetString(kUpdateFeedUrlPref, url);
++}
++
+ AgentPolicySettings GetPolicySettings(Profile* profile) {
+   AgentPolicySettings settings;
+   const PrefService* prefs = profile->GetPrefs();
+@@ -212,6 +227,86 @@ std::string GetSavedEncryptedLlmApiKey(Profile* profile) {
+   return profile->GetPrefs()->GetString(kLlmApiKeyPref);
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++constexpr wchar_t kVaultTarget[] = L"Zsubera/LLM API Key";
++constexpr wchar_t kVaultUser[] = L"Zsubera";
++
++// Tests can isolate the credential entry with ZSUBERA_VAULT_TARGET so they
++// never overwrite a real user's saved key.
++std::wstring VaultTarget() {
++  const std::string override_name = GetEnvVar("ZSUBERA_VAULT_TARGET");
++  if (!override_name.empty()) {
++    return base::UTF8ToWide(override_name);
++  }
++  return kVaultTarget;
++}
++#endif
++
++bool ReadVaultLlmApiKey(std::string* plaintext) {
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = VaultTarget();
++  PCREDENTIALW cred = nullptr;
++  if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred) || !cred) {
++    return false;
++  }
++  bool ok = false;
++  if (cred->CredentialBlob && cred->CredentialBlobSize > 0) {
++    plaintext->assign(reinterpret_cast<const char*>(cred->CredentialBlob),
++                      cred->CredentialBlobSize);
++    ok = !plaintext->empty();
++  }
++  CredFree(cred);
++  return ok;
++#else
++  return false;
++#endif
++}
++
++bool WriteVaultLlmApiKey(const std::string& api_key) {
++  if (api_key.empty()) {
++    return false;
++  }
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = VaultTarget();
++  CREDENTIALW cred = {};
++  cred.Type = CRED_TYPE_GENERIC;
++  cred.TargetName = const_cast<LPWSTR>(target.c_str());
++  cred.UserName = const_cast<LPWSTR>(kVaultUser);
++  cred.CredentialBlobSize = static_cast<DWORD>(api_key.size());
++  cred.CredentialBlob =
++      reinterpret_cast<LPBYTE>(const_cast<char*>(api_key.data()));
++  cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
++  return CredWriteW(&cred, 0) != FALSE;
++#else
++  return false;
++#endif
++}
++
++void DeleteVaultLlmApiKey() {
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = VaultTarget();
++  CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
++#endif
++}
++
++bool HasSavedLlmApiKey(Profile* profile) {
++  std::string vaulted;
++  if (ReadVaultLlmApiKey(&vaulted)) {
++    return true;
++  }
++  return !profile->GetPrefs()->GetString(kLlmApiKeyPref).empty();
++}
++
++void MigrateLegacyLlmApiKeyToVault(Profile* profile,
++                                   const std::string& plaintext) {
++  if (plaintext.empty()) {
++    return;
++  }
++  if (WriteVaultLlmApiKey(plaintext)) {
++    profile->GetPrefs()->SetString(kLlmApiKeyPref, std::string());
++  }
++}
++
+ std::string GetEnvLlmApiKey() {
+   return NormalizeEnvApiKey();
+ }
+@@ -255,7 +350,7 @@ AgentLlmSettingsSnapshot GetLlmSettingsSnapshot(Profile* profile) {
+   const std::string saved_url = NormalizeBaseUrl(prefs->GetString(kLlmBaseUrlPref));
+   const std::string saved_model =
+       TrimAscii(prefs->GetString(kLlmModelPref));
+-  snapshot.has_saved_key = !prefs->GetString(kLlmApiKeyPref).empty();
++  snapshot.has_saved_key = HasSavedLlmApiKey(profile);
+ 
+   const std::string env_url = NormalizeEnvBaseUrl();
+   const std::string env_model = NormalizeEnvModel();
+@@ -285,6 +380,7 @@ AgentLlmSettingsSnapshot GetLlmSettingsSnapshot(Profile* profile) {
+ }
+ 
+ void ClearSavedLlmApiKey(Profile* profile) {
++  DeleteVaultLlmApiKey();
+   profile->GetPrefs()->SetString(kLlmApiKeyPref, std::string());
+ }
+ 
+@@ -312,6 +408,7 @@ void SaveLlmSettings(
+   prefs->SetString(kLlmModelPref, normalized_model);
+ 
+   if (clear_key) {
++    DeleteVaultLlmApiKey();
+     prefs->SetString(kLlmApiKeyPref, std::string());
+     std::move(done).Run(true, std::string());
+     return;
+@@ -322,6 +419,14 @@ void SaveLlmSettings(
+     return;
+   }
+ 
++  // Preferred storage: Windows Credential Manager (OS-protected vault, not
++  // exported with the preferences file).
++  if (WriteVaultLlmApiKey(trimmed_key)) {
++    prefs->SetString(kLlmApiKeyPref, std::string());
++    std::move(done).Run(true, std::string());
++    return;
++  }
++
+   os_crypt_async::OSCryptAsync* oscrypt = GetOsCryptAsync();
+   if (!oscrypt) {
+     std::move(done).Run(false, "系统加密服务不可用，API Key 未保存（其余设置已保存）");
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index e2e9c04cd3ec9..b771832653edb 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -71,6 +71,7 @@ inline constexpr char kReportExportDirPref[] =
+ // First-run onboarding wizard: false initially; set to true when the user
+ // finishes or skips it (the "reopen onboarding" button resets it to false).
+ inline constexpr char kOnboardingDonePref[] = "zsubera.agent.onboarding_done";
++inline constexpr char kUpdateFeedUrlPref[] = "zsubera.updater.feed_url";
+ 
+ // Effective settings as shown on the settings view: the saved pref wins, then
+ // the legacy environment variable (development / CI), then the built-in
+@@ -97,8 +98,21 @@ std::string GetEffectiveLlmBaseUrl(Profile* profile);
+ std::string GetEffectiveLlmModel(Profile* profile);
+ 
+ // base64(OSCrypt ciphertext) saved in prefs, or empty when no key is saved.
++// New keys are stored in the Windows Credential Manager vault; this legacy
++// pref is only read for migration.
+ std::string GetSavedEncryptedLlmApiKey(Profile* profile);
+ 
++// Windows Credential Manager vault for the LLM API key (generic credential
++// target "Zsubera/LLM API Key"). On non-Windows platforms these are no-ops
++// and the OSCrypt pref path is used.
++bool ReadVaultLlmApiKey(std::string* plaintext);
++bool WriteVaultLlmApiKey(const std::string& api_key);
++void DeleteVaultLlmApiKey();
++bool HasSavedLlmApiKey(Profile* profile);
++// Writes a legacy OSCrypt-decrypted key into the vault and clears the pref.
++void MigrateLegacyLlmApiKeyToVault(Profile* profile,
++                                   const std::string& plaintext);
++
+ // ZSUBERA_LLM_API_KEY from the environment, or empty.
+ std::string GetEnvLlmApiKey();
+ 
+@@ -122,7 +136,7 @@ void SaveLlmSettings(
+     bool clear_key,
+     base::OnceCallback<void(bool, const std::string&)> done);
+ 
+-// Removes the saved API key from prefs.
++// Removes the saved API key from the vault and prefs.
+ void ClearSavedLlmApiKey(Profile* profile);
+ 
+ // Effective site policy settings.
+@@ -167,6 +181,9 @@ std::string GetReportExportDir(Profile* profile);
+ void SaveReportExportDir(Profile* profile, const std::string& dir);
+ 
+ bool GetOnboardingDone(Profile* profile);
++// Update feed URL (update.json); empty when not configured.
++std::string GetUpdateFeedUrl(Profile* profile);
++void SaveUpdateFeedUrl(Profile* profile, const std::string& url);
+ void SaveOnboardingDone(Profile* profile, bool done);
+ 
+ }  // namespace zsubera
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 6f6a73063ceea..15803cc32f46e 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -5,15 +5,26 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/agent/agent_ui.h"
+ #include "chrome/browser/agent/agent_side_panel_coordinator.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "ui/base/base_window.h"
+ 
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+ 
++#include "base/base64.h"
++#include "base/base_paths.h"
++#include "base/command_line.h"
+ #include "base/environment.h"
+ #include "base/files/file_path.h"
++#include "base/path_service.h"
+ #include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/process/process_handle.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/i18n/time_formatting.h"
+@@ -81,6 +92,8 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("report_effective_dir",
+            zsubera::ResolveAutoExportDir(profile).AsUTF8Unsafe());
+   dict.Set("onboarding_done", zsubera::GetOnboardingDone(profile));
++  dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
++  dict.Set("app_version", zsubera::AgentUpdater::CurrentVersion());
+   return dict;
+ }
+ 
+@@ -153,6 +166,20 @@ void AgentUIHandler::RegisterMessages() {
+       "clearSessions",
+       base::BindRepeating(&AgentUIHandler::HandleClearSessions,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "restoreTaskTabs",
++      base::BindRepeating(&AgentUIHandler::HandleRestoreTaskTabs,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "checkUpdate", base::BindRepeating(&AgentUIHandler::HandleCheckUpdate,
++                                         base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "downloadUpdate",
++      base::BindRepeating(&AgentUIHandler::HandleDownloadUpdate,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "installUpdate", base::BindRepeating(&AgentUIHandler::HandleInstallUpdate,
++                                           base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "undoWrite", base::BindRepeating(&AgentUIHandler::HandleUndoWrite,
+                                        base::Unretained(this)));
+@@ -326,6 +353,207 @@ void AgentUIHandler::HandleResolvePlan(const base::ListValue& args) {
+                                                              edited_plan);
+ }
+ 
++void AgentUIHandler::HandleRestoreTaskTabs(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.empty() || !args[0].is_string()) {
++    return;
++  }
++  content::WebContents* web_contents = web_ui()->GetWebContents();
++  BrowserWindowInterface* browser =
++      webui::GetBrowserWindowInterface(web_contents);
++  if (!browser) {
++    return;
++  }
++  const std::string session_id = args[0].GetString();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  const std::vector<std::string> urls =
++      zsubera::AgentService::GetForProfile(profile)
++          ->GetArchivedSessionTabUrls(session_id);
++  int opened = 0;
++  for (const std::string& url : urls) {
++    const GURL gurl(url);
++    if (!gurl.is_valid() || !gurl.SchemeIsHTTPOrHTTPS()) {
++      continue;
++    }
++    if (chrome::AddAndReturnTabAt(browser, gurl, -1,
++                                  /*foreground=*/false)) {
++      ++opened;
++    }
++  }
++  if (opened > 0) {
++    if (ui::BaseWindow* window = browser->GetWindow()) {
++      window->Activate();
++    }
++  }
++}
++
++zsubera::AgentUpdater* AgentUIHandler::GetUpdater() {
++  if (!updater_) {
++    updater_ = std::make_unique<zsubera::AgentUpdater>(
++        Profile::FromWebUI(web_ui()));
++  }
++  return updater_.get();
++}
++
++void AgentUIHandler::OnUpdateChecked(zsubera::AgentUpdateInfo info) {
++  base::DictValue result;
++  result.Set("ok", info.ok);
++  result.Set("has_update", info.has_update);
++  result.Set("error", info.error);
++  result.Set("current_version", info.current_version);
++  result.Set("latest_version", info.latest_version);
++  result.Set("notes", info.notes);
++  result.Set("url", info.url);
++  result.Set("sha256", info.sha256);
++  result.Set("size", static_cast<double>(info.size));
++  FireWebUIListener("update-check-result", result);
++}
++
++void AgentUIHandler::HandleCheckUpdate(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  std::string feed_url = zsubera::GetUpdateFeedUrl(profile);
++  if (!args.empty() && args[0].is_string()) {
++    const std::string input(std::string(base::TrimWhitespaceASCII(
++        args[0].GetString(), base::TRIM_ALL)));
++    if (!input.empty() && input != feed_url) {
++      zsubera::SaveUpdateFeedUrl(profile, input);
++      feed_url = input;
++    }
++  }
++  if (feed_url.empty()) {
++    zsubera::AgentUpdateInfo info;
++    info.current_version = zsubera::AgentUpdater::CurrentVersion();
++    info.error = "请先填写更新源地址（update.json 的 HTTPS 地址）";
++    OnUpdateChecked(std::move(info));
++    return;
++  }
++  GetUpdater()->Check(
++      feed_url,
++      base::BindOnce(&AgentUIHandler::OnUpdateChecked,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentUIHandler::HandleDownloadUpdate(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.size() < 3 || !args[0].is_string() || !args[1].is_string() ||
++      !args[2].is_string()) {
++    return;
++  }
++  const std::string url = args[0].GetString();
++  const std::string version = args[1].GetString();
++  const std::string sha256 = args[2].GetString();
++  const int64_t size =
++      args.size() > 3 && args[3].is_int() ? args[3].GetInt() : 0;
++  base::DictValue progress;
++  progress.Set("percent", 0);
++  progress.Set("status", "正在下载更新包（约 396 MB），期间请保持浏览器开启…");
++  FireWebUIListener("update-progress", progress);
++  GetUpdater()->Download(
++      url, version, sha256, size,
++      base::BindOnce(&AgentUIHandler::OnUpdateDownloaded,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentUIHandler::OnUpdateDownloaded(bool ok,
++                                        const std::string& message,
++                                        const base::FilePath& path) {
++  base::DictValue result;
++  result.Set("ok", ok);
++  result.Set("message", message);
++  result.Set("path", path.AsUTF8Unsafe());
++  FireWebUIListener("update-download-done", result);
++}
++
++void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  const base::FilePath updates_dir = GetUpdater()->UpdatesDir();
++  base::FilePath setup_path;
++  if (!args.empty() && args[0].is_string()) {
++    setup_path = base::FilePath::FromUTF8Unsafe(args[0].GetString());
++  }
++  const std::wstring name =
++      setup_path.BaseName().value();
++  if (!setup_path.IsAbsolute() || setup_path.DirName() != updates_dir ||
++      name.rfind(L"Zsubera-", 0) != 0 || !base::EndsWith(name, L".exe")) {
++    result.Set("ok", false);
++    result.Set("message", "无效的更新包路径，已拒绝安装");
++    FireWebUIListener("update-install-done", result);
++    return;
++  }
++
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  if (env->GetVar("ZSUBERA_UPDATE_DRY_RUN").has_value()) {
++    result.Set("ok", true);
++    result.Set("dry_run", true);
++    result.Set("message",
++               "已准备更新包（dry-run，未关闭浏览器）：" +
++                   setup_path.AsUTF8Unsafe());
++    FireWebUIListener("update-install-done", result);
++    return;
++  }
++
++  base::FilePath install_dir;
++  if (!base::PathService::Get(base::DIR_MODULE, &install_dir)) {
++    result.Set("ok", false);
++    result.Set("message", "无法确定安装目录");
++    FireWebUIListener("update-install-done", result);
++    return;
++  }
++  auto escape = [](const std::wstring& input) {
++    std::wstring out;
++    out.reserve(input.size());
++    for (wchar_t c : input) {
++      if (c == L'\'') {
++        out += L"''";
++      } else {
++        out.push_back(c);
++      }
++    }
++    return out;
++  };
++  const std::wstring setup_w = escape(setup_path.value());
++  const std::wstring dir_w = escape(install_dir.value());
++  const std::wstring pid_w =
++      base::ASCIIToWide(base::NumberToString(base::GetCurrentProcId()));
++  // The helper waits for this browser process to exit, runs the installer
++  // silently into the same install directory (UserData and other files are
++  // preserved), then restarts Zsubera.
++  const std::wstring script =
++      L"$p=Get-Process -Id " + pid_w +
++      L" -ErrorAction SilentlyContinue; while($p -and -not $p.HasExited){"
++      L"Start-Sleep -Milliseconds 500}; Start-Process -FilePath '" +
++      setup_w + L"' -ArgumentList '/S','/DIR=\"" + dir_w +
++      L"\"' -Wait -WindowStyle Hidden; if(Test-Path '" + dir_w +
++      L"\\Zsubera.exe'){Start-Process -FilePath '" + dir_w +
++      L"\\Zsubera.exe'}";
++  const std::u16string script16 = base::WideToUTF16(script);
++  const std::string encoded = base::Base64Encode(
++      base::as_byte_span(script16));
++  const std::wstring cmd =
++      L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden "
++      L"-EncodedCommand " +
++      base::ASCIIToWide(encoded);
++  base::LaunchOptions options;
++  options.start_hidden = true;
++  base::Process helper =
++      base::LaunchProcess(base::CommandLine::FromString(cmd), options);
++  if (!helper.IsValid()) {
++    result.Set("ok", false);
++    result.Set("message", "无法启动更新安装程序");
++    FireWebUIListener("update-install-done", result);
++    return;
++  }
++  result.Set("ok", true);
++  result.Set("message",
++             "更新包已校验，浏览器即将关闭并安装更新，完成后会自动重新启动…");
++  FireWebUIListener("update-install-done", result);
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce([]() { chrome::Exit(); }),
++      base::Milliseconds(1500));
++}
++
+ void AgentUIHandler::HandleClearSessions(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index e55f53564d874..20efcbb5ec12c 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -12,6 +12,7 @@
+ #include "base/callback_list.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/values.h"
++#include "chrome/browser/agent/agent_updater.h"
+ #include "chrome/browser/ui/webui/top_chrome/top_chrome_web_ui_controller.h"
+ #include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_config.h"
+ #include "content/public/browser/web_ui_message_handler.h"
+@@ -75,7 +76,16 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+   void HandleCancelTask(const base::ListValue& args);
+   void HandleResolveConfirmation(const base::ListValue& args);
+   void HandleResolvePlan(const base::ListValue& args);
+-  void HandleClearSessions(const base::ListValue& args);
++void HandleClearSessions(const base::ListValue& args);
++void HandleRestoreTaskTabs(const base::ListValue& args);
++void HandleCheckUpdate(const base::ListValue& args);
++void HandleDownloadUpdate(const base::ListValue& args);
++void HandleInstallUpdate(const base::ListValue& args);
++void OnUpdateChecked(zsubera::AgentUpdateInfo info);
++void OnUpdateDownloaded(bool ok,
++                        const std::string& message,
++                        const base::FilePath& path);
++zsubera::AgentUpdater* GetUpdater();
+   void HandleUndoWrite(const base::ListValue& args);
+   void HandleSteer(const base::ListValue& args);
+   void HandleSavePolicy(const base::ListValue& args);
+@@ -101,6 +111,7 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+ 
+   base::CallbackListSubscription state_subscription_;
+   std::unique_ptr<zsubera::AgentLlmClient> test_client_;
++  std::unique_ptr<zsubera::AgentUpdater> updater_;
+   base::WeakPtrFactory<AgentUIHandler> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/agent/agent_updater.cc b/chrome/browser/agent/agent_updater.cc
+new file mode 100644
+index 0000000000000..7f580d5513141
+--- /dev/null
++++ b/chrome/browser/agent/agent_updater.cc
+@@ -0,0 +1,322 @@
++// Copyright 2026 The Zsubera Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/agent/agent_updater.h"
++
++#include <array>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/base_paths.h"
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/path_service.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/version.h"
++#include "chrome/browser/profiles/profile.h"
++#include "crypto/secure_hash.h"
++#include "net/base/load_flags.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
++
++namespace zsubera {
++
++namespace {
++
++constexpr size_t kMaxFeedBytes = 1024 * 1024;
++
++// Allows https feeds anywhere and http feeds only for loopback (local testing).
++bool IsAllowedFeedUrl(const GURL& url) {
++  if (!url.is_valid()) {
++    return false;
++  }
++  if (url.SchemeIs(url::kHttpsScheme)) {
++    return true;
++  }
++  if (url.SchemeIs(url::kHttpScheme) &&
++      (url.host() == "127.0.0.1" || url.host() == "localhost")) {
++    return true;
++  }
++  return false;
++}
++
++std::unique_ptr<network::SimpleURLLoader> MakeLoader(const GURL& url) {
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->method = "GET";
++  request->load_flags = net::LOAD_DISABLE_CACHE;
++  return network::SimpleURLLoader::Create(
++      std::move(request),
++      net::DefineNetworkTrafficAnnotation("zsubera_updater", R"(
++        semantics {
++          sender: "Zsubera Updater"
++          description: "Checks the configured update feed or downloads a
++                        Zsubera update package."
++          trigger: "User clicks 'Check for updates' / 'Download and install'."
++          data: "No user data. Standard HTTP request to the configured URL."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++        })"));
++}
++
++bool IsHexSha256(const std::string& value) {
++  if (value.size() != 64) {
++    return false;
++  }
++  for (char c : value) {
++    if (!base::IsHexDigit(c)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++struct VerifyResult {
++  bool ok = false;
++  std::string message;
++};
++
++// Runs on a ThreadPool thread (blocking file IO is not allowed on the UI
++// thread).
++VerifyResult VerifyDownloadedFile(const base::FilePath& target,
++                                  const std::string& expected_sha256,
++                                  int64_t expected_size) {
++  VerifyResult out;
++  std::optional<int64_t> actual_size = base::GetFileSize(target);
++  if (!actual_size.has_value()) {
++    out.message = "下载失败：无法读取更新包";
++    return out;
++  }
++  if (expected_size > 0 && *actual_size != expected_size) {
++    base::DeleteFile(target);
++    out.message = "更新包大小不匹配（期望 " +
++                  base::NumberToString(expected_size) + " 字节，实际 " +
++                  base::NumberToString(*actual_size) + " 字节），已删除";
++    return out;
++  }
++  base::File file(target, base::File::FLAG_OPEN | base::File::FLAG_READ);
++  if (!file.IsValid()) {
++    out.message = "更新包校验失败：无法打开文件";
++    return out;
++  }
++  std::unique_ptr<crypto::SecureHash> hash =
++      crypto::SecureHash::Create(crypto::SecureHash::SHA256);
++  std::vector<uint8_t> buffer(1024 * 1024);
++  while (true) {
++    std::optional<size_t> read = file.ReadAtCurrentPos(buffer);
++    if (!read.has_value()) {
++      file.Close();
++      base::DeleteFile(target);
++      out.message = "更新包校验失败：读取错误";
++      return out;
++    }
++    if (*read == 0) {
++      break;
++    }
++    hash->Update(base::span<const uint8_t>(buffer).first(*read));
++  }
++  std::array<uint8_t, 32> digest;
++  hash->Finish(digest);
++  // Close the handle before any deletion attempt (Windows cannot delete a
++  // file that is still open).
++  file.Close();
++  const std::string actual_sha =
++      base::HexEncode(base::span<const uint8_t>(digest));
++  if (!base::EqualsCaseInsensitiveASCII(actual_sha, expected_sha256)) {
++    base::DeleteFile(target);
++    out.message =
++        "更新包 SHA-256 校验失败，已删除（可能下载损坏或更新源被篡改）";
++    return out;
++  }
++  out.ok = true;
++  out.message = "更新包下载并校验通过";
++  return out;
++}
++
++}  // namespace
++
++AgentUpdater::AgentUpdater(Profile* profile) : profile_(profile) {}
++AgentUpdater::~AgentUpdater() = default;
++
++// static
++std::string AgentUpdater::CurrentVersion() {
++  return kZsuberaVersion;
++}
++
++base::FilePath AgentUpdater::UpdatesDir() const {
++  return profile_->GetPath().AppendASCII("zsubera-updates");
++}
++
++void AgentUpdater::Check(const std::string& feed_url, CheckCallback callback) {
++  AgentUpdateInfo info;
++  info.current_version = CurrentVersion();
++  const GURL url(feed_url);
++  if (!IsAllowedFeedUrl(url)) {
++    info.error = "更新源地址无效：必须是 HTTPS 地址（本地测试允许 http://127.0.0.1 或 http://localhost）";
++    std::move(callback).Run(std::move(info));
++    return;
++  }
++
++  std::unique_ptr<network::SimpleURLLoader> loader = MakeLoader(url);
++  network::SimpleURLLoader* raw_loader = loader.get();
++  raw_loader->DownloadToString(
++      profile_->GetURLLoaderFactory().get(),
++      base::BindOnce(
++          [](base::WeakPtr<AgentUpdater> self,
++             std::unique_ptr<network::SimpleURLLoader> owned_loader,
++             CheckCallback callback, AgentUpdateInfo info,
++             std::optional<std::string> body) {
++            if (!body.has_value()) {
++              info.error = "无法连接更新源（网络错误或响应过大）";
++              std::move(callback).Run(std::move(info));
++              return;
++            }
++            std::optional<base::DictValue> parsed =
++                base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC);
++            if (!parsed) {
++              info.error = "更新源返回的不是有效的 JSON";
++              std::move(callback).Run(std::move(info));
++              return;
++            }
++            const std::string* version = parsed->FindString("version");
++            const std::string* url_str = parsed->FindString("url");
++            const std::string* sha256 = parsed->FindString("sha256");
++            if (!version || !base::Version(*version).IsValid()) {
++              info.error = "更新源缺少有效的 version 字段";
++              std::move(callback).Run(std::move(info));
++              return;
++            }
++            info.latest_version = *version;
++            if (const std::string* notes = parsed->FindString("notes")) {
++              info.notes = *notes;
++            }
++            if (const base::Value* size_val = parsed->Find("size");
++                size_val && size_val->is_int()) {
++              info.size = size_val->GetInt();
++            }
++            info.ok = true;
++            const base::Version current(info.current_version);
++            const base::Version latest(*version);
++            if (!latest.IsValid() || latest.CompareTo(current) <= 0) {
++              info.has_update = false;
++              std::move(callback).Run(std::move(info));
++              return;
++            }
++            if (!url_str || !IsAllowedFeedUrl(GURL(*url_str)) || !sha256 ||
++                !IsHexSha256(*sha256)) {
++              info.ok = false;
++              info.error =
++                  "更新源格式错误：需要 https 的 url 与 64 位十六进制 sha256";
++              std::move(callback).Run(std::move(info));
++              return;
++            }
++            info.has_update = true;
++            info.url = *url_str;
++            info.sha256 = base::ToLowerASCII(*sha256);
++            std::move(callback).Run(std::move(info));
++          },
++          weak_factory_.GetWeakPtr(), std::move(loader), std::move(callback),
++          std::move(info)),
++      kMaxFeedBytes);
++}
++
++void AgentUpdater::Download(const std::string& url,
++                            const std::string& version,
++                            const std::string& expected_sha256,
++                            int64_t expected_size,
++                            DownloadCallback callback) {
++  const GURL gurl(url);
++  if (!IsAllowedFeedUrl(gurl) || !base::Version(version).IsValid() ||
++      !IsHexSha256(expected_sha256)) {
++    std::move(callback).Run(false, "更新包信息无效", base::FilePath());
++    return;
++  }
++  const base::FilePath dir = UpdatesDir();
++  const base::FilePath target =
++      dir.AppendASCII("Zsubera-" + version + "-win64-Setup.exe");
++  // Directory creation / deletion touch the disk and must not run on the UI
++  // thread.
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(
++          [](base::FilePath dir, base::FilePath target) {
++            if (!base::CreateDirectory(dir)) {
++              return false;
++            }
++            if (base::PathExists(target)) {
++              base::DeleteFile(target);
++            }
++            return true;
++          },
++          dir, target),
++      base::BindOnce(&AgentUpdater::OnTargetPrepared,
++                     weak_factory_.GetWeakPtr(), gurl, target,
++                     base::ToLowerASCII(expected_sha256), expected_size,
++                     std::move(callback)));
++}
++
++void AgentUpdater::OnTargetPrepared(const GURL& url,
++                                    const base::FilePath& target,
++                                    const std::string& expected_sha256,
++                                    int64_t expected_size,
++                                    DownloadCallback callback,
++                                    bool prepared) {
++  if (!prepared) {
++    std::move(callback).Run(false, "无法创建更新缓存目录", base::FilePath());
++    return;
++  }
++  std::unique_ptr<network::SimpleURLLoader> loader = MakeLoader(url);
++  loader->SetAllowHttpErrorResults(false);
++  network::SimpleURLLoader* raw_loader = loader.get();
++  raw_loader->DownloadToFile(
++      profile_->GetURLLoaderFactory().get(),
++      base::BindOnce(
++          [](std::unique_ptr<network::SimpleURLLoader> owned_loader,
++             base::FilePath target, std::string expected_sha256,
++             int64_t expected_size, DownloadCallback callback,
++             base::FilePath path) {
++            if (path.empty()) {
++              std::move(callback).Run(false,
++                                      "下载失败：无法获取更新包（网络错误或地址失效）",
++                                      base::FilePath());
++              return;
++            }
++            // Size check + SHA-256 hashing read the whole package from disk,
++            // so do it on a ThreadPool thread (blocking IO is forbidden on the
++            // UI thread).
++            base::ThreadPool::PostTaskAndReplyWithResult(
++                FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++                base::BindOnce(&VerifyDownloadedFile, target, expected_sha256,
++                               expected_size),
++                base::BindOnce(
++                    [](base::FilePath target, DownloadCallback callback,
++                       VerifyResult result) {
++                      std::move(callback).Run(result.ok, result.message,
++                                              result.ok ? target
++                                                        : base::FilePath());
++                    },
++                    target, std::move(callback)));
++          },
++          std::move(loader), target, expected_sha256, expected_size,
++          std::move(callback)),
++      target);
++}
++
++}  // namespace zsubera
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+new file mode 100644
+index 0000000000000..e8d344b98b421
+--- /dev/null
++++ b/chrome/browser/agent/agent_updater.h
+@@ -0,0 +1,89 @@
++// Copyright 2026 The Zsubera Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_AGENT_AGENT_UPDATER_H_
++#define CHROME_BROWSER_AGENT_AGENT_UPDATER_H_
++
++#include <cstdint>
++#include <memory>
++#include <string>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "url/gurl.h"
++
++class Profile;
++
++namespace network {
++class SimpleURLLoader;
++}
++
++namespace zsubera {
++
++// Keep in sync with the repository VERSION file (releases bump both).
++inline constexpr char kZsuberaVersion[] = "0.5.1";
++
++struct AgentUpdateInfo {
++  bool ok = false;
++  bool has_update = false;
++  std::string error;
++  std::string current_version;
++  std::string latest_version;
++  std::string notes;
++  std::string url;
++  std::string sha256;
++  int64_t size = 0;
++};
++
++// Lightweight update checker/downloader for Zsubera.
++//
++// The update feed is a small JSON document (update.json):
++//   {"version":"0.4.4","notes":"...","url":"https://.../Zsubera-0.4.4-win64-Setup.exe",
++//    "sha256":"<64 hex>","size":415000000}
++// Only the SHA-256 from the feed is verified (builds are not code-signed yet), so
++// the feed itself must be served over HTTPS (http is allowed for loopback
++// testing only).
++class AgentUpdater {
++ public:
++  explicit AgentUpdater(Profile* profile);
++  AgentUpdater(const AgentUpdater&) = delete;
++  AgentUpdater& operator=(const AgentUpdater&) = delete;
++  ~AgentUpdater();
++
++  using CheckCallback = base::OnceCallback<void(AgentUpdateInfo)>;
++  using DownloadCallback =
++      base::OnceCallback<void(bool ok, const std::string& message,
++                              const base::FilePath& file_path)>;
++
++  // Compile-time Zsubera version (kZsuberaVersion; no blocking file IO).
++  static std::string CurrentVersion();
++  // Directory where downloaded update packages are stored.
++  base::FilePath UpdatesDir() const;
++
++  void Check(const std::string& feed_url, CheckCallback callback);
++  // Downloads |url| into UpdatesDir()/Zsubera-<version>-win64-Setup.exe and
++  // verifies the size and SHA-256.
++  void Download(const std::string& url,
++                const std::string& version,
++                const std::string& expected_sha256,
++                int64_t expected_size,
++                DownloadCallback callback);
++
++ private:
++  void OnTargetPrepared(const GURL& url,
++                        const base::FilePath& target,
++                        const std::string& expected_sha256,
++                        int64_t expected_size,
++                        DownloadCallback callback,
++                        bool prepared);
++
++  raw_ptr<Profile> profile_;
++  base::WeakPtrFactory<AgentUpdater> weak_factory_{this};
++};
++
++}  // namespace zsubera
++
++#endif  // CHROME_BROWSER_AGENT_AGENT_UPDATER_H_
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 360e8eefbf263..e2b28e3df2404 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -56,6 +56,8 @@
+         <span>正在查看历史任务（只读）：可以查看结论、执行轨迹与审计，不会影响当前任务。</span>
+         <span class="banner-actions">
+           <button id="rerun-session" type="button">重跑此任务</button>
++      <button id="restore-session-tabs" type="button" hidden
++          title="在新标签页中重新打开这个历史任务当时打开的页面">恢复此任务的页面</button>
+           <button id="back-to-current" type="button">回到当前任务</button>
+         </span>
+       </div>
+@@ -183,7 +185,7 @@
+     <div id="view-settings" hidden>
+       <section class="panel">
+         <h2>AI 模型设置</h2>
+-        <p class="muted">配置保存在当前浏览器配置文件中，重启后仍然生效。API Key 经系统加密（Windows DPAPI）后保存，不会以明文写入磁盘；正在运行的任务不受设置修改影响。</p>
++        <p class="muted">配置保存在当前浏览器配置文件中，重启后仍然生效。API Key 保存在 Windows 凭据管理器（系统凭据金库）中，不会以明文写入配置文件；旧版经 DPAPI 加密保存的 Key 会在首次使用时自动迁移到凭据金库。正在运行的任务不受设置修改影响。</p>
+ 
+         <div class="field">
+           <label for="llm-base-url">API 地址（OpenAI 兼容 Base URL）</label>
+@@ -255,6 +257,21 @@
+         <p id="auto-export-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section class="panel" id="update-panel">
++        <h2>软件更新</h2>
++        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。更新包下载后会校验大小与 SHA-256；当前构建尚未做代码签名，请只填写可信的 HTTPS 更新源。</p>
++        <div class="field">
++          <label for="update-feed-url">更新源地址（update.json 的 HTTPS 地址；本地测试可用 http://127.0.0.1 或 http://localhost）</label>
++          <input id="update-feed-url" type="text" spellcheck="false"
++              placeholder="https://example.com/zsubera/update.json">
++        </div>
++        <div class="row wrap">
++          <button id="update-check" type="button">检查更新</button>
++          <button id="update-install" type="button" class="primary" hidden>下载并安装</button>
++        </div>
++        <p id="update-status" class="muted" aria-live="polite"></p>
++      </section>
++
+       <section class="panel">
+         <h2>安全策略</h2>
+         <p class="muted">默认：只读操作直接放行；同站普通写操作附预览后放行；跨站写操作与资金/身份类操作必须由你在确认卡片中批准（资金类单笔超过策略上限会被直接拒绝）。这里只能进一步收紧，不能放宽；「禁止写入的站点」优先于确认规则。</p>
+@@ -277,6 +294,7 @@
+           <span class="muted">每行一个域名，子域名同样生效；支持粘贴网址自动规范化；最多 50 条。读操作与打开页面不受影响。</span>
+         </div>
+ 
++        <p id="policy-summary" class="muted"></p>
+         <div class="row wrap">
+           <button id="policy-save" type="button" class="primary">保存策略</button>
+         </div>
+@@ -294,7 +312,7 @@
+       </div>
+       <section id="ob-step-1">
+         <h2 id="ob-title">欢迎使用 Zsubera</h2>
+-        <p class="muted">只需一次配置：填好模型 API 地址、模型名与 API Key。Key 会加密保存在本机，支持任意 OpenAI 兼容接口（如 DeepSeek）。</p>
++        <p class="muted">只需一次配置：填好模型 API 地址、模型名与 API Key。API Key 会保存在 Windows 凭据管理器中（系统凭据金库），不会写入配置文件，支持任意 OpenAI 兼容接口（如 DeepSeek）。</p>
+         <div class="field">
+           <label for="ob-base-url">API 地址</label>
+           <input id="ob-base-url" type="url" placeholder="https://api.deepseek.com/v1"
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index e38cee81240f2..38f607e6d4d9e 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -1061,6 +1061,12 @@ input::placeholder {
+   background: rgba(15, 118, 110, 0.1);
+ }
+ 
++.kind-dialog {
++  color: #b45309;
++  border-color: rgba(180, 83, 9, 0.35);
++  background: rgba(180, 83, 9, 0.1);
++}
++
+ #audit-section {
+   display: flex;
+   flex-direction: column;
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index e29d957a596b2..e974c61cae3a3 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -87,6 +87,7 @@ interface HistorySession {
+   active_plan_items?: PlanItemTiming[];
+   trace: TraceItem[];
+   audit?: AuditRecord[];
++  tabs?: {url: string; title?: string}[];
+ }
+ 
+ interface AgentSettings {
+@@ -103,6 +104,8 @@ interface AgentSettings {
+   max_steps?: number;
+   max_seconds?: number;
+   onboarding_done?: boolean;
++  update_feed_url?: string;
++  app_version?: string;
+   report_auto_export?: boolean;
+   report_export_dir?: string;
+   report_effective_dir?: string;
+@@ -194,6 +197,8 @@ function main() {
+   const planRejectEl = getRequiredElement<HTMLButtonElement>('plan-reject');
+   const historyBanner = getRequiredElement<HTMLElement>('history-banner');
+   const rerunEl = getRequiredElement<HTMLButtonElement>('rerun-session');
++  const restoreSessionTabsEl =
++      getRequiredElement<HTMLButtonElement>('restore-session-tabs');
+   const backToCurrentEl =
+       getRequiredElement<HTMLButtonElement>('back-to-current');
+   const undoRow = getRequiredElement<HTMLElement>('undo-row');
+@@ -258,6 +263,7 @@ function main() {
+   const policyDenyHostsEl =
+       getRequiredElement<HTMLTextAreaElement>('policy-deny-hosts');
+   const policySaveEl = getRequiredElement<HTMLButtonElement>('policy-save');
++  const policySummaryEl = getRequiredElement<HTMLParagraphElement>('policy-summary');
+   const policyStatusEl =
+       getRequiredElement<HTMLParagraphElement>('policy-status');
+   const budgetMaxStepsEl =
+@@ -276,6 +282,23 @@ function main() {
+       getRequiredElement<HTMLInputElement>('report-export-dir');
+   const reportExportHintEl =
+       getRequiredElement<HTMLParagraphElement>('report-export-hint');
++  const updateCurrentEl = getRequiredElement<HTMLSpanElement>('update-current');
++  const updateFeedUrlEl =
++      getRequiredElement<HTMLInputElement>('update-feed-url');
++  const updateCheckEl = getRequiredElement<HTMLButtonElement>('update-check');
++  const updateInstallEl =
++      getRequiredElement<HTMLButtonElement>('update-install');
++  const updateStatusEl =
++      getRequiredElement<HTMLParagraphElement>('update-status');
++
++  interface PendingUpdate {
++    version: string;
++    url: string;
++    sha256: string;
++    size: number;
++  }
++  let pendingUpdate: PendingUpdate|null = null;
++  let updaterBusy = false;
+ 
+   let countdownTimer: number|null = null;
+   let countdownDeadline = 0;
+@@ -998,6 +1021,10 @@ function main() {
+       }
+     }
+     historyBanner.hidden = !viewing;
++    const viewedTabs = viewing && viewing.tabs ? viewing.tabs : [];
++    restoreSessionTabsEl.hidden = viewedTabs.length === 0;
++    restoreSessionTabsEl.textContent =
++        `恢复此任务的页面（${viewedTabs.length}）`;
+     if (viewing) {
+       renderState(
+           {
+@@ -1177,6 +1204,14 @@ function main() {
+     renderCurrent();
+   });
+ 
++  restoreSessionTabsEl.addEventListener('click', () => {
++    if (viewedSessionId === null) {
++      return;
++    }
++    chrome.send('restoreTaskTabs', [viewedSessionId]);
++    restoreSessionTabsEl.textContent = '已重新打开此任务的页面';
++  });
++
+   rerunEl.addEventListener('click', () => {
+     if (!latestState || latestState.running) {
+       return;
+@@ -1274,8 +1309,12 @@ function main() {
+     modelEl.value = settings.model || '';
+     apiKeyEl.value = '';
+     hasSavedKey = settings.has_saved_key;
+-    onboardingDone = settings.onboarding_done === true;
+-    setupBanner.hidden = settings.has_api_key;
++  onboardingDone = settings.onboarding_done === true;
++  updateCurrentEl.textContent = settings.app_version || '—';
++  if (document.activeElement !== updateFeedUrlEl) {
++    updateFeedUrlEl.value = settings.update_feed_url || '';
++  }
++  setupBanner.hidden = settings.has_api_key;
+     if (obBaseUrl.value === '') {
+       obBaseUrl.value = settings.base_url || '';
+     }
+@@ -1309,9 +1348,20 @@ function main() {
+       apiKeySourceEl.textContent =
+           '尚未设置 API Key（本地或免鉴权端点可留空）。';
+     }
+-    policyStrictEl.checked = settings.policy_auto_allow_same_site === false;
+-    policyHostsEl.value = (settings.policy_confirm_hosts || []).join('\n');
+-    policyDenyHostsEl.value = (settings.policy_deny_hosts || []).join('\n');
++  policyStrictEl.checked = settings.policy_auto_allow_same_site === false;
++  const confirmHosts = settings.policy_confirm_hosts || [];
++  const denyHosts = settings.policy_deny_hosts || [];
++  policyHostsEl.value = confirmHosts.join('\n');
++  policyDenyHostsEl.value = denyHosts.join('\n');
++  const hostPreview = (hosts: string[]) => hosts.length === 0 ? '' :
++      `（${hosts.slice(0, 5).join('、')}${hosts.length > 5 ? ` 等 ${hosts.length} 个` : ''}）`;
++  policySummaryEl.textContent =
++      `当前生效策略：始终确认 ${confirmHosts.length} 个站点${hostPreview(confirmHosts)}` +
++      ` · 禁止写入 ${denyHosts.length} 个站点${hostPreview(denyHosts)}` +
++      ` · 同站普通写操作自动放行：${
++          settings.policy_auto_allow_same_site === false ?
++              '关闭（所有写操作需人工确认）' :
++              '开启'}`;
+     budgetMaxStepsEl.value = String(settings.max_steps || 14);
+     budgetMaxSecondsEl.value = String(settings.max_seconds || 300);
+     autoExportEl.checked = settings.report_auto_export !== false;
+@@ -1627,7 +1677,117 @@ function main() {
+     intentEl.focus();
+   });
+ 
++  updateCheckEl.addEventListener('click', () => {
++    if (updaterBusy) {
++      return;
++    }
++    updaterBusy = true;
++    pendingUpdate = null;
++    updateInstallEl.hidden = true;
++    updateCheckEl.disabled = true;
++    updateStatusEl.classList.remove('error');
++    updateStatusEl.textContent = '正在检查更新…';
++    chrome.send('checkUpdate', [updateFeedUrlEl.value.trim()]);
++  });
++
++  addWebUiListener('update-check-result', (result: {
++    ok?: boolean; has_update?: boolean; error?: string;
++    current_version?: string; latest_version?: string; notes?: string;
++    url?: string; sha256?: string; size?: number;
++  }) => {
++    updaterBusy = false;
++    updateCheckEl.disabled = false;
++    if (result.current_version) {
++      updateCurrentEl.textContent = result.current_version;
++    }
++    if (!result.ok) {
++      updateStatusEl.classList.add('error');
++      updateStatusEl.textContent = result.error || '检查更新失败';
++      return;
++    }
++    if (!result.has_update) {
++      updateStatusEl.classList.remove('error');
++      updateStatusEl.textContent =
++          `已是最新版本（当前 ${result.current_version || ''}）`;
++      return;
++    }
++    pendingUpdate = {
++      version: result.latest_version || '',
++      url: result.url || '',
++      sha256: result.sha256 || '',
++      size: result.size || 0,
++    };
++    const mb = result.size ? `，约 ${(result.size / 1048576).toFixed(0)} MB` : '';
++    updateStatusEl.classList.remove('error');
++    updateStatusEl.textContent =
++        `发现新版本 ${result.latest_version}（当前 ${result.current_version}${mb}）。` +
++        (result.notes ? ` 更新说明：${result.notes}` : '');
++    updateInstallEl.hidden = false;
++  });
++
++  updateInstallEl.addEventListener('click', () => {
++    if (!pendingUpdate || updaterBusy) {
++      return;
++    }
++    updaterBusy = true;
++    updateInstallEl.hidden = true;
++    updateCheckEl.disabled = true;
++    updateStatusEl.classList.remove('error');
++    updateStatusEl.textContent = '正在下载更新包…';
++    chrome.send('downloadUpdate', [
++      pendingUpdate.url, pendingUpdate.version, pendingUpdate.sha256,
++      pendingUpdate.size,
++    ]);
++  });
++
++  addWebUiListener('update-progress', (progress: {status?: string}) => {
++    if (progress.status) {
++      updateStatusEl.textContent = progress.status;
++    }
++  });
++
++  addWebUiListener('update-download-done', (result: {
++    ok?: boolean; message?: string; path?: string;
++  }) => {
++    if (!result.ok) {
++      updaterBusy = false;
++      updateCheckEl.disabled = false;
++      updateInstallEl.hidden = false;
++      updateStatusEl.classList.add('error');
++      updateStatusEl.textContent = result.message || '下载更新失败';
++      return;
++    }
++    updateStatusEl.classList.remove('error');
++    updateStatusEl.textContent =
++        (result.message || '下载完成') + '，正在安装更新…';
++    chrome.send('installUpdate', [result.path || '']);
++  });
++
++  addWebUiListener('update-install-done', (result: {
++    ok?: boolean; message?: string;
++  }) => {
++    updaterBusy = false;
++    updateCheckEl.disabled = false;
++    if (!result.ok) {
++      updateInstallEl.hidden = false;
++    }
++    updateStatusEl.classList.toggle('error', !result.ok);
++    updateStatusEl.textContent = result.message || '';
++  });
++
+   renderQueue();
++  // chrome://agent/#settings opens the Zsubera settings view and
++  // chrome://agent/#about (app-menu "关于 Zsubera") opens settings scrolled to
++  // the version / update panel.
++  const initialHash = location.hash;
++  showTab(initialHash === '#settings' || initialHash === '#about' ? 'settings' :
++                                                                    'task');
++  if (initialHash === '#about') {
++    const updatePanel = document.getElementById('update-panel');
++    if (updatePanel) {
++      updatePanel.scrollIntoView({block: 'start'});
++    }
++  }
+   chrome.send('getState');
+   chrome.send('getSettings');
+ }
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index f68a4f55b22a0..899fbd1c93f44 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -55,6 +55,7 @@
+ #include "chrome/browser/sharing_hub/sharing_hub_features.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/accelerator_table.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/autofill/payments/payments_churned_users_bubble_controller.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_stats.h"
+ #include "chrome/browser/ui/page_action/page_action_icon_type.h"
+@@ -4255,7 +4256,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           base::BindRepeating(
+               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
+                  actions::ActionInvocationContext context) {
+-                chrome::ShowSettings(bwi);
++                // Zsubera: the app-menu "Settings" entry opens the AI browser's
++                // own settings (model / safety policy / reports / onboarding)
++                // instead of the generic Chrome settings page.
++                chrome::AddAndReturnTabAt(bwi, GURL("chrome://agent/#settings"),
++                                          -1, /*foreground=*/true);
+               },
+               bwi))
+           .SetActionId(kActionOptions)
+@@ -4713,7 +4718,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           base::BindRepeating(
+               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
+                  actions::ActionInvocationContext context) {
+-                chrome::ShowAboutChrome(bwi);
++                // Zsubera: "关于" opens the AI browser's own about/version
++                // section (inside Zsubera settings) instead of Chrome's
++                // updater page.
++                chrome::AddAndReturnTabAt(bwi, GURL("chrome://agent/#about"), -1,
++                                          /*foreground=*/true);
+               },
+               bwi))
+           .SetActionId(kActionAbout)
+diff --git a/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc b/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
+index df710d469e401..eada335eddf8b 100644
+--- a/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
++++ b/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
+@@ -552,8 +552,7 @@ void ActionAppMenuManager::AddBrowserActions(actions::ActionItem* root) {
+ 
+ void ActionAppMenuManager::AddZsuberaCoreActions(actions::ActionItem* root) {
+   AppMenuBuilder(root, browser_window_interface_, highlighted_menu_identifier_)
+-      .AddSection(DisplayType::kBlock, [this](AppMenuBuilder& section) {
+-        Profile* profile = browser_window_interface_->GetProfile();
++      .AddSection(DisplayType::kBlock, [](AppMenuBuilder& section) {
+         section
+             .AddAction(
+                 kActionSidePanelShowZsuberaAgent,
+@@ -572,12 +571,6 @@ void ActionAppMenuManager::AddZsuberaCoreActions(actions::ActionItem* root) {
+                      ui::kColorIcon, ui::SimpleMenuModel::kDefaultIconSize)})
+             .AddAction(kActionNewWindow,
+                        {.display_type = DisplayType::kBlock});
+-        // Standard browser basics kept: incognito window.
+-        if (!profile->IsGuestSession() && !profile->IsIncognitoProfile()) {
+-          section.AddAction(kActionNewIncognitoWindow,
+-                            {.display_type = DisplayType::kBlock,
+-                             .element_id = AppMenuModel::kIncognitoMenuItem});
+-        }
+       });
+ 
+   AppMenuBuilder(root, browser_window_interface_, highlighted_menu_identifier_,
+@@ -586,6 +579,12 @@ void ActionAppMenuManager::AddZsuberaCoreActions(actions::ActionItem* root) {
+       .AddSection(DisplayType::kSection, [this](AppMenuBuilder& section) {
+         Profile* profile = browser_window_interface_->GetProfile();
+ 
++        // Standard browser basics kept: incognito window.
++        if (!profile->IsGuestSession() && !profile->IsIncognitoProfile()) {
++          section.AddAction(kActionNewIncognitoWindow,
++                            {.element_id = AppMenuModel::kIncognitoMenuItem});
++        }
++
+         // Passwords & autofill (local browser basics; no Google Wallet
+         // extras such as identity docs / travel / offers).
+         if (!profile->IsGuestSession()) {

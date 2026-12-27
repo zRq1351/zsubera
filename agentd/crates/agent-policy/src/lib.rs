@@ -334,6 +334,29 @@ mod tests {
     }
 
     #[test]
+    fn upload_and_download_require_human_confirmation() {
+        for action_type in ["upload", "download"] {
+            let action = base_action(action_type, Risk::WriteCrossSite);
+            assert_eq!(
+                cfg().evaluate(&action),
+                Decision::confirm("write_cross_site_requires_human")
+            );
+        }
+    }
+
+    #[test]
+    fn site_policy_deny_write_blocks_upload_and_download() {
+        for action_type in ["upload", "download"] {
+            let mut action = base_action(action_type, Risk::WriteCrossSite);
+            action.site_policy = Some(SitePolicy::DenyWrite);
+            assert_eq!(
+                cfg().evaluate(&action),
+                Decision::deny("site_policy_denied")
+            );
+        }
+    }
+
+    #[test]
     fn site_policy_deny_write_denies_same_site_write() {
         let mut action = base_action("fill", Risk::WriteSameSite);
         action.site_policy = Some(SitePolicy::DenyWrite);

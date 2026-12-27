@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.5.5 — 2026-12-28
+
+### 慢加载页面导航加速：DOMContentLoaded 即完成，不再被广告/追踪资源卡死
+- 根因：`AgentCdpSession::Navigate` 只等待 `Page.loadEventFired`（25 秒超时），遇到新浪等门户首页因广告/追踪资源长期不触发 load 的页面会 25 秒超时失败，模型反复重试 open_url/read_page 直至 120 秒耗尽步数（真实站点基准 R6 新浪首页因此超时）。
+- 修复：附加时启用 `Page.setLifecycleEventsEnabled`；跟踪主导航 frameId（`Page.navigate` 返回值与 `Page.frameNavigated` 主帧），当主帧触发 `DOMContentLoaded` 生命周期事件时立即结束导航等待并抓取快照（不再等待完整 load）；若 25 秒导航超时但当前 DOM 已有标题或正文（≥20 字符），回退返回快照并标记 `navigation_partial/timeout_recovered`，而不是直接失败。
+- 验证：新增 `scripts/m8_slowload_e2e.mjs`（3/3 PASS：页面挂起 /hang.png 永不触发 load 时 open_url 仍 528ms 内完成并读到正文、远早于 25s 超时、轨迹无 navigation timed out）；真实 DeepSeek 复测 R6 新浪首页由 120s 超时变为 7.4s PASS（R6/R7 2/2 PASS）；回归 m2_e2e、m8_hoverscroll_e2e、m8_newtab_e2e、m8_dialog_e2e、m8_takeover_e2e、m8_uploaddownload_e2e（8/8）全部 PASS。
+
+- 真实站点交互基准扩充：`scripts/eval-real-sites-interactive.mjs` 从 3 条扩到 5 条（新增 S4 必应搜索「Chromium」、S5 博客园站内搜索「Rust」），支持识别人工接管暂停（blocked_takeover）与超时后自动取消残留任务；真实 DeepSeek 全量复跑 5/5 PASS（S1/S2/S3/S4 完成；S5 命中「请完成安全验证」人机验证被自动暂停并记录 blocked_takeover，验证了接管检测在真实站点生效）。
+
+## 0.5.4 — 2026-12-28
+
+### 扩展治理开关：一键禁用所有扩展（重启生效）
+- Agent 设置页新增「扩展治理」面板：`#ext-disable`「禁用所有扩展（重启浏览器后生效）」开关 +「保存扩展策略」`#ext-save` + 状态提示 `#ext-status`；设置项 `disable_extensions` 经 `setDisableExtensions` 消息写入已注册的 profile pref `extensions.disabled`（`AgentUIHandler::HandleSetDisableExtensions` → `SetDisableExtensions`/`GetDisableExtensions`）。
+- 生效机制复用 Chromium 原生的 `extensions::util::AreExtensionsDisabled`（检查 `prefs::kDisableExtensions`）：启用后 `ExtensionRegistrar::extensions_enabled_` 为 false，启动时不加载任何非组件扩展（包括命令行 `--load-extension` 的未打包扩展）并阻止扩展安装；组件/主题等必须加载项仍可工作；关闭并重启浏览器后恢复。
+- 新增 `scripts/m8_extensions_e2e.mjs`（5/5 PASS：基线未打包扩展内容脚本生效；设置页开启并提示需重启后保存成功；重启后被禁用；重启后设置页正确显示已开启并可关闭；再次重启扩展恢复生效）。
+- 回归：m2_e2e、m4_onboarding_e2e、m8_takeover_e2e、m8_uploaddownload_e2e（8/8）、m8_update_e2e 全部 PASS。
+- 真实站点只读基准扩充：`scripts/eval-real-sites.mjs` 从 3 条扩到 44 条公共站点（R1–R44，覆盖门户/搜索/电商/文档/高校/政府/开发者站点），统一只读提示与关键词断言，新增 `--only R1,R4` 子集运行参数；评测脚本现支持识别人工接管暂停（记为 blocked_takeover）并在超时/接管后自动点击取消并等待空闲，避免残留任务污染下一用例；W3School 页面在本机加载不稳定，已替换为博客园（R15）。真实 DeepSeek 模型全量复跑 42/44 一次通过；R6 新浪首页 120s 加载超时、R7 搜狐受前序超时任务影响，单独复跑均 PASS（R6 28.0s、R7 5.9s），44 条累计全部有 PASS 记录。
+
+## 0.5.3 — 2026-12-28
+
+### 验证码 / 登录墙人工接管
+- 自动识别：在 `read_page` / `click` / `open_url` / `wait_for` / `press_key` / `find_in_page` / `scroll` 等页面状态类工具结果中检测常见人机验证（「请完成安全验证」「拖动滑块」「验证码」「captcha / recaptcha / hcaptcha / turnstile / geetest / Just a moment...」等）与登录墙（页面存在 password 字段且出现「请先登录」「请登录后」「登录已过期」「sign in to continue」等明确拦截文案），命中后自动暂停任务。
+- 显式接管工具 `request_human_takeover(reason)`：模型遇扫码/短信二次验证等未覆盖场景可主动请求人工接管并附中文原因。
+- 暂停语义：暂停期间不发起模型调用、丢弃已过期的待执行工具批次、停止倒计时预算计时器；等待期间的时长不计入任务执行时长（`elapsed_ms` 与预算检查自动扣除）。任务状态暴露 `pending_takeover {kind: captcha|login|manual, reason}`，轨迹记录「检测到人机验证/登录墙/模型请求人工接管」与恢复时的 `paused_ms`。
+- 恢复：Agent 面板新增「需要人工接管」卡片（`#takeover-card` / `#takeover-reason` / 「已处理，继续任务」按钮 `#takeover-resume` → `chrome.send('resumeAfterTakeover')` → `AgentService::ResumeFromTakeover()`）；恢复后重启剩余预算计时器，追加用户接管完成消息，要求模型先 `read_page` 重新确认页面状态再继续原任务；若仍被拦截会再次暂停。
+- 系统提示词新增工具 18 说明与自动暂停行为说明。
+- 新增 `scripts/m8_takeover_e2e.mjs`（8/8 PASS：验证码页自动暂停并展示原因与轨迹、等待期间不再调用模型、人工解决后恢复并完成任务且记录 paused_ms、登录墙自动暂停、模型显式请求短信验证接管、二次恢复后完成且两段接管均入轨迹）；回归 m2_e2e、m3_confirmpolicy_e2e、m8_uploaddownload_e2e（8/8）、m8_upload_e2e、m8_hoverscroll_e2e、m8_update_e2e、m4_onboarding_e2e 全部 PASS。
+
+## 0.5.2 — 2026-12-28
+
+### 文件上传 / 下载工具
+- 新增写工具 `upload(selector, path)`：把本机文件附加到页面 `<input type=file>`（或其 label/包裹容器）。路径必须为本机绝对路径、文件存在且 ≤50MB；文件检查走线程池（`MayBlock`），不在 UI 线程做阻塞 IO；`DOM.setFileInputFiles` 后回读 `el.files` 校验并返回 `{uploaded, path, files, accept, multiple}`。上传属于高风险写操作，始终进入人工确认卡片，展示完整文件路径/大小与目标控件；命中设置页「禁止写入的站点」时直接拒绝；默认站点策略与审计照常生效。
+- 新增写工具 `download(url, path?)`：通过 `content::DownloadManager::DownloadUrl` 下载到用户批准的绝对路径（拒绝覆盖已存在文件；目录存在性检查走线程池）；始终需要人工确认，`deny_write` 站点直接拦截。下载完成/中断结果返回 `{downloaded, state, path, file_name, url, bytes, total_bytes, mime_type}`。
+- 观察 `content::DownloadManager` 与 `download::DownloadItem`：页面点击/导航触发的被动下载也会被记录到当前任务的下载列表与轨迹（「开始下载」「下载完成/中断」），任务完成/归档保留 `downloads` 快照；新任务开始时清空。
+- Agent WebUI 新增「本任务下载」卡片（`#downloads-card` / `#downloads`），显示文件名、保存状态、字节数与保存路径；系统提示词新增工具 16/17 说明与护栏。
+- agentd 策略 `ALLOWED_ACTION_TYPES` 新增 `upload`/`download`，补充策略单测（agent-policy 18 项 PASS）。
+- 新增 E2E：`scripts/m8_uploaddownload_e2e.mjs`（8/8 PASS：上传需人工批准并附加文件、审批/动作入轨迹、显式下载落盘到指定路径、下载卡片显示路径、用户拒绝不落盘、页面点击触发下载被捕获、`deny_write` 站点直接拦截）；`scripts/m8_upload_e2e.mjs`（6/6 PASS）。回归 m2_e2e、m2_pageux_e2e、m3_confirmpolicy_e2e、m3_memory_e2e、m4_onboarding_e2e、m4_privacy_e2e、m8_hoverscroll_e2e、m8_dialog_e2e、m8_newtab_e2e、m8_injection_e2e、m8_update_e2e、m8_tasktabs_e2e 全部 PASS。
+- 构建：修复工具链环境导致的 C++20 系统模块编译问题（`environment.x64` 缺少 Windows SDK 包含路径），全量重编成功。
+
 ## 0.5.1 — 2026-12-27
 
 ### 凭据金库：API Key 迁入 Windows 凭据管理器
