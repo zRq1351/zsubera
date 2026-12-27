@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-12-28
+
+### 结构化页面提取（0.6 第一批）
+- 新增只读工具 `extract_table(selector?)`：将当前页面（或 selector 指定容器）的 HTML 表格解析为结构化 JSON —— `headers`、`rows`、`row_count`、`total_rows`、`column_count`、`truncated`；不传 selector 时自动选择行数/单元格最多的表格；表头识别 `thead` 或首行全为 `th`；支持 `colspan` 展开、嵌套表格过滤；最多 200 行×30 列。
+- 新增只读工具 `extract_links(contains?, selector?)`：提取并去重为绝对 URL 的链接列表 `links[{text,href,title}]`（跳过 `#` 与 `javascript:`），支持 `contains` 按文字/URL/title 过滤与 `selector` 限定容器；最多返回 150 条，返回 `total/returned/truncated`。
+- 两个工具已加入 LLM 工具 schema（共 20 个）、系统提示词第 19/20 条与 `IsPageDerivedTool`（结果标记 `untrusted_page_content` 并参与提示注入扫描）；策略层按 `read_page` 只读授权（audit `read_page/read/allow`），无需确认卡片；轨迹记录 `action: extract_table / extract_links`。
+- 修复 `hover` 在后台标签页/:hover 子菜单上不可靠的问题：发送 `mouseMoved` 前先 `Page.bringToFront` 并等待 180ms（与 click 路径一致），`m8_hoverscroll_e2e` 回归通过。
+- 新增 `scripts/m8_extract_e2e.mjs`（3/3 PASS：最大表格提取与表头/行数/嵌套表格过滤、链接去重与跳过锚点/javascript、工具 schema 包含两个新工具）；回归 m2_e2e、m8_hoverscroll_e2e、m8_takeover_e2e、m8_uploaddownload_e2e（8/8）、m8_slowload_e2e、m4_privacy_e2e、m8_extract_e2e 全部 PASS。E2E 清单更新为 **50 个 E2E 套件 / 386 处断言**。
+- Chromium 补丁新增 `chromium-patches/0005-zsubera-0.6.0.patch`（相对 0.5.5 提交 06f513ba3cd70 的增量）。
+
 ## 0.5.5 — 2026-12-28
 
 - 新增 GitHub Actions 自动发布：`.github/workflows/release.yml` 监听 `push: tags: ['v*']`（支持 workflow_dispatch），校验 tag==v<VERSION> 后在 self-hosted Windows runner（`zsubera-builder`，2.338.2）上执行 Chromium fork 构建、agentd 构建、安装器重编、打包与 release-check，生成指向 GitHub Release 的 `update.json` 并上传 Setup.exe/zip/update.json 发布 Release；已用 `v0.5.5` 标签实测跑通并发布 https://github.com/zRq1351/zsubera/releases/tag/v0.5.5（Setup.exe 415,302,894 字节，sha256 824d5d23…b53a53）。RELEASING.md 新增 2.9 节说明标签发布流程与 runner 前提。

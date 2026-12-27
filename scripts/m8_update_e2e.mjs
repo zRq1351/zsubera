@@ -44,7 +44,7 @@ function startUpdateServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       if (req.url === '/update.json' || req.url === '/same.json') {
-        const version = req.url === '/update.json' ? '9.9.9' : '0.5.5';
+        const version = req.url === '/update.json' ? '9.9.9' : '0.6.0';
         const body = JSON.stringify({
           version,
           notes: '测试更新：新增示例功能与修复。',
@@ -158,7 +158,7 @@ async function main() {
   if (!fs.existsSync(AGENTD)) throw new Error('agentd.exe not found: ' + AGENTD);
   const versionFile = path.join(path.dirname(CHROME), 'VERSION');
   const prevVersion = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8') : null;
-  if (prevVersion === null) fs.writeFileSync(versionFile, '0.5.5', 'ascii');
+  if (prevVersion === null) fs.writeFileSync(versionFile, '0.6.0', 'ascii');
   const server = await startUpdateServer();
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m8-update-'));
   const env = {...process.env};
@@ -213,7 +213,7 @@ async function main() {
     const clickCheck = () => cdp.ev(`(() => { document.querySelector('#update-check').click(); return true; })()`);
 
     let snap = await cdp.ev(READ);
-    check('settings view shows current version', snap.settingsShown && snap.version === '0.5.5',
+    check('settings view shows current version', snap.settingsShown && snap.version === '0.6.0',
           JSON.stringify({shown: snap.settingsShown, version: snap.version}));
 
     // 1) New version available -> download & verify -> dry-run install.
@@ -221,7 +221,7 @@ async function main() {
     await clickCheck();
     snap = await waitFor(cdp, (s) => s.status.includes('发现新版本') ? s : null);
     check('checking the feed reports the newer version with notes',
-          snap.status.includes('发现新版本 9.9.9') && snap.status.includes('当前 0.5.5') &&
+          snap.status.includes('发现新版本 9.9.9') && snap.status.includes('当前 0.6.0') &&
           snap.status.includes('测试更新') && snap.installVisible === true,
           JSON.stringify({status: snap.status, installVisible: snap.installVisible}));
 
