@@ -1,0 +1,163 @@
+name: release
+
+# Builds the full Zsubera Chromium thin fork + agentd on the self-hosted
+# Windows builder that owns the Chromium checkout (out\Agent cache), packages
+# the portable zip and Setup.exe, then publishes them with update.json to a
+# GitHub Release.
+#
+# Trigger:
+#   * push a tag like v0.5.5 (tag must equal v<VERSION>)
+#   * Actions -> release -> Run workflow, input tag=v0.5.5
+#
+# Self-hosted runner requirements (Windows x64):
+#   labels: self-hosted, windows, x64, zsubera-builder
+#   D:\workspace\zsubera\chromium\src\out\Agent (can be overridden by repo
+#   variable ZSUBERA_CHROMIUM_SRC), D:\depot_tools (ZSUBERA_DEPOT_TOOLS_DIR),
+#   Node.js 22, Rust toolchain, .NET Framework csc, GitHub CLI (gh).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (must match v<VERSION>, e.g. v0.5.5)'
+        required: true
+        default: 'v0.5.5'
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zsubera-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: [self-hosted, windows, x64, zsubera-builder]
+    timeout-minutes: 300
+    env:
+      ZSUBERA_CHROMIUM_SRC: ${{ vars.ZSUBERA_CHROMIUM_SRC || 'D:\workspace\zsubera\chromium\src' }}
+      ZSUBERA_OUT_DIR: ${{ vars.ZSUBERA_CHROMIUM_SRC || 'D:\workspace\zsubera\chromium\src' }}\out\Agent
+      ZSUBERA_DEPOT_TOOLS_DIR: ${{ vars.ZSUBERA_DEPOT_TOOLS_DIR || 'D:\depot_tools' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and tag
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if (-not $tag) { $tag = "v$version" }
+          if ($tag -ne "v$version") { throw "release tag '$tag' does not match VERSION v$version" }
+          "ZSUBERA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ZSUBERA_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Releasing Zsubera $version as $tag"
+
+      - name: Ensure Zsubera browser is not locking build outputs
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
+            Where-Object { $_.ExecutablePath -like '*\chromium\src\out\Agent\*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          Get-CimInstance Win32_Process -Filter "Name='agentd.exe'" |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+      - name: Build Chromium fork (out\Agent)
+        shell: cmd
+        run: |
+          set "DEPOT_TOOLS_WIN_TOOLCHAIN=0"
+          set "PATH=%ZSUBERA_DEPOT_TOOLS_DIR%;%PATH%"
+          cd /d "%ZSUBERA_CHROMIUM_SRC%"
+          call "%ZSUBERA_DEPOT_TOOLS_DIR%\autoninja.bat" -C out\Agent chrome
+          if errorlevel 1 exit /b %errorlevel%
+          if not exist "out\Agent\chrome.exe" exit /b 1
+
+      - name: Build agentd sidecar
+        shell: pwsh
+        run: |
+          Push-Location agentd
+          try {
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          } finally { Pop-Location }
+          if (-not (Test-Path 'agentd\target\release\agentd.exe')) { throw 'agentd.exe missing' }
+
+      - name: Rebuild installer binaries
+        shell: pwsh
+        run: |
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          New-Item -ItemType Directory -Force -Path installer\bin | Out-Null
+          & $csc /nologo /codepage:65001 /target:winexe /out:installer\bin\zsubera-setup-stub.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Core.dll installer\ZsuberaSetup.cs
+          if ($LASTEXITCODE -ne 0) { throw 'setup stub compile failed' }
+          & $csc /nologo /codepage:65001 /target:winexe /out:installer\bin\Zsubera.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll installer\ZsuberaLauncher.cs
+          if ($LASTEXITCODE -ne 0) { throw 'launcher compile failed' }
+          & $csc /nologo /codepage:65001 /target:winexe /out:installer\bin\uninstall.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll installer\ZsuberaUninstall.cs
+          if ($LASTEXITCODE -ne 0) { throw 'uninstaller compile failed' }
+
+      - name: Package release and Setup.exe
+        shell: pwsh
+        run: |
+          node scripts/package-release.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'package-release failed' }
+          node scripts/package-setup.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'package-setup failed' }
+          node scripts/release-check.mjs --package
+          if ($LASTEXITCODE -ne 0) { throw 'release-check failed' }
+
+      - name: Generate update feed (update.json)
+        shell: pwsh
+        run: |
+          $base = "https://github.com/${{ github.repository }}/releases/download/$env:ZSUBERA_TAG"
+          node scripts/make-update-feed.mjs --base-url $base --notes "Zsubera $env:ZSUBERA_VERSION Windows x64 安装包，应用内下载并校验 SHA-256 后安装。"
+          if ($LASTEXITCODE -ne 0) { throw 'make-update-feed failed' }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
+          if (-not $gh) { $gh = 'C:\Program Files\GitHub CLI\gh.exe' }
+          $ver = $env:ZSUBERA_VERSION
+          $tag = $env:ZSUBERA_TAG
+          $setup = "release\Zsubera-$ver-win64-Setup.exe"
+          $zip = "release\Zsubera-$ver-win64.zip"
+          $feed = "release\update.json"
+          $notes = "release\RELEASE_NOTES.md"
+          $lines = Get-Content CHANGELOG.md -Encoding utf8
+          $hit = $lines | Select-String -Pattern "^## $([regex]::Escape($ver))(\s|$)" | Select-Object -First 1
+          if ($hit) {
+            $section = @()
+            for ($i = $hit.LineNumber - 1; $i -lt $lines.Count; $i++) {
+              if ($i -gt ($hit.LineNumber - 1) -and $lines[$i] -match '^## ') { break }
+              $section += $lines[$i]
+            }
+            $section | Set-Content -Path $notes -Encoding utf8
+          } else {
+            "Zsubera $ver Windows x64 release." | Set-Content -Path $notes -Encoding utf8
+          }
+          $title = "Zsubera $ver"
+          & $gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & $gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+            & $gh release upload $tag $setup $zip $feed --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          } else {
+            & $gh release create $tag $setup $zip $feed --repo $env:GITHUB_REPOSITORY --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
+          "RELEASE_URL=$url" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Release summary
+        shell: pwsh
+        run: |
+          @"
+          ### Zsubera $env:ZSUBERA_VERSION 已发布
+          - Release: $env:RELEASE_URL
+          - 资产: Zsubera-$env:ZSUBERA_VERSION-win64-Setup.exe、Zsubera-$env:ZSUBERA_VERSION-win64.zip、update.json
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
