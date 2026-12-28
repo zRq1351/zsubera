@@ -1,0 +1,896 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 266f7dbe10b7b..42faa2f6534e7 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -891,7 +891,13 @@ class AgentLlmClient::SseConsumer
+     }
+   }
+ 
+-  raw_ptr<network::SimpleURLLoader> loader_;
++  // Unowned back-pointer: the loader is owned by AgentLlmClient and is reset
++  // before this consumer. It is intentionally untracked for dangling checks:
++  // the loader itself holds a tracked reference to the consumer and is
++  // destroyed first (releasing it while this object is still alive), so a
++  // tracked pointer here would report a false dangling reference whenever a
++  // cancelled stream is replaced. Never dereferenced after OnComplete.
++  raw_ptr<network::SimpleURLLoader, DisableDanglingPtrDetection> loader_;
+   DeltaCallback on_delta_;
+   Callback callback_;
+   std::string buffer_;
+@@ -1056,9 +1062,12 @@ void AgentLlmClient::SendRequest(const base::ListValue& messages,
+   if (stream) {
+     // Streaming chat completion (SSE). One streaming request at a time per
+     // client: replacing the members drops any stale in-flight stream. The
+-    // consumer holds a raw pointer to the loader, so destroy it first.
+-    stream_consumer_.reset();
++    // loader holds a tracked reference to the consumer, so destroy the loader
++    // first (it releases that reference while the consumer is still alive);
++    // the consumer's own pointer back to the loader is an untracked raw
++    // pointer that is never dereferenced after OnComplete.
+     stream_loader_.reset();
++    stream_consumer_.reset();
+     network::SimpleURLLoader* raw_loader = loader.get();
+     stream_loader_ = std::move(loader);
+     stream_consumer_ =
+diff --git a/chrome/browser/agent/agent_llm_client.h b/chrome/browser/agent/agent_llm_client.h
+index ee31bcd3068e2..cd22498eff510 100644
+--- a/chrome/browser/agent/agent_llm_client.h
++++ b/chrome/browser/agent/agent_llm_client.h
+@@ -110,10 +110,14 @@ class AgentLlmClient {
+   class SseConsumer;
+ 
+   raw_ptr<Profile> profile_;
+-  // Active streaming request (one at a time; AgentService serializes turns).
+-  // Declared before the consumer so the loader outlives the consumer.
+-  std::unique_ptr<network::SimpleURLLoader> stream_loader_;
++  // Active streaming request (one at a time per client instance; the main
++  // service and a background worker each own their own client).
++  // The consumer is declared first so the loader is destroyed first: the
++  // loader holds a reference to the consumer and releases it while the
++  // consumer is still alive (destroying the consumer first trips the
++  // dangling-raw_ptr detector inside SimpleURLLoader).
+   std::unique_ptr<SseConsumer> stream_consumer_;
++  std::unique_ptr<network::SimpleURLLoader> stream_loader_;
+   base::WeakPtrFactory<AgentLlmClient> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index afe700d5c5742..150f99887e3be 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -766,17 +766,20 @@ bool DetectHumanTakeoverChallenge(const std::string& redacted_json,
+ 
+ }  // namespace
+ 
+-AgentService::AgentService(Profile* profile) : profile_(profile) {
+-  LoadArchivedSessions();
+-  if (profile_ && !profile_->IsOffTheRecord()) {
+-    LoadSchedules();
+-    LoadTemplates();
+-    // Browser-process scheduler (0.8.0): ticks once a second while the profile
+-    // is alive so scheduled tasks and page watches run without any open
+-    // chrome://agent tab or third-party extension background page.
+-    schedule_timer_.Start(FROM_HERE, base::Seconds(1),
+-                          base::BindRepeating(&AgentService::OnSchedulerTick,
+-                                              base::Unretained(this)));
++AgentService::AgentService(Profile* profile, bool background_worker)
++    : is_background_worker_(background_worker), profile_(profile) {
++  if (!is_background_worker_) {
++    LoadArchivedSessions();
++    if (profile_ && !profile_->IsOffTheRecord()) {
++      LoadSchedules();
++      LoadTemplates();
++      // Browser-process scheduler (0.8.0): ticks once a second while the
++      // profile is alive so scheduled tasks and page watches run without any
++      // open chrome://agent tab or third-party extension background page.
++      schedule_timer_.Start(FROM_HERE, base::Seconds(1),
++                            base::BindRepeating(&AgentService::OnSchedulerTick,
++                                                base::Unretained(this)));
++    }
+   }
+   if (profile_) {
+     download_manager_ = profile_->GetDownloadManager();
+@@ -787,6 +790,11 @@ AgentService::AgentService(Profile* profile) : profile_(profile) {
+ }
+ 
+ AgentService::~AgentService() {
++  background_start_timer_.Stop();
++  background_subscription_ = base::CallbackListSubscription();
++  // Destroy the background worker before this instance's members go away; its
++  // observer callback holds a weak pointer to this service only.
++  background_worker_.reset();
+   schedule_timer_.Stop();
+   schedule_load_timer_.Stop();
+   stream_notify_timer_.Stop();
+@@ -911,6 +919,28 @@ base::DictValue AgentService::GetState() const {
+   state.Set("alerts", alerts_.Clone());
+   state.Set("unattended", unattended_);
+   state.Set("templates", templates_.Clone());
++  // Background task (0.11.0): relay the worker's live state (or the pending
++  // tab-start placeholder). The worker's own GetState() never nests another
++  // background block because it has no worker of its own.
++  if (!is_background_worker_) {
++    if (background_worker_) {
++      base::DictValue background = background_worker_->GetState();
++      for (const char* key : {"sessions", "schedules", "alerts", "templates",
++                              "ask", "last_ask", "undo_count", "isolated",
++                              "unattended", "background"}) {
++        background.Remove(key);
++      }
++      state.Set("background", std::move(background));
++    } else if (!pending_background_intent_.empty()) {
++      base::DictValue background;
++      background.Set("running", true);
++      background.Set("status", "正在打开后台标签页");
++      background.Set("intent", pending_background_intent_);
++      background.Set("conclusion", std::string());
++      background.Set("error", std::string());
++      state.Set("background", std::move(background));
++    }
++  }
+   if (!ask_selection_.empty() || !ask_title_.empty() || !ask_url_.empty() ||
+       !ask_link_.empty()) {
+     base::DictValue ask;
+@@ -1223,6 +1253,11 @@ std::vector<std::string> AgentService::GetArchivedSessionTabUrls(
+ }
+ 
+ void AgentService::ArchiveCurrentTask() {
++  // Background workers never touch the session list/file: the main instance
++  // ingests the finished worker state via IngestBackgroundSession().
++  if (is_background_worker_) {
++    return;
++  }
+   if (task_id_.empty() || intent_.empty()) {
+     return;
+   }
+@@ -1678,6 +1713,271 @@ void AgentService::ClearAlerts() {
+   NotifyState();
+ }
+ 
++// ---- Background task worker (0.11.0) ---------------------------------------
++
++bool AgentService::StartBackgroundTask(const std::string& intent,
++                                       std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (is_background_worker_) {
++    return fail("后台任务组件只能由主服务启动");
++  }
++  const std::string trimmed(base::TrimWhitespaceASCII(intent, base::TRIM_ALL));
++  if (trimmed.empty()) {
++    return fail("后台任务意图不能为空");
++  }
++  if (!pending_background_intent_.empty()) {
++    return fail("后台任务正在准备中，请稍候");
++  }
++  if (background_worker_ && background_worker_->IsRunning()) {
++    return fail("已有后台任务在运行：请等它结束或先取消它（同一时间只运行一个后台任务）");
++  }
++  const std::string intent_value =
++      trimmed.size() > 2000 ? ClipUtf8(trimmed, 2000) : trimmed;
++  // A citation pending in the composer belongs to this new task; consume it
++  // the same way StartTask does (kept as last_ask for follow-up questions).
++  if (!ask_selection_.empty() || !ask_title_.empty() || !ask_url_.empty() ||
++      !ask_link_.empty()) {
++    last_ask_selection_ = ask_selection_;
++    last_ask_title_ = ask_title_;
++    last_ask_url_ = ask_url_;
++    last_ask_link_ = ask_link_;
++    ask_selection_.clear();
++    ask_title_.clear();
++    ask_url_.clear();
++    ask_link_.clear();
++  }
++  BrowserWindowInterface* browser = GetTargetBrowserWindow();
++  if (!browser) {
++    browser = FindBrowserForSchedules();
++  }
++  TabStripModel* strip = browser ? browser->GetTabStripModel() : nullptr;
++  if (!browser || !strip) {
++    return fail("没有可用的浏览器窗口：请先打开一个浏览器窗口");
++  }
++  auto pick_url = [](content::WebContents* contents) {
++    if (!contents) {
++      return GURL();
++    }
++    const GURL url = contents->GetLastCommittedURL();
++    return url.SchemeIsHTTPOrHTTPS() ? url : GURL();
++  };
++  GURL start_url;
++  if (tabs::TabInterface* active = browser->GetActiveTabInterface()) {
++    start_url = pick_url(active->GetContents());
++  }
++  if (!start_url.is_valid() && target_contents_) {
++    start_url = pick_url(target_contents_.get());
++  }
++  if (!start_url.is_valid()) {
++    start_url = GURL("about:blank");
++  }
++  // A brand-new background tab: the foreground task's controlled tab is never
++  // shared, so the two tasks cannot operate on the same page at the same time.
++  content::WebContents* tab = chrome::AddAndReturnTabAt(
++      browser, start_url, strip->count(), /*foreground=*/false);
++  if (!tab) {
++    return fail("新建后台标签页失败");
++  }
++  background_tab_ = tab->GetWeakPtr();
++  pending_background_intent_ = intent_value;
++  pending_background_url_ = start_url.spec();
++  background_load_polls_ = 0;
++  background_start_timer_.Start(
++      FROM_HERE, base::Milliseconds(200),
++      base::BindOnce(&AgentService::WaitForBackgroundTabLoad,
++                     weak_factory_.GetWeakPtr()));
++  NotifyState();
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
++void AgentService::WaitForBackgroundTabLoad() {
++  if (is_background_worker_ || pending_background_intent_.empty()) {
++    return;
++  }
++  content::WebContents* tab = background_tab_.get();
++  if (!tab || tab->IsBeingDestroyed()) {
++    background_tab_.reset();
++    pending_background_intent_.clear();
++    NotifyState();
++    return;
++  }
++  const GURL committed = tab->GetLastCommittedURL();
++  const GURL wanted(pending_background_url_);
++  const bool wait_for_url = wanted.is_valid() && wanted.SchemeIsHTTPOrHTTPS();
++  const bool committed_target =
++      !wait_for_url ||
++      (committed.SchemeIsHTTPOrHTTPS() && committed.host() == wanted.host());
++  // Start once the copied page committed and stopped loading (or after about
++  // 15 seconds even if the page never finishes loading).
++  if ((committed_target && !tab->IsLoading()) ||
++      ++background_load_polls_ >= 75) {
++    BeginBackgroundTask();
++    return;
++  }
++  background_start_timer_.Start(
++      FROM_HERE, base::Milliseconds(200),
++      base::BindOnce(&AgentService::WaitForBackgroundTabLoad,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::BeginBackgroundTask() {
++  const std::string intent = pending_background_intent_;
++  pending_background_intent_.clear();
++  content::WebContents* tab = background_tab_.get();
++  if (intent.empty()) {
++    return;
++  }
++  if (!tab || tab->IsBeingDestroyed()) {
++    background_tab_.reset();
++    NotifyState();
++    return;
++  }
++  if (!background_worker_) {
++    background_worker_ = std::make_unique<AgentService>(
++        profile_, /*background_worker=*/true);
++    background_subscription_ = background_worker_->AddObserver(
++        base::BindRepeating(&AgentService::OnBackgroundStateChanged,
++                            weak_factory_.GetWeakPtr()));
++  }
++  if (background_worker_->IsRunning()) {
++    CloseBackgroundTab();
++    NotifyState();
++    return;
++  }
++  background_worker_->StartTask(intent, tab, /*plan_first=*/false);
++  NotifyState();
++}
++
++void AgentService::OnBackgroundStateChanged(
++    const base::DictValue& worker_state) {
++  if (is_background_worker_) {
++    return;
++  }
++  // Relay every worker update to the UI (GetState pulls the worker state into
++  // `background`), then ingest a finished background task once.
++  const bool running = worker_state.FindBool("running").value_or(false);
++  const std::string* session_id = worker_state.FindString("session_id");
++  if (!running && session_id && !session_id->empty() &&
++      *session_id != last_ingested_background_session_) {
++    last_ingested_background_session_ = *session_id;
++    IngestBackgroundSession(*session_id, worker_state);
++    CloseBackgroundTab();
++    // The worker stays alive (its agentd stays warm) for the next background
++    // task; its finished state keeps showing until then.
++  }
++  NotifyState();
++}
++
++void AgentService::IngestBackgroundSession(
++    const std::string& session_id,
++    const base::DictValue& worker_state) {
++  base::DictValue entry;
++  entry.Set("id", session_id);
++  auto copy_string = [&](const char* key, size_t max_bytes) {
++    const std::string* value = worker_state.FindString(key);
++    entry.Set(key, value ? ClipUtf8(*value, max_bytes) : std::string());
++  };
++  copy_string("intent", 2000);
++  copy_string("status", 100);
++  copy_string("conclusion", 8000);
++  copy_string("error", 1000);
++  auto copy_number = [&](const char* key, double fallback) {
++    if (std::optional<double> d = worker_state.FindDouble(key)) {
++      entry.Set(key, *d);
++    } else if (std::optional<int> i = worker_state.FindInt(key)) {
++      entry.Set(key, static_cast<double>(*i));
++    } else {
++      entry.Set(key, fallback);
++    }
++  };
++  copy_number("created_at", 0);
++  copy_number("step", 0);
++  copy_number("max_steps", 0);
++  copy_number("max_seconds", 0);
++  copy_number("tool_calls", 0);
++  copy_number("elapsed_ms", 0);
++  entry.Set("background", true);
++  if (const base::ListValue* trace = worker_state.FindList("trace")) {
++    entry.Set("trace", trace->Clone());
++  }
++  if (const base::ListValue* audit = worker_state.FindList("audit")) {
++    entry.Set("audit", audit->Clone());
++  }
++  if (const base::ListValue* downloads = worker_state.FindList("downloads")) {
++    if (!downloads->empty()) {
++      entry.Set("downloads", downloads->Clone());
++    }
++  }
++  base::ListValue updated;
++  updated.Append(std::move(entry));
++  for (base::Value& value : sessions_) {
++    if (value.is_dict()) {
++      const std::string* id = value.GetDict().FindString("id");
++      if (id && *id == session_id) {
++        continue;
++      }
++    }
++    updated.Append(std::move(value));
++  }
++  while (updated.size() > kMaxArchivedSessions) {
++    updated.erase(updated.end() - 1);
++  }
++  sessions_ = std::move(updated);
++  SaveArchivedSessions();
++}
++
++void AgentService::CancelBackgroundTask() {
++  if (!is_background_worker_ && !pending_background_intent_.empty()) {
++    // Still loading the background tab: drop it before the task starts.
++    background_start_timer_.Stop();
++    pending_background_intent_.clear();
++    CloseBackgroundTab();
++    NotifyState();
++    return;
++  }
++  if (background_worker_ && background_worker_->IsRunning()) {
++    background_worker_->CancelTask();
++  }
++}
++
++void AgentService::ResolveBackgroundConfirmation(bool approved) {
++  if (background_worker_ && background_worker_->IsRunning()) {
++    background_worker_->ResolveConfirmation(approved);
++  }
++}
++
++void AgentService::ResumeBackgroundTakeover() {
++  if (background_worker_ && background_worker_->IsRunning()) {
++    background_worker_->ResumeFromTakeover();
++  }
++}
++
++void AgentService::CloseBackgroundTab() {
++  content::WebContents* tab = background_tab_.get();
++  background_tab_.reset();
++  if (!tab || tab->IsBeingDestroyed()) {
++    return;
++  }
++  tabs::TabInterface* tab_interface =
++      tabs::TabInterface::MaybeGetFromContents(tab);
++  BrowserWindowInterface* browser =
++      tab_interface ? tab_interface->GetBrowserWindowInterface() : nullptr;
++  TabStripModel* strip = browser ? browser->GetTabStripModel() : nullptr;
++  const int index =
++      strip ? strip->GetIndexOfWebContents(tab) : TabStripModel::kNoTab;
++  if (strip && index != TabStripModel::kNoTab && strip->count() > 1) {
++    strip->CloseWebContentsAt(index, CLOSE_USER_GESTURE);
++  }
++}
++
+ // ---- Task templates (0.10.0) ------------------------------------------------
+ 
+ bool AgentService::AddTemplate(const std::string& text,
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 2adc60f8124ba..e90f703860cf0 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -53,7 +53,11 @@ class AgentService : public base::SupportsUserData::Data,
+   // Returns the service attached to `profile`, creating it on first use.
+   static AgentService* GetForProfile(Profile* profile);
+ 
+-  explicit AgentService(Profile* profile);
++  // `background_worker` creates a private worker instance used only for
++  // background tasks (0.11.0): it owns its own state machine, CDP session,
++  // agentd/LLM clients and on-page HUD, but loads no persisted data and runs no
++  // scheduler; its state is relayed by the profile's main AgentService.
++  explicit AgentService(Profile* profile, bool background_worker = false);
+   AgentService(const AgentService&) = delete;
+   AgentService& operator=(const AgentService&) = delete;
+   ~AgentService() override;
+@@ -137,6 +141,18 @@ class AgentService : public base::SupportsUserData::Data,
+   bool AddTemplate(const std::string& text, std::string* error_out);
+   void RemoveTemplate(const std::string& id);
+ 
++  // Background task (0.11.0): runs `intent` in a NEW background tab owned by a
++  // private worker AgentService, concurrently with the foreground task, so the
++  // foreground task's tab/session is never touched. The tab is opened at the
++  // page the user is currently looking at (or the foreground target) and is
++  // closed when the background task ends; its outcome is ingested into the
++  // archived sessions. Fails when a background task is already starting or
++  // running. State is exposed as `background` in GetState().
++  bool StartBackgroundTask(const std::string& intent, std::string* error_out);
++  void CancelBackgroundTask();
++  void ResolveBackgroundConfirmation(bool approved);
++  void ResumeBackgroundTakeover();
++
+   bool IsRunning() const { return running_; }
+   // Snapshot {running, status, intent, conclusion, error, trace[], pending{},
+   // audit[], session_id, created_at, sessions[]}. `sessions` holds previously
+@@ -287,6 +303,24 @@ class AgentService : public base::SupportsUserData::Data,
+                      AgentdClient::RpcResult result);
+   void OnTaskEventRecorded(AgentdClient::RpcResult result);
+ 
++  // ---- Background task worker (0.11.0) --------------------------------------
++  void WaitForBackgroundTabLoad();
++  void BeginBackgroundTask();
++  void OnBackgroundStateChanged(const base::DictValue& worker_state);
++  void IngestBackgroundSession(const std::string& session_id,
++                               const base::DictValue& worker_state);
++  void CloseBackgroundTab();
++  bool is_background_worker_ = false;
++  // Only set on the main (profile) instance: private worker + relay state.
++  std::unique_ptr<AgentService> background_worker_;
++  base::CallbackListSubscription background_subscription_;
++  base::WeakPtr<content::WebContents> background_tab_;
++  base::OneShotTimer background_start_timer_;
++  std::string pending_background_intent_;
++  std::string pending_background_url_;
++  int background_load_polls_ = 0;
++  std::string last_ingested_background_session_;
++
+   raw_ptr<Profile> profile_;
+   std::unique_ptr<AgentCdpSession> cdp_;
+   std::unique_ptr<AgentLlmClient> llm_;
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 102461701acc9..cfcd0fa1ce312 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -279,6 +279,22 @@ void AgentUIHandler::RegisterMessages() {
+       "removeTemplate",
+       base::BindRepeating(&AgentUIHandler::HandleRemoveTemplate,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "startBackgroundTask",
++      base::BindRepeating(&AgentUIHandler::HandleStartBackgroundTask,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "cancelBackgroundTask",
++      base::BindRepeating(&AgentUIHandler::HandleCancelBackgroundTask,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "resolveBackgroundConfirmation",
++      base::BindRepeating(&AgentUIHandler::HandleResolveBackgroundConfirmation,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "resumeBackgroundTakeover",
++      base::BindRepeating(&AgentUIHandler::HandleResumeBackgroundTakeover,
++                          base::Unretained(this)));
+ }
+ 
+ void AgentUIHandler::OnJavascriptAllowed() {
+@@ -719,6 +735,50 @@ void AgentUIHandler::HandleRemoveTemplate(const base::ListValue& args) {
+       args[0].GetString());
+ }
+ 
++void AgentUIHandler::HandleStartBackgroundTask(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (!args.empty() && args[0].is_string()) {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->StartBackgroundTask(
++        args[0].GetString(), &error);
++    if (ok) {
++      error.clear();
++    }
++  } else {
++    error = "无效的后台任务意图";
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("background-result", result);
++}
++
++void AgentUIHandler::HandleCancelBackgroundTask(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->CancelBackgroundTask();
++}
++
++void AgentUIHandler::HandleResolveBackgroundConfirmation(
++    const base::ListValue& args) {
++  AllowJavascript();
++  if (args.empty() || !args[0].is_bool()) {
++    return;
++  }
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)
++      ->ResolveBackgroundConfirmation(args[0].GetBool());
++}
++
++void AgentUIHandler::HandleResumeBackgroundTakeover(
++    const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->ResumeBackgroundTakeover();
++}
++
+ void AgentUIHandler::HandleSteer(const base::ListValue& args) {
+   AllowJavascript();
+   if (args.empty() || !args[0].is_string()) {
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 47a7ef767c321..33d4a436d1245 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -100,6 +100,10 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleClearAlerts(const base::ListValue& args);
+   void HandleAddTemplate(const base::ListValue& args);
+   void HandleRemoveTemplate(const base::ListValue& args);
++  void HandleStartBackgroundTask(const base::ListValue& args);
++  void HandleCancelBackgroundTask(const base::ListValue& args);
++  void HandleResolveBackgroundConfirmation(const base::ListValue& args);
++  void HandleResumeBackgroundTakeover(const base::ListValue& args);
+   void HandleSavePolicy(const base::ListValue& args);
+   void HandleSaveBudget(const base::ListValue& args);
+   void HandlePolicyFromConfirm(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index cd1571c0ba0b9..bc216a05e0502 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.10.0";
++inline constexpr char kZsuberaVersion[] = "0.11.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index a44dc213dca7c..c9cd5aa6ab9ac 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -94,6 +94,8 @@
+                 title="当前任务不会被打断；它结束后自动开始队列中的下一个任务（最多 5 个）">加入队列</button>
+             <button id="cancel" type="button" hidden class="danger"
+                 title="立即停止当前任务（页面顶部 HUD 的「停止」按钮等效）">取消任务</button>
++            <button id="run-background" type="button"
++                title="不占用前台任务的受控标签页：在独立的新后台标签页里运行这个任务。你可以继续用当前页面，也可以在前台任务运行时同时开一个后台任务（同一时间只运行一个后台任务；两个任务不会操作同一个标签页）">后台运行</button>
+           </div>
+           <span id="status" class="status-pill" aria-live="polite">空闲</span>
+         </div>
+@@ -146,6 +148,40 @@
+         <p id="steer-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section id="background-card" hidden>
++        <div class="bg-head">
++          <h2>后台任务 <span id="bg-status" class="status-pill" aria-live="polite"></span></h2>
++          <button id="bg-cancel" type="button" class="danger" hidden
++              title="只取消后台任务，不影响前台任务">取消后台任务</button>
++        </div>
++        <p id="bg-intent" class="muted"></p>
++        <p id="bg-budget" class="muted"></p>
++        <div id="bg-stream-row" class="bg-stream" hidden>
++          <span class="stream-dot" aria-hidden="true"></span>
++          <span id="bg-stream-text"></span>
++        </div>
++        <div id="bg-confirm" hidden>
++          <p id="bg-confirm-summary"></p>
++          <div class="row">
++            <button id="bg-approve" type="button" class="primary">允许执行</button>
++            <button id="bg-reject" type="button">拒绝</button>
++          </div>
++        </div>
++        <div id="bg-takeover" hidden>
++          <p id="bg-takeover-reason"></p>
++          <p class="muted">后台任务需要人工处理（验证码 / 登录等）：请切换到它打开的后台标签页完成操作后点下方按钮继续。</p>
++          <button id="bg-resume" type="button" class="primary">已处理，继续后台任务</button>
++        </div>
++        <div id="bg-conclusion-card" hidden>
++          <div id="bg-conclusion" class="markdown"></div>
++        </div>
++        <details id="bg-trace-details" class="disclosure" hidden>
++          <summary>后台任务执行轨迹 <span id="bg-trace-count" class="muted"></span>
++            <span class="disclosure-hint">仅在需要时展开查看</span></summary>
++          <ol id="bg-trace"></ol>
++        </details>
++      </section>
++
+       <section id="confirm-card" hidden>
+         <h2>需要你确认</h2>
+         <p id="confirm-summary"></p>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 1153f85349aae..c4f8b583b92b4 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -1743,3 +1743,42 @@ code {
+ .template-del:hover {
+   color: var(--agent-error);
+ }
++
++/* ---- Background task card (0.11.0) --------------------------------------- */
++
++.bg-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++
++.bg-head h2 {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  margin: 0;
++}
++
++#background-card {
++  border: 1px solid var(--agent-border);
++  border-radius: 10px;
++  background: var(--agent-card);
++  padding: 10px 12px;
++  box-shadow: var(--agent-shadow);
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++}
++
++.bg-stream {
++  display: flex;
++  align-items: flex-start;
++  gap: 7px;
++  font-size: 12px;
++  color: var(--agent-muted);
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  max-height: 120px;
++  overflow-y: auto;
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index fb88d8bdcf095..960737d63029b 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -80,6 +80,23 @@ interface TaskTemplate {
+   created_at?: number;
+ }
+ 
++interface BackgroundState {
++  running?: boolean;
++  status?: string;
++  intent?: string;
++  conclusion?: string;
++  error?: string;
++  trace?: TraceItem[];
++  step?: number;
++  max_steps?: number;
++  elapsed_ms?: number;
++  tool_calls?: number;
++  pending?: PendingConfirmation|null;
++  pending_takeover?: {kind?: string, reason?: string}|null;
++  streaming?: boolean;
++  streaming_text?: string;
++}
++
+ interface ScheduleItem {
+   id: string;
+   name: string;
+@@ -130,6 +147,7 @@ interface AgentState {
+   schedules?: ScheduleItem[];
+   alerts?: ScheduleAlert[];
+   templates?: TaskTemplate[];
++  background?: BackgroundState|null;
+   unattended?: boolean;
+   conclusion: string;
+   error: string;
+@@ -352,6 +370,30 @@ function main() {
+   const templateSaveEl = getRequiredElement<HTMLButtonElement>('template-save');
+   const templateStatusEl =
+       getRequiredElement<HTMLSpanElement>('template-status');
++  const runBackgroundEl =
++      getRequiredElement<HTMLButtonElement>('run-background');
++  const backgroundCard = getRequiredElement<HTMLElement>('background-card');
++  const bgStatusEl = getRequiredElement<HTMLSpanElement>('bg-status');
++  const bgCancelEl = getRequiredElement<HTMLButtonElement>('bg-cancel');
++  const bgIntentEl = getRequiredElement<HTMLParagraphElement>('bg-intent');
++  const bgBudgetEl = getRequiredElement<HTMLParagraphElement>('bg-budget');
++  const bgStreamRowEl = getRequiredElement<HTMLElement>('bg-stream-row');
++  const bgStreamTextEl = getRequiredElement<HTMLSpanElement>('bg-stream-text');
++  const bgConfirmEl = getRequiredElement<HTMLElement>('bg-confirm');
++  const bgConfirmSummaryEl =
++      getRequiredElement<HTMLParagraphElement>('bg-confirm-summary');
++  const bgApproveEl = getRequiredElement<HTMLButtonElement>('bg-approve');
++  const bgRejectEl = getRequiredElement<HTMLButtonElement>('bg-reject');
++  const bgTakeoverEl = getRequiredElement<HTMLElement>('bg-takeover');
++  const bgTakeoverReasonEl =
++      getRequiredElement<HTMLParagraphElement>('bg-takeover-reason');
++  const bgResumeEl = getRequiredElement<HTMLButtonElement>('bg-resume');
++  const bgConclusionCardEl =
++      getRequiredElement<HTMLElement>('bg-conclusion-card');
++  const bgConclusionEl = getRequiredElement<HTMLElement>('bg-conclusion');
++  const bgTraceDetailsEl = getRequiredElement<HTMLElement>('bg-trace-details');
++  const bgTraceCountEl = getRequiredElement<HTMLSpanElement>('bg-trace-count');
++  const bgTraceEl = getRequiredElement<HTMLOListElement>('bg-trace');
+   const viewTask = getRequiredElement<HTMLElement>('view-task');
+   const viewSettings = getRequiredElement<HTMLElement>('view-settings');
+   const viewSchedules = getRequiredElement<HTMLElement>('view-schedules');
+@@ -701,6 +743,84 @@ function main() {
+     }
+   }
+ 
++  const BG_RUN_TITLE =
++      '不占用前台任务的受控标签页：在独立的新后台标签页里运行这个任务。你可以继续用当前页面，也可以在前台任务运行时同时开一个后台任务（同一时间只运行一个后台任务；两个任务不会操作同一个页面）';
++
++  // Background task card (0.11.0): the private worker's live state relayed by
++  // the service as `background`. Runs concurrently with the foreground task;
++  // shows its own status, budget, live text, confirmation/takeover prompts,
++  // conclusion and a collapsed trace.
++  function renderBackground(bg: BackgroundState|null|undefined) {
++    const bgRunning = Boolean(bg && bg.running);
++    runBackgroundEl.disabled = bgRunning;
++    runBackgroundEl.title = bgRunning ?
++        '后台任务正在运行：请等它结束或先取消它（同一时间只运行一个后台任务）' :
++        BG_RUN_TITLE;
++    if (!bg || (!bg.running && !bg.intent && !bg.conclusion && !bg.error)) {
++      backgroundCard.hidden = true;
++      return;
++    }
++    backgroundCard.hidden = false;
++    bgStatusEl.textContent = bg.status || (bg.running ? '运行中' : '空闲');
++    bgStatusEl.classList.toggle('error', Boolean(bg.error));
++    bgIntentEl.textContent = '意图：' + (bg.intent || '');
++    const parts: string[] = [];
++    if (bg.step || bg.max_steps) {
++      parts.push(`第 ${bg.step || 0}/${bg.max_steps || 0} 步`);
++    }
++    if (bg.elapsed_ms) {
++      parts.push(`${Math.round(bg.elapsed_ms / 1000)} 秒`);
++    }
++    if (bg.tool_calls) {
++      parts.push(`工具 ${bg.tool_calls} 次`);
++    }
++    if (bg.error) {
++      parts.push(bg.error);
++    }
++    bgBudgetEl.textContent = parts.join(' · ');
++    bgCancelEl.hidden = !bg.running;
++    const pending = bg.pending || null;
++    bgConfirmEl.hidden = !(pending && pending.id);
++    bgConfirmSummaryEl.textContent =
++        pending ? (pending.summary || '后台任务请求执行需要确认的操作') : '';
++    const takeover = bg.pending_takeover || null;
++    bgTakeoverEl.hidden = !(takeover && takeover.reason);
++    bgTakeoverReasonEl.textContent = takeover ? (takeover.reason || '') : '';
++    const conclusion = bg.conclusion || '';
++    if (conclusion) {
++      renderMarkdownInto(bgConclusionEl, conclusion);
++      bgConclusionCardEl.hidden = false;
++    } else {
++      bgConclusionEl.replaceChildren();
++      bgConclusionCardEl.hidden = true;
++    }
++    const streamText =
++        (bg.running && bg.streaming) ? (bg.streaming_text || '') : '';
++    bgStreamRowEl.hidden = streamText.trim().length === 0;
++    bgStreamTextEl.textContent = streamText;
++    const trace = bg.trace || [];
++    bgTraceEl.replaceChildren();
++    for (const item of trace) {
++      const li = document.createElement('li');
++      const details = document.createElement('details');
++      const summary = document.createElement('summary');
++      const kind = document.createElement('span');
++      kind.className = 'kind kind-' + item.kind;
++      kind.textContent = item.kind;
++      const title = document.createElement('span');
++      title.textContent = item.title;
++      summary.append(kind, title);
++      const body = document.createElement('pre');
++      body.textContent = item.detail || '';
++      details.append(summary, body);
++      details.open = item.kind !== 'model';
++      li.append(details);
++      bgTraceEl.append(li);
++    }
++    bgTraceDetailsEl.hidden = trace.length === 0;
++    bgTraceCountEl.textContent = trace.length ? `（${trace.length} 条）` : '';
++  }
++
+   function renderDownloads(records: DownloadRecord[]|undefined) {
+     downloadsEl.replaceChildren();
+     const list = records || [];
+@@ -1157,6 +1277,7 @@ function main() {
+     }
+     renderPending(viewingHistory ? null : (state.pending || null));
+     renderTakeover(viewingHistory ? null : (state.pending_takeover || null));
++    renderBackground(viewingHistory ? null : (state.background || null));
+     renderPlan(viewingHistory ? null : (state.pending_plan || null));
+     renderActivePlan(state.active_plan, state.active_plan_items,
+                      viewingHistory || !state.running);
+@@ -1708,6 +1829,50 @@ function main() {
+     chrome.send('clearAlerts');
+   });
+ 
++  // ---- Background task controls (0.11.0) -----------------------------------
++
++  runBackgroundEl.addEventListener('click', () => {
++    const raw = intentEl.value.trim();
++    if (!raw && !askContext) {
++      statusEl.textContent = '请先输入后台任务的意图';
++      return;
++    }
++    const intent = buildIntentWithContext(raw);
++    if (!intent) {
++      statusEl.textContent = '请先输入后台任务的意图';
++      return;
++    }
++    if (askContext) {
++      lastComposedIntent = intent;
++    }
++    viewedSessionId = null;
++    chrome.send('startBackgroundTask', [intent]);
++  });
++
++  addWebUiListener('background-result',
++                   (result: {ok: boolean, error?: string}) => {
++                     if (!result.ok && result.error) {
++                       statusEl.textContent = result.error;
++                       statusEl.classList.add('error');
++                     }
++                   });
++
++  bgCancelEl.addEventListener('click', () => {
++    chrome.send('cancelBackgroundTask');
++  });
++
++  bgApproveEl.addEventListener('click', () => {
++    chrome.send('resolveBackgroundConfirmation', [true]);
++  });
++
++  bgRejectEl.addEventListener('click', () => {
++    chrome.send('resolveBackgroundConfirmation', [false]);
++  });
++
++  bgResumeEl.addEventListener('click', () => {
++    chrome.send('resumeBackgroundTakeover');
++  });
++
+   startEl.addEventListener('click', () => {
+     const raw = intentEl.value.trim();
+     if (!raw && !askContext) {

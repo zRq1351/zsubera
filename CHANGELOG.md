@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.0 — 2026-12-29
+
+### 前后台真并行任务（后台 worker + 独立标签页 + 独立控制）
+- **后台 worker**：`AgentService` 构造新增 `background_worker` 参数。主页面的 `AgentService` 在需要时创建一个私有 worker 实例（`AgentService(profile, /*background_worker=*/true)`）：它拥有完全独立的状态机、CDP 会话、agentd 客户端、LLM 客户端（含流式）与页内 HUD，不加载存档/定时/模板、不跑调度器、`ArchiveCurrentTask` 直接返回（不写会话文件）；因此后台任务与前台任务的 `cdp_`/`target_contents_`/消息/轨迹/确认/接管状态互不共享。
+- **启动**：`StartBackgroundTask(intent, &error)`（WebUI `startBackgroundTask` + `background-result`）校验意图非空、同一时间只允许一个后台任务启动/运行（重复请求返回「已有后台任务在运行…」）；消耗待用引用（与 `StartTask` 一致保留 `last_ask`）；在常规窗口末尾新建**后台标签页**（`foreground=false`），URL 优先取当前活动页、其次取前台受控页，均为 http/https 时复制其地址（否则 `about:blank`）；等该标签提交且停止加载（最多约 15 秒）后交给 worker 执行 `StartTask(intent, tab, false)`。后台任务永远使用自己的新标签页，不会与前台上正在操作的标签页重叠。
+- **状态转发**：主服务订阅 worker 的观察者回调 `OnBackgroundStateChanged`，每次 worker 状态变化都转发给主服务 UI；`GetState()` 新增 `background`（worker 的 running/status/intent/conclusion/error/trace/pending/pending_takeover/step/max_steps/elapsed_ms/tool_calls/streaming/streaming_text 等，去掉 sessions/schedules/alerts/templates/ask/last_ask 等主服务字段）；标签页加载期间返回「正在打开后台标签页」占位。
+- **收尾与历史**：worker 任务结束（完成/失败/取消）时，`IngestBackgroundSession` 把结论/错误/步数/耗时/轨迹/审计/下载并入主服务 `sessions_`（标记 `background:true`，去重、置顶、上限 12 并持久化），随后关闭后台标签页；worker 与它的 agentd 保持存活以复用。后台任务完成后其卡片保留最后一次结果直至下一次后台任务开始。
+- **独立控制**：`CancelBackgroundTask`（运行中→`worker->CancelTask()`，加载中→取消启动并关闭标签页）、`ResolveBackgroundConfirmation(bool)`（后台确认卡片允许/拒绝 → `worker->ResolveConfirmation`）、`ResumeBackgroundTakeover()`（后台人工接管后继续 → `worker->ResumeFromTakeover`）；对应 WebUI 消息 `cancelBackgroundTask`/`resolveBackgroundConfirmation`/`resumeBackgroundTakeover`。
+- **面板**：输入框操作区新增「后台运行」按钮（后台任务运行中禁用并提示）；任务视图新增 `#background-card`：标题+状态徽标、独立「取消后台任务」、意图、步数/耗时/工具次数/错误、后台流式文本行、后台确认卡片（摘要 + 允许执行/拒绝）、后台人工接管（原因 + 已处理，继续后台任务）、结论（Markdown）、默认折叠的后台执行轨迹；查看历史任务时隐藏，恢复实时视图后重新显示。
+- **崩溃修复**：并行测试暴露 `DanglingRawPtr`——取消中的 SSE 流被新的模型回合替换时，`SseConsumer` 与 `SimpleURLLoader` 互相持有 tracked `raw_ptr`，两种销毁顺序都会触发检测。修复：`SseConsumer::loader_` 改为 `raw_ptr<SimpleURLLoader, DisableDanglingPtrDetection>`（不跟踪悬空，且在 `OnComplete` 后不再解引用），`SendRequest` 先 `stream_loader_.reset()` 再 `stream_consumer_.reset()`，并把 `stream_consumer_` 声明在 `stream_loader_` 之前保证成员析构顺序同样是 loader 先释放对 consumer 的跟踪引用。
+- **未完成/延后（如实说明）**：0.10.0 遗留的「无人值守遇需确认操作挂起等我处理」选项与「链接引用（右键引用此链接…）自动化 E2E 覆盖」仍未包含；后台任务限定同时 1 个；后台任务会复制当前页地址到新标签页（不是接管某个既有标签页）；主服务与 worker 都监听下载事件，任务期间两个任务各自的下载列表可能互相包含对方标签页触发的下载（能力可用，记录有交叉）；后台确认卡片暂不显示倒计时（仍受 worker 的确认超时自动拒绝约束）。
+- **测试**：新增 `scripts/m8_parallel_e2e.mjs`（**7/7 PASS**：前台慢任务运行期间后台快速任务在私有 worker 完成且前台仍在运行（真并行）、前台结束后前台结论在顶/后台结果并入历史会话 chips/后台标签页关闭/后台运行按钮恢复可用、后台任务运行期间页面标签数=2（自己的标签页）、第二个后台任务被拒「已有后台任务在运行」、取消后台任务后前后台互不影响（后台已取消、前台继续并最终完成、后台标签页关闭）、后台 worker 的确认卡片出现在后台面板、点击允许后跨站点击执行、后台任务完成并并入历史）。全量 **60 个 E2E 套件 / 450 处断言 PASS**（`m1_e2e` 因演示夹具占用 18787 端口以 `ZSUBERA_E2E_SITE_PORT=18950 ZSUBERA_E2E_LLM_PORT=18951` 复跑 PASS）。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：前台真实任务「读取当前页面，用一句话说明里面的商品名和价格」运行期间点「后台运行」发起后台任务「2 的 10 次方是多少，只回答数字」——后台任务在前台任务仍在运行时就用真实模型回答 `1024`（采集到 `bgStillFgRunning=true`），前台随后正常给出含「台灯 / 199」的结论，后台任务进入会话 chips 且后台标签页关闭（`REAL 0.11.0 SMOKE: PASS`，4/4）。
+- Chromium 补丁新增 `chromium-patches/0011-zsubera-0.11.0.patch`（10 个文件，+670 / -19，相对 0.10.0 提交 `ac8aaa4ca8ce8` 的增量；`chromium/src` 提交 `05fe6f61795cf`）。
+
 ## 0.10.0 — 2026-12-29
 
 ### 任务模板、历史续跑与定时任务增强
