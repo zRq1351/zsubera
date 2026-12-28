@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1 — 2026-12-28
+
+### 修复真实视频站画质菜单操作（360P 误选为 720P / 报 element is not visible）
+- **悬停菜单过渡等待**：`hover` 先 `Page.bringToFront` 等待 180ms 再解析目标并发送 `mouseMoved`，发送后等待 340ms 让 CSS `:hover` 下拉菜单的位移/淡入过渡结束再返回；避免后续 `click` 在菜单仍在滑动时取到旧坐标。
+- **点击前重新解析目标**：`click` 在 `Page.bringToFront` 等待 240ms 后、真正 `mouseMoved/mousePressed` 之前重新执行目标解析并刷新坐标/文本/正文长度；若目标此时已消失或被隐藏（例如菜单收起）则返回页面侧原因（`element is not visible`），不再用过期坐标盲点其他选项。`scrollIntoView` 改为 `behavior: 'instant'`，避免平滑滚动造成坐标漂移。
+- **重复选择器优先可见节点**：`__zsResolve` 对 CSS 选择器改用 `querySelectorAll`，多匹配时优先返回第一个已渲染（有宽高、非 display:none/visibility:hidden）的节点，找不到再回退首个 DOM 节点；修复页面中隐藏克隆/离屏播放器排在真实选项之前时，`li.data-value="16"` 命中隐藏节点报不可见的问题。
+- 新增 `scripts/m8_hovermenu_e2e.mjs`（4/4 PASS）：隐藏克隆 + 300ms 位移过渡的悬停画质菜单，断言点击落在 360P（value 16）而非偏移后的 720P、菜单过渡完成、点击结果解析到可见节点且不报 not visible。E2E 清单更新为 **51 个 E2E 套件 / 390 处断言**。
+- Chromium 补丁新增 `chromium-patches/0006-zsubera-0.6.1.patch`（相对 0.6.0 提交 a800e5d5442f2 的增量）。
+
 ## 0.6.0 — 2026-12-28
 
 ### 结构化页面提取（0.6 第一批）

@@ -1,0 +1,347 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 11ca403ce3310..c12cba31f853e 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -316,7 +316,27 @@ constexpr char kResolveHelperJs[] = R"JS(
+         }
+         return el || null;
+       }
+-      try { return document.querySelector(sel); } catch (e) { return null; }
++      var all;
++      try { all = document.querySelectorAll(sel); } catch (e) { return null; }
++      if (!all || !all.length) return null;
++      if (all.length === 1) return all[0];
++      // Pages often keep hidden clones (off-screen players, templates, mobile
++      // layouts) before the live node. Prefer the first rendered match so a
++      // selector like li[data-value="16"] lands on the visible option, and
++      // fall back to the first DOM match when none reports a box.
++      for (var i = 0; i < all.length; i++) {
++        var c = all[i];
++        if (!c || !c.isConnected) continue;
++        var cr = c.getBoundingClientRect ? c.getBoundingClientRect() : null;
++        if (!cr || !(cr.width > 0 && cr.height > 0)) continue;
++        var ccs = window.getComputedStyle ? getComputedStyle(c) : null;
++        if (ccs && (ccs.display === 'none' || ccs.visibility === 'hidden' ||
++                    ccs.visibility === 'collapse')) {
++          continue;
++        }
++        return c;
++      }
++      return all[0];
+     };
+     var __zsDeepText = function(doc, depth) {
+       var out = '';
+@@ -499,7 +519,13 @@ constexpr char kClickTargetExpression[] = R"JS((function() {
+     if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+       return JSON.stringify({ok: false, error: 'element is disabled'});
+     }
+-    if (el.scrollIntoView) el.scrollIntoView({block: 'center', inline: 'center'});
++    if (el.scrollIntoView) {
++      try {
++        el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
++      } catch (eScroll) {
++        el.scrollIntoView({block: 'center', inline: 'center'});
++      }
++    }
+     var r = el.getBoundingClientRect();
+     var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+     if (!(r.width > 0 && r.height > 0) ||
+@@ -1830,22 +1856,17 @@ void AgentCdpSession::OnClickTarget(ResultCallback callback,
+   }
+   click_callback_ = std::move(callback);
+   click_phase_ = ClickPhase::kSettling;
+-  // If the click does not start a navigation within this window, finish with
+-  // an immediate snapshot (normal button / SPA clicks).
+-  click_settle_timer_.Start(
+-      FROM_HERE, base::Milliseconds(400),
+-      base::BindOnce(&AgentCdpSession::OnClickSettle,
+-                     weak_factory_.GetWeakPtr()));
+   // Real mouse input is only delivered to a visible tab: activate the
+   // controlled tab first (the agent may be running from a background tab or
+   // the side panel while another tab is in front).
+   SendCommand(
+       "Page.bringToFront", base::DictValue(),
+       base::BindOnce(&AgentCdpSession::OnClickFronted,
+-                     weak_factory_.GetWeakPtr(), x, y));
++                     weak_factory_.GetWeakPtr(), selector, x, y));
+ }
+ 
+-void AgentCdpSession::OnClickFronted(double x,
++void AgentCdpSession::OnClickFronted(const std::string& selector,
++                                     double x,
+                                      double y,
+                                      bool ok,
+                                      const std::string& error,
+@@ -1857,18 +1878,68 @@ void AgentCdpSession::OnClickFronted(double x,
+   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+       FROM_HERE,
+       base::BindOnce(
+-          [](base::WeakPtr<AgentCdpSession> self, double x, double y) {
++          [](base::WeakPtr<AgentCdpSession> self, const std::string& selector,
++             double x, double y) {
+             if (!self || self->click_phase_ == ClickPhase::kIdle ||
+                 !self->click_callback_) {
+               return;
+             }
+-            self->DispatchMouseClick(
+-                x, y,
+-                base::BindOnce(&AgentCdpSession::OnClickMouseDone,
+-                               self->weak_factory_.GetWeakPtr()));
++            // Re-resolve the target right before pressing: hover menus often
++            // animate/slide open (or smooth-scroll), so coordinates captured
++            // before the bringToFront wait can point at a neighbouring item.
++            const std::string expression = WithResolver(ReplaceOnce(
++                kClickTargetExpression, "$SEL", JsonStringLiteral(selector)));
++            self->EvaluateJson(
++                expression,
++                base::BindOnce(&AgentCdpSession::OnClickRecheck,
++                               self->weak_factory_.GetWeakPtr(), x, y));
+           },
+-          weak_factory_.GetWeakPtr(), x, y),
+-      base::Milliseconds(180));
++          weak_factory_.GetWeakPtr(), selector, x, y),
++      base::Milliseconds(260));
++}
++
++void AgentCdpSession::OnClickRecheck(double fallback_x,
++                                     double fallback_y,
++                                     bool ok,
++                                     const std::string& error,
++                                     const base::DictValue& target) {
++  if (click_phase_ == ClickPhase::kIdle || !click_callback_) {
++    return;
++  }
++  if (ok && !target.FindBool("ok").value_or(false)) {
++    // The element disappeared or became hidden while the tab was activating
++    // (e.g. a hover menu closed). Do not click stale coordinates; surface the
++    // page-side reason to the model instead.
++    click_settle_timer_.Stop();
++    click_nav_timer_.Stop();
++    click_spa_timeout_.Stop();
++    click_phase_ = ClickPhase::kIdle;
++    click_base_.clear();
++    if (click_callback_) {
++      std::move(click_callback_).Run(true, "", target);
++    }
++    return;
++  }
++  double x = fallback_x;
++  double y = fallback_y;
++  if (ok) {
++    x = target.FindDouble("x").value_or(fallback_x);
++    y = target.FindDouble("y").value_or(fallback_y);
++    if (const std::string* href = target.FindString("before_href")) {
++      click_before_href_ = *href;
++    }
++    click_before_text_len_ = target.FindInt("before_len").value_or(0);
++  }
++  // If the click does not start a navigation within this window, finish with
++  // an immediate snapshot (normal button / SPA clicks).
++  click_settle_timer_.Start(
++      FROM_HERE, base::Milliseconds(400),
++      base::BindOnce(&AgentCdpSession::OnClickSettle,
++                     weak_factory_.GetWeakPtr()));
++  DispatchMouseClick(
++      x, y,
++      base::BindOnce(&AgentCdpSession::OnClickMouseDone,
++                     weak_factory_.GetWeakPtr()));
+ }
+ 
+ void AgentCdpSession::DispatchMouseClick(double x,
+@@ -2168,11 +2239,39 @@ void AgentCdpSession::Hover(const std::string& selector,
+                            base::DictValue());
+     return;
+   }
+-  const std::string expression = WithResolver(
+-      ReplaceOnce(kClickTargetExpression, "$SEL", JsonStringLiteral(selector)));
+-  EvaluateJson(expression,
+-               base::BindOnce(&AgentCdpSession::OnHoverTarget,
+-                              weak_factory_.GetWeakPtr(), std::move(callback)));
++  // :hover state (and hover menus) only update on the visible tab; activate it
++  // first and resolve the target after the activation settle.
++  SendCommand(
++      "Page.bringToFront", base::DictValue(),
++      base::BindOnce(&AgentCdpSession::OnHoverFronted,
++                     weak_factory_.GetWeakPtr(), std::move(callback), selector));
++}
++
++void AgentCdpSession::OnHoverFronted(ResultCallback callback,
++                                     const std::string& selector,
++                                     bool ok,
++                                     const std::string& error,
++                                     const base::DictValue& result) {
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<AgentCdpSession> self, ResultCallback callback,
++             const std::string& selector) {
++            if (!self || !self->attached_) {
++              std::move(callback).Run(false, "CDP session is not attached",
++                                      base::DictValue());
++              return;
++            }
++            const std::string expression = WithResolver(ReplaceOnce(
++                kClickTargetExpression, "$SEL", JsonStringLiteral(selector)));
++            self->EvaluateJson(
++                expression,
++                base::BindOnce(&AgentCdpSession::OnHoverTarget,
++                               self->weak_factory_.GetWeakPtr(),
++                               std::move(callback)));
++          },
++          weak_factory_.GetWeakPtr(), std::move(callback), selector),
++      base::Milliseconds(180));
+ }
+ 
+ void AgentCdpSession::OnHoverTarget(ResultCallback callback,
+@@ -2190,23 +2289,32 @@ void AgentCdpSession::OnHoverTarget(ResultCallback callback,
+   }
+   const double x = target.FindDouble("x").value_or(0);
+   const double y = target.FindDouble("y").value_or(0);
+-  // Real mouse input (including :hover state) is only delivered to the
+-  // visible tab: activate the controlled tab first and wait a couple of frames,
+-  // matching the Click path.
++  base::DictValue moved;
++  moved.Set("type", "mouseMoved");
++  moved.Set("x", x);
++  moved.Set("y", y);
++  moved.Set("button", "none");
++  moved.Set("buttons", 0);
+   SendCommand(
+-      "Page.bringToFront", base::DictValue(),
+-      base::BindOnce(&AgentCdpSession::OnHoverFronted,
++      "Input.dispatchMouseEvent", std::move(moved),
++      base::BindOnce(&AgentCdpSession::OnHoverMouseDone,
+                      weak_factory_.GetWeakPtr(), std::move(callback), x, y,
+                      target.Clone()));
+ }
+ 
+-void AgentCdpSession::OnHoverFronted(ResultCallback callback,
+-                                     double x,
+-                                     double y,
+-                                     base::DictValue target,
+-                                     bool ok,
+-                                     const std::string& error,
+-                                     const base::DictValue& result) {
++void AgentCdpSession::OnHoverMouseDone(ResultCallback callback,
++                                       double x,
++                                       double y,
++                                       base::DictValue target,
++                                       bool moved_ok,
++                                       const std::string& moved_error,
++                                       const base::DictValue& moved_result) {
++  if (!moved_ok) {
++    std::move(callback).Run(false, moved_error, base::DictValue());
++    return;
++  }
++  // Let CSS :hover transitions finish (dropdowns often slide/fade in) before
++  // returning, so a follow-up click resolves the settled element positions.
+   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+       FROM_HERE,
+       base::BindOnce(
+@@ -2217,46 +2325,22 @@ void AgentCdpSession::OnHoverFronted(ResultCallback callback,
+                                       base::DictValue());
+               return;
+             }
+-            base::DictValue moved;
+-            moved.Set("type", "mouseMoved");
+-            moved.Set("x", x);
+-            moved.Set("y", y);
+-            moved.Set("button", "none");
+-            moved.Set("buttons", 0);
+-            self->SendCommand(
+-                "Input.dispatchMouseEvent", std::move(moved),
+-                base::BindOnce(&AgentCdpSession::OnHoverMouseDone,
+-                               self->weak_factory_.GetWeakPtr(),
+-                               std::move(callback), x, y, std::move(target)));
++            base::DictValue out;
++            out.Set("ok", true);
++            out.Set("hovered", true);
++            out.Set("x", x);
++            out.Set("y", y);
++            if (const std::string* tag = target.FindString("tag")) {
++              out.Set("tag", *tag);
++            }
++            if (const std::string* text = target.FindString("text")) {
++              out.Set("text", *text);
++            }
++            std::move(callback).Run(true, "", out);
+           },
+           weak_factory_.GetWeakPtr(), std::move(callback), x, y,
+           std::move(target)),
+-      base::Milliseconds(180));
+-}
+-
+-void AgentCdpSession::OnHoverMouseDone(ResultCallback callback,
+-                                       double x,
+-                                       double y,
+-                                       base::DictValue target,
+-                                       bool moved_ok,
+-                                       const std::string& moved_error,
+-                                       const base::DictValue& moved_result) {
+-  if (!moved_ok) {
+-    std::move(callback).Run(false, moved_error, base::DictValue());
+-    return;
+-  }
+-  base::DictValue out;
+-  out.Set("ok", true);
+-  out.Set("hovered", true);
+-  out.Set("x", x);
+-  out.Set("y", y);
+-  if (const std::string* tag = target.FindString("tag")) {
+-    out.Set("tag", *tag);
+-  }
+-  if (const std::string* text = target.FindString("text")) {
+-    out.Set("text", *text);
+-  }
+-  std::move(callback).Run(true, "", out);
++      base::Milliseconds(340));
+ }
+ 
+ void AgentCdpSession::Scroll(const std::string& direction,
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index 71857a3d8b970..f5652ffeecd68 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -246,11 +246,17 @@ void SetDialogCallback(DialogCallback callback);
+   // Fire-and-forget highlight overlay around `selector` with `label`.
+   void HighlightElement(const std::string& selector,
+                         const std::string& label);
+-  void OnClickFronted(double x,
++  void OnClickFronted(const std::string& selector,
++                      double x,
+                       double y,
+                       bool ok,
+                       const std::string& error,
+                       const base::DictValue& result);
++  void OnClickRecheck(double fallback_x,
++                      double fallback_y,
++                      bool ok,
++                      const std::string& error,
++                      const base::DictValue& target);
+   void DispatchMouseClick(double x, double y, ResultCallback callback);
+   void OnMouseMoved(double x,
+                     double y,
+@@ -364,9 +370,7 @@ void SetDialogCallback(DialogCallback callback);
+                      const std::string& error,
+                      const base::DictValue& target);
+   void OnHoverFronted(ResultCallback callback,
+-                      double x,
+-                      double y,
+-                      base::DictValue target,
++                      const std::string& selector,
+                       bool ok,
+                       const std::string& error,
+                       const base::DictValue& result);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 21da95cc7fa37..079524a9b66e3 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.6.0";
++inline constexpr char kZsuberaVersion[] = "0.6.1";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;

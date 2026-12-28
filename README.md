@@ -18,7 +18,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - 模型可接任意 **OpenAI 兼容 API**（DeepSeek、OpenAI 等）；API Key 存入 **Windows 凭据管理器**，不写入配置文件。
 - 数据与策略留在本机，不依赖云端浏览器服务。
 
-> 当前版本：**0.6.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**0.6.1**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -72,7 +72,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 | 本地真实模型 `scripts/eval-real.mjs` | **7/7 PASS** | 多标签比价、表单填写、隐私脱敏+提示注入、计划审阅、HUD 停止、取消后新任务、报告自动导出 |
 | 真实站点只读 `scripts/eval-real-sites.mjs` | **44/44 PASS** | 44 个公共站点首页（R1–R44），单次全量约 292s，全程只读 `navigate/read/allow` |
 | 真实站点交互 `scripts/eval-real-sites-interactive.mjs` | **5/5 PASS** | 百度搜索/翻页、MDN 搜索、必应搜索完成；博客园搜索命中人机验证被人工接管检测自动暂停（`blocked_takeover`） |
-| Fake-LLM E2E 套件 | **50 个 E2E 套件 / 386 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、自动更新等 |
+| Fake-LLM E2E 套件 | **51 个 E2E 套件 / 390 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、自动更新等 |
 
 复跑命令（需要已配置真实模型的 Zsubera 窗口监听 `--remote-debugging-port=9333`）：
 
@@ -107,7 +107,7 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
 | `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
@@ -156,13 +156,14 @@ node scripts/m8_takeover_e2e.mjs
 node scripts/m8_extensions_e2e.mjs
 node scripts/m8_slowload_e2e.mjs
 node scripts/m8_extract_e2e.mjs
+node scripts/m8_hovermenu_e2e.mjs
 ```
 
 ---
 
 ## 发布
 
-推送与 `VERSION` 一致的标签（例如 `v0.6.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
+推送与 `VERSION` 一致的标签（例如 `v0.6.1`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
 
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
