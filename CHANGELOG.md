@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 — 2026-12-29
+
+### 完成 0.8.0 遗留：流式输出、wait_for 调优、引用追问增强
+- **流式输出（SSE）**：`AgentLlmClient::Chat` 改为以 `stream: true` 请求，使用 `SimpleURLLoader::DownloadAsStream` + 内部 `SseConsumer` 增量解析 OpenAI SSE：逐段读取 `choices[0].delta.content`（经 `DeltaCallback` 实时回调）并累积 `delta.tool_calls[index]` 的 `id/name/arguments` 分片（名称/参数可跨多个 delta 拼接，重复 id 自动去重），`data: [DONE]` 与非 SSE 整包 JSON 响应都能正确收尾；端点忽略 `stream` 返回整包 JSON 时自动回退原解析（旧 Fake-LLM 套件与兼容端点不受影响）。`TestConnection` 与计划（Plan）请求保持非流式。超时由 90s 调整为 120s，HTTP 402 文案与网络错误提示保持不变。
+- **面板实时渲染**：`AgentService::RunModelTurn` 为每个模型回合分配 `turn_seq` 并把流式文本写入 `llm_stream_text_`（节流：首个 delta 立即推送状态，其后 100ms 合并一次）；`GetState()` 新增 `streaming` 与 `streaming_text`（按 UTF-8 边界截断到 4000 字节）；`OnLlmResponse/OnLlmDelta` 忽略来自已取消/被取代回合的过期响应或分片；`CleanupAfterTask`/析构清理流状态。Agent 面板新增「模型正在输出」卡片（`#stream-card`/`#stream-text`），回合结束后自动隐藏并由结论卡片接管。
+- **wait_for 调优**：默认 `timeout_ms` 由 5000 降为 2500（仍可 100–15000）；轮询节奏改为前 1.5 秒每 120ms、之后每 250ms；超时结果附诊断字段 `selector_exists / selector_visible / text_found / hint`，区分「页面上没有匹配该选择器的元素」「元素存在但当前不可见」「正文没有找到该文本」并给出下一步建议；`AgentService::OnActionResult` 对同一 `selector|text` 条件的连续超时追加「本次属于重复重试——请立即停止重试该条件」并写入轨迹「wait_for 相同条件重复超时，已提示模型换策略」；系统提示与工具描述更新 wait_for 使用规则（只等明确异步内容、selector 必须来自快照、timeout 建议 1500–3000、超时不原样重试）并新增「节省步数预算」条款（工具成功已返回快照时不要重复 read_page）。
+- **引用追问增强**：引用上下文新增 `link`（右键点在链接上且无选区时菜单显示「问 Zsubera：引用此链接…」，并把 `params_.link_url` 传入 `AskAgentWithContext`）；任务开始消耗引用后保留 `last_ask`（`GetState()` 暴露为 `last_ask{selection,title,url,link}`）；新增 `AgentService::RestoreAskContext()` 与 WebUI 消息 `reuseAskContext`，面板在引用任务完成后显示「继续就刚才的引用追问」按钮，一键恢复同一引用（新 `seq`）继续提问，无需重新选中；`ClearAskContext` 同时清空当前引用与可复用引用。引用卡片支持链接徽标（「引用链接」）、链接高亮与链接专用快捷指令（总结这个链接 / 这个链接讲了什么）；整页引用在意图中追加「只取页面主正文（article/main 或核心内容区），忽略导航栏、广告、页脚、推荐位等模板化噪音」（属于提示词级去噪，未做 DOM 级正文抽取）；选中文字所在链接也会在引文中附带链接地址。
+- **测试**：新增 `scripts/m8_stream_e2e.mjs`（**6/6 PASS**：请求带 `stream: true`、面板在最终分片到达前已增量渲染部分文本、完成后流卡片隐藏且结论为完整文本、流式工具调用分片重组为真实 `read_page` 调用、工具执行并返回页面快照、第二轮流式输出成为最终结论）；新增 `scripts/m8_waittune_e2e.mjs`（**5/5 PASS**：schema 默认 2500 与 hint 描述、隐藏元素「存在但当前不可见」提示、相同条件重复超时被标记「重复重试」并写入轨迹、缺失选择器「没有匹配选择器」提示及重复拦截、任务正常收尾）；新增 `scripts/m8_citefollow_e2e.mjs`（**7/7 PASS**：选中文字引用、首轮带引文且完成后出现追问入口、点击追问恢复同一引用卡片、追问请求复用引文且不含首轮问题、无选区整页引用含主正文去噪提示、移除同时清掉当前与可复用引用）；`m2_tools_e2e.mjs` 的 wait_for 耗时下限随更快轮询由 400ms 调整为 200ms。全量 **56 个 E2E 套件 / 425 处断言 PASS**（`m1_e2e` 因演示夹具占用 18787 端口以 `ZSUBERA_E2E_SITE_PORT=18950 ZSUBERA_E2E_LLM_PORT=18951` 复跑 PASS）。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：① 纯文本流式回答采集到 7 个增量快照，最大部分文本 153 字符 < 最终结论 167 字符，结论正确介绍木星；② 划词引用后首轮真实模型回答含 199 元并出现追问按钮，点击后恢复引用卡片，追问「把引用的内容翻译成英文」得到含 199 / Pro / Nebula 的英文译文（`REAL 0.9.0 SMOKE: PASS`）。
+- **未覆盖/限制**：右键菜单「引用此链接…」属原生菜单，自动化 E2E 无法点击原生菜单项，链接引用仅经编译与代码路径检查，未做端到端断言；整页引用去噪为提示词引导而非 DOM 级正文抽取；Fake-LLM 套件中旧服务忽略 `stream: true` 时走整包 JSON 回退，SSE 路径由新套件与真实模型覆盖。
+- Chromium 补丁新增 `chromium-patches/0009-zsubera-0.9.0.patch`（12 个文件，+747 / -96，相对 0.8.0 提交 `ea53ef1d330e9` 的增量；`chromium/src` 提交 `2127074d12271`）。
+
 ## 0.8.0 — 2026-12-29
 
 ### 常驻 Agent：浏览器进程内定时任务与页面盯梢

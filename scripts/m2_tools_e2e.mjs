@@ -519,9 +519,12 @@ async function main() {
     const waitJson = waitFound ? JSON.parse(waitFound) : null;
     check('wait task finished with conclusion',
           s2.status === '已完成' && /详情已加载/.test(s2.conclusion));
+    // 0.9.0 polls every 120 ms during the first 1.5 s (was a fixed 200 ms), so
+    // the wait now returns earlier; the delayed element appears 700 ms after the
+    // click, part of which elapses before wait_for starts.
     check('wait_for waited for the delayed element (found + waited_ms)',
           Boolean(waitJson) && waitJson.ok === true && waitJson.found === true &&
-          typeof waitJson.waited_ms === 'number' && waitJson.waited_ms >= 400,
+          typeof waitJson.waited_ms === 'number' && waitJson.waited_ms >= 200,
           waitJson ? `waited_ms=${waitJson.waited_ms}` : 'no wait_for tool result');
     check('delayed element is visible after wait_for returned',
           p2.display === 'block' && /加载完成/.test(p2.text || ''));
