@@ -18,19 +18,20 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - 模型可接任意 **OpenAI 兼容 API**（DeepSeek、OpenAI 等）；API Key 存入 **Windows 凭据管理器**，不写入配置文件。
 - 数据与策略留在本机，不依赖云端浏览器服务。
 
-> 当前版本：**0.12.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**0.13.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
 ## 核心特性
 
 ### Agent 能力
-- **20 个内置工具**：`open_url`、`read_page`、`find_in_page`、`extract_table`、`extract_links`、`open_tab`、`switch_tab`、`close_tab`、`list_tabs`、`click`、`fill`、`select_option`、`press_key`、`wait_for`、`hover`、`scroll`、`upload`、`download`、`update_plan`、`request_human_takeover`。
+- **21 个内置工具**：`open_url`、`read_page`、`find_in_page`、`extract_table`、`extract_links`、`open_tab`、`switch_tab`、`close_tab`、`list_tabs`、`click`、`fill`、`select_option`、`press_key`、`wait_for`、`hover`、`scroll`、`upload`、`download`、`update_plan`、`request_human_takeover`、`remember_site_note`。
 - **结构化页面提取**：`extract_table` 把 HTML 表格转成 `headers/rows` JSON（自动选最大表格，最多 200 行×30 列）；`extract_links` 提取去重后的绝对链接并支持关键词过滤（最多 150 条），均为只读并纳入提示注入扫描。
 - **问 Zsubera / 引用当前页 / 继续追问（0.9.0）**：在网页上选中文字后右键「问 Zsubera：基于所选文字…」（未选中时：在链接上为「问 Zsubera：引用此链接…」，否则为「让 Zsubera 处理此页面…」），或在 Agent 面板点「引用当前页 / 选中的文字」，即可把页面标题、网址与选中文字（或链接地址）作为引用卡片带入任务；引文明确标注为网页不可信数据，附带解释/总结/翻译等快捷指令，可随时移除。任务用过的引用会保留为「上次引用」：完成后出现「继续就刚才的引用追问」按钮，一键恢复同一引用继续追问，无需重新选中；整页引用会提示模型只取正文主内容、忽略导航/广告/页脚噪音。
 - **流式输出（0.9.0）**：Agent 的模型调用以 SSE 流式接收（`stream: true`），面板实时显示「模型正在输出」卡片并逐段渲染文字与工具调用参数；兼容忽略 `stream` 直接返回整包 JSON 的端点。
 - **wait_for 超时诊断（0.9.0）**：默认 2500 ms，前 1.5 秒 120 ms 快速轮询；超时错误附带 `selector_exists / selector_visible / text_found / hint` 诊断，并对同一条件的重复超时追加「立即停止重试该条件」提示与轨迹记录，系统提示补充了步数预算与 wait_for 使用规则。
 - **任务模板（0.10.0）**：输入框下方「任务模板」行可把当前意图「保存为模板」（去重、最多 20 个，保存到 profile 的 `zsubera-agent-templates.json`）；点模板 chip 一键填入完整意图，`×` 删除。
+- **浏览器原生站点记忆（0.13.0）**：当你在任务里明确说「记住…」时，Agent 可调用 `remember_site_note` 把这条偏好记到当前网站的「站点记忆」里（按 `scheme://host[:port]` 来源保存，每条 ≤300 字节、每站最多 10 条、总计 50 条，存于 profile 的 `zsubera-agent-site-notes.json`）；之后在该来源发起的任务会自动把该站点的记忆注入系统提示（明确标注为本地笔记、不是新指令；其他来源与临时隔离/无痕会话不注入），任务面板「站点记忆」行展示 chips 并可 `×` 删除。
 - **历史续跑（0.10.0）**：历史任务横幅新增「继续这个任务（带上次结论）」：把原任务意图与上次结论（标明来自本机历史、不是新用户指令）组合成新任务提交，预算重置、不继承任何旧授权；没有结论的历史任务该按钮禁用。
 - **定时任务增强（0.10.0）**：可设「每天固定时刻（HH:MM）」而不只是固定间隔；任务型计划可勾选「仅当结果与上次不同时才提醒」（结论相同只记录不提醒）；已完成任务的卡片提供「就结果追问」，把结论带入任务输入框继续追问。
 - **定时任务「挂起等我处理」（0.12.0）**：任务型定时计划可勾选「遇需确认的操作时挂起等我处理」（默认仍为自动拒绝）。挂起模式下，定时运行遇到需要人工确认的写操作不会自动拒绝：任务暂停（预算计时暂停、挂起时长不计入执行时长），状态显示挂起、提醒列表生成「定时任务挂起等待确认」，面板出现确认卡片；你在卡片中允许或拒绝后任务继续，30 分钟无人处理才会自动拒绝。后台任务的确认卡片也带有「确认有效期剩余 N 秒」实时倒计时。
@@ -81,7 +82,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 | 本地真实模型 `scripts/eval-real.mjs` | **7/7 PASS** | 多标签比价、表单填写、隐私脱敏+提示注入、计划审阅、HUD 停止、取消后新任务、报告自动导出 |
 | 真实站点只读 `scripts/eval-real-sites.mjs` | **44/44 PASS** | 44 个公共站点首页（R1–R44），单次全量约 292s，全程只读 `navigate/read/allow` |
 | 真实站点交互 `scripts/eval-real-sites-interactive.mjs` | **5/5 PASS** | 百度搜索/翻页、MDN 搜索、必应搜索完成；博客园搜索命中人机验证被人工接管检测自动暂停（`blocked_takeover`） |
-| Fake-LLM E2E 套件 | **62 个 E2E 套件 / 458 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问、挂起等我处理）、任务模板、历史续跑、前后台并行任务（独立取消/后台确认倒计时）、右键引用此链接、自动更新等 |
+| Fake-LLM E2E 套件 | **63 个 E2E 套件 / 462 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问、挂起等我处理）、任务模板、历史续跑、前后台并行任务（独立取消/后台确认倒计时）、右键引用此链接、站点记忆（记住/同源注入/异源不注入/删除）、自动更新等 |
 
 复跑命令（需要已配置真实模型的 Zsubera 窗口监听 `--remote-debugging-port=9333`）：
 
@@ -116,7 +117,7 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量、0013 0.13.0 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
 | `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
@@ -177,13 +178,14 @@ node scripts/m8_schedv2_e2e.mjs
 node scripts/m8_parallel_e2e.mjs
 node scripts/m8_holdconfirm_e2e.mjs
 node scripts/m8_linkcite_e2e.mjs
+node scripts/m8_sitenotes_e2e.mjs
 ```
 
 ---
 
 ## 发布
 
-推送与 `VERSION` 一致的标签（例如 `v0.12.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
+推送与 `VERSION` 一致的标签（例如 `v0.13.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
 
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
