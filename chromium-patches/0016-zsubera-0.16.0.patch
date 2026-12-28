@@ -1,0 +1,579 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 2a60cdfce9595..c714c14d187a5 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -339,6 +339,10 @@ base::FilePath AgentActiveTaskFilePath(const base::FilePath& profile_path) {
+   return profile_path.AppendASCII("zsubera-agent-active-task.json");
+ }
+ 
++base::FilePath AgentBackgroundQueueFilePath(const base::FilePath& profile_path) {
++  return profile_path.AppendASCII("zsubera-agent-bgqueue.json");
++}
++
+ // "scheme://host[:port]" for an http/https URL; empty for anything else.
+ std::string SiteOriginForUrl(const GURL& url) {
+   if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+@@ -811,6 +815,7 @@ AgentService::AgentService(Profile* profile, bool background_worker)
+       LoadTemplates();
+       LoadSiteNotes();
+       LoadActiveTask();
++      LoadBackgroundQueue();
+       // Browser-process scheduler (0.8.0): ticks once a second while the
+       // profile is alive so scheduled tasks and page watches run without any
+       // open chrome://agent tab or third-party extension background page.
+@@ -966,6 +971,7 @@ base::DictValue AgentService::GetState() const {
+   // tab-start placeholder). The worker's own GetState() never nests another
+   // background block because it has no worker of its own.
+   if (!is_background_worker_) {
++    state.Set("background_queue", bg_queue_.Clone());
+     if (background_worker_) {
+       base::DictValue background = background_worker_->GetState();
+       for (const char* key : {"sessions", "schedules", "alerts", "templates",
+@@ -2327,13 +2333,17 @@ void AgentService::ClearAlerts() {
+ // ---- Background task worker (0.11.0) ---------------------------------------
+ 
+ bool AgentService::StartBackgroundTask(const std::string& intent,
+-                                       std::string* error_out) {
++                                       std::string* error_out,
++                                       int* queue_position) {
+   auto fail = [&](const std::string& message) {
+     if (error_out) {
+       *error_out = message;
+     }
+     return false;
+   };
++  if (queue_position) {
++    *queue_position = 0;
++  }
+   if (is_background_worker_) {
+     return fail("鍚庡彴浠诲姟缁勪欢鍙兘鐢变富鏈嶅姟鍚姩");
+   }
+@@ -2341,12 +2351,6 @@ bool AgentService::StartBackgroundTask(const std::string& intent,
+   if (trimmed.empty()) {
+     return fail("鍚庡彴浠诲姟鎰忓浘涓嶈兘涓虹┖");
+   }
+-  if (!pending_background_intent_.empty()) {
+-    return fail("鍚庡彴浠诲姟姝ｅ湪鍑嗗涓紝璇风◢鍊?);
+-  }
+-  if (background_worker_ && background_worker_->IsRunning()) {
+-    return fail("宸叉湁鍚庡彴浠诲姟鍦ㄨ繍琛岋細璇风瓑瀹冪粨鏉熸垨鍏堝彇娑堝畠锛堝悓涓€鏃堕棿鍙繍琛屼竴涓悗鍙颁换鍔★級");
+-  }
+   const std::string intent_value =
+       trimmed.size() > 2000 ? ClipUtf8(trimmed, 2000) : trimmed;
+   // A citation pending in the composer belongs to this new task; consume it
+@@ -2362,6 +2366,44 @@ bool AgentService::StartBackgroundTask(const std::string& intent,
+     ask_url_.clear();
+     ask_link_.clear();
+   }
++  const bool busy = !pending_background_intent_.empty() ||
++                    (background_worker_ && background_worker_->IsRunning());
++  if (busy) {
++    // Native persistent queue (0.16.0): up to 3 waiting intents, saved to
++    // the profile so a panel reload / browser restart keeps them.
++    if (bg_queue_.size() >= 3) {
++      return fail("鍚庡彴闃熷垪宸叉弧锛堟渶澶?3 涓級锛岃绛夊綋鍓嶅悗鍙颁换鍔＄粨鏉熸垨鍏堟竻绌烘帓闃?);
++    }
++    base::DictValue entry;
++    entry.Set("intent", intent_value);
++    entry.Set("added_at", static_cast<double>(
++                              base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    bg_queue_.Append(std::move(entry));
++    SaveBackgroundQueue();
++    NotifyState();
++    if (queue_position) {
++      *queue_position = static_cast<int>(bg_queue_.size());
++    }
++    if (error_out) {
++      error_out->clear();
++    }
++    return true;
++  }
++  return StartBackgroundTaskNow(intent_value, error_out);
++}
++
++bool AgentService::StartBackgroundTaskNow(const std::string& intent_value,
++                                          std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!pending_background_intent_.empty() ||
++      (background_worker_ && background_worker_->IsRunning())) {
++    return fail("宸叉湁鍚庡彴浠诲姟鍦ㄨ繍琛岋細璇风瓑瀹冪粨鏉熸垨鍏堝彇娑堝畠锛堝悓涓€鏃堕棿鍙繍琛屼竴涓悗鍙颁换鍔★級");
++  }
+   BrowserWindowInterface* browser = GetTargetBrowserWindow();
+   if (!browser) {
+     browser = FindBrowserForSchedules();
+@@ -2409,6 +2451,138 @@ bool AgentService::StartBackgroundTask(const std::string& intent,
+   return true;
+ }
+ 
++bool AgentService::StartNextQueuedBackgroundTask() {
++  if (is_background_worker_ || bg_queue_.empty()) {
++    return false;
++  }
++  if (!pending_background_intent_.empty() ||
++      (background_worker_ && background_worker_->IsRunning())) {
++    return false;
++  }
++  const base::Value& front = *bg_queue_.begin();
++  if (!front.is_dict()) {
++    bg_queue_.erase(bg_queue_.begin());
++    SaveBackgroundQueue();
++    NotifyState();
++    return false;
++  }
++  const std::string intent = NoteDictString(front.GetDict(), "intent");
++  if (intent.empty()) {
++    bg_queue_.erase(bg_queue_.begin());
++    SaveBackgroundQueue();
++    NotifyState();
++    return false;
++  }
++  std::string error;
++  // Keep the entry until the tab has actually been created; a missing window
++  // (e.g. right after browser start-up) is retried by the timer.
++  if (!StartBackgroundTaskNow(intent, &error)) {
++    return false;
++  }
++  if (bg_queue_.size() > 0) {
++    bg_queue_.erase(bg_queue_.begin());
++  }
++  SaveBackgroundQueue();
++  NotifyState();
++  return true;
++}
++
++void AgentService::MaybeStartNextQueuedBackground() {
++  if (is_background_worker_ || bg_queue_.empty()) {
++    return;
++  }
++  if (!pending_background_intent_.empty() ||
++      (background_worker_ && background_worker_->IsRunning())) {
++    return;
++  }
++  if (StartNextQueuedBackgroundTask()) {
++    return;
++  }
++  // Usually no browser window exists yet during start-up; retry shortly.
++  bg_queue_retry_timer_.Start(
++      FROM_HERE, base::Seconds(1),
++      base::BindOnce(&AgentService::MaybeStartNextQueuedBackground,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::ClearBackgroundQueue() {
++  if (is_background_worker_ || bg_queue_.empty()) {
++    if (!is_background_worker_ && bg_queue_.size() == 0) {
++      SaveBackgroundQueue();
++    }
++    return;
++  }
++  bg_queue_.clear();
++  SaveBackgroundQueue();
++  NotifyState();
++}
++
++void AgentService::LoadBackgroundQueue() {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  SessionsFileRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&ReadSessionsFile,
++                     AgentBackgroundQueueFilePath(profile_path)),
++      base::BindOnce(&AgentService::OnBackgroundQueueLoaded,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnBackgroundQueueLoaded(std::string content) {
++  if (is_background_worker_ || content.empty()) {
++    return;
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(content, base::JSON_PARSE_RFC);
++  if (!parsed) {
++    return;
++  }
++  const base::ListValue* queue = parsed->FindList("queue");
++  if (!queue || queue->empty()) {
++    return;
++  }
++  for (const base::Value& value : *queue) {
++    if (!value.is_dict() || bg_queue_.size() >= 3) {
++      continue;
++    }
++    if (NoteDictString(value.GetDict(), "intent").empty()) {
++      continue;
++    }
++    bg_queue_.Append(value.Clone());
++  }
++  if (bg_queue_.empty()) {
++    return;
++  }
++  NotifyState();
++  MaybeStartNextQueuedBackground();
++}
++
++void AgentService::SaveBackgroundQueue() const {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  base::DictValue root;
++  root.Set("version", 1);
++  root.Set("queue", bg_queue_.Clone());
++  std::optional<std::string> json = base::WriteJson(root);
++  if (!json) {
++    return;
++  }
++  SessionsFileRunner()->PostTask(
++      FROM_HERE, base::BindOnce(&WriteSessionsFile,
++                                AgentBackgroundQueueFilePath(profile_path),
++                                *json));
++}
++
+ void AgentService::WaitForBackgroundTabLoad() {
+   if (is_background_worker_ || pending_background_intent_.empty()) {
+     return;
+@@ -2418,6 +2592,7 @@ void AgentService::WaitForBackgroundTabLoad() {
+     background_tab_.reset();
+     pending_background_intent_.clear();
+     NotifyState();
++    MaybeStartNextQueuedBackground();
+     return;
+   }
+   const GURL committed = tab->GetLastCommittedURL();
+@@ -2483,6 +2658,10 @@ void AgentService::OnBackgroundStateChanged(
+     CloseBackgroundTab();
+     // The worker stays alive (its agentd stays warm) for the next background
+     // task; its finished state keeps showing until then.
++    // Native queue (0.16.0): start the next queued intent, if any.
++    NotifyState();
++    MaybeStartNextQueuedBackground();
++    return;
+   }
+   NotifyState();
+ }
+@@ -2552,6 +2731,7 @@ void AgentService::CancelBackgroundTask() {
+     pending_background_intent_.clear();
+     CloseBackgroundTab();
+     NotifyState();
++    MaybeStartNextQueuedBackground();
+     return;
+   }
+   if (background_worker_ && background_worker_->IsRunning()) {
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 6976aed67d805..6f4ec528f9b71 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -175,12 +175,21 @@ class AgentService : public base::SupportsUserData::Data,
+ 
+   // Background task (0.11.0): runs `intent` in a NEW background tab owned by a
+   // private worker AgentService, concurrently with the foreground task, so the
+-  // foreground task's tab/session is never touched. The tab is opened at the
+-  // page the user is currently looking at (or the foreground target) and is
++  // foreground stays usable while the background task works. The worker has its
++  // own state machine, CDP session, agentd, LLM client and page HUD; its tab is
+   // closed when the background task ends; its outcome is ingested into the
+-  // archived sessions. Fails when a background task is already starting or
+-  // running. State is exposed as `background` in GetState().
+-  bool StartBackgroundTask(const std::string& intent, std::string* error_out);
++  // archived sessions. State is exposed as `background` in GetState().
++  // Native queue (0.16.0): when a background task is already starting/running,
++  // `intent` is queued server-side (max 3; persisted to
++  // <profile>/zsubera-agent-bgqueue.json and exposed as `background_queue`).
++  // `*queue_position` receives 0 when the task started immediately, or the
++  // 1-based queue slot when it was queued. Queued intents start automatically
++  // in order when the current background task ends (and, after a browser
++  // restart, as soon as a window is available).
++  bool StartBackgroundTask(const std::string& intent,
++                           std::string* error_out,
++                           int* queue_position = nullptr);
++  void ClearBackgroundQueue();
+   void CancelBackgroundTask();
+   void ResolveBackgroundConfirmation(bool approved);
+   void ResumeBackgroundTakeover();
+@@ -352,6 +361,16 @@ class AgentService : public base::SupportsUserData::Data,
+   std::string pending_background_url_;
+   int background_load_polls_ = 0;
+   std::string last_ingested_background_session_;
++  // Native persistent background queue (0.16.0): [{intent, added_at}], max 3.
++  bool StartBackgroundTaskNow(const std::string& intent_value,
++                              std::string* error_out);
++  bool StartNextQueuedBackgroundTask();
++  void MaybeStartNextQueuedBackground();
++  void LoadBackgroundQueue();
++  void OnBackgroundQueueLoaded(std::string content);
++  void SaveBackgroundQueue() const;
++  base::ListValue bg_queue_;
++  base::OneShotTimer bg_queue_retry_timer_;
+ 
+   raw_ptr<Profile> profile_;
+   std::unique_ptr<AgentCdpSession> cdp_;
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 41fd0c2651b77..aed0e9ea4600d 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -303,6 +303,10 @@ void AgentUIHandler::RegisterMessages() {
+       "startBackgroundTask",
+       base::BindRepeating(&AgentUIHandler::HandleStartBackgroundTask,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "clearBackgroundQueue",
++      base::BindRepeating(&AgentUIHandler::HandleClearBackgroundQueue,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "cancelBackgroundTask",
+       base::BindRepeating(&AgentUIHandler::HandleCancelBackgroundTask,
+@@ -862,10 +866,11 @@ void AgentUIHandler::HandleStartBackgroundTask(const base::ListValue& args) {
+   base::DictValue result;
+   std::string error;
+   bool ok = false;
++  int queue_position = 0;
+   if (!args.empty() && args[0].is_string()) {
+     Profile* profile = Profile::FromWebUI(web_ui());
+     ok = zsubera::AgentService::GetForProfile(profile)->StartBackgroundTask(
+-        args[0].GetString(), &error);
++        args[0].GetString(), &error, &queue_position);
+     if (ok) {
+       error.clear();
+     }
+@@ -874,9 +879,17 @@ void AgentUIHandler::HandleStartBackgroundTask(const base::ListValue& args) {
+   }
+   result.Set("ok", ok);
+   result.Set("error", error);
++  result.Set("queued", queue_position > 0);
++  result.Set("position", queue_position);
+   FireWebUIListener("background-result", result);
+ }
+ 
++void AgentUIHandler::HandleClearBackgroundQueue(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->ClearBackgroundQueue();
++}
++
+ void AgentUIHandler::HandleCancelBackgroundTask(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 41dff96a4a1db..a41ec250ddefb 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -106,6 +106,7 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleContinueInterruptedTask(const base::ListValue& args);
+   void HandleDismissInterruptedTask(const base::ListValue& args);
+   void HandleStartBackgroundTask(const base::ListValue& args);
++  void HandleClearBackgroundQueue(const base::ListValue& args);
+   void HandleCancelBackgroundTask(const base::ListValue& args);
+   void HandleResolveBackgroundConfirmation(const base::ListValue& args);
+   void HandleResumeBackgroundTakeover(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 7eafc3c1bb551..cb3f3e3b6ebf8 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.15.0";
++inline constexpr char kZsuberaVersion[] = "0.16.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index b22cae3b2be51..65b64b45a2b31 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -158,6 +158,7 @@ interface AgentState {
+   site_notes?: SiteNote[];
+   interrupted?: InterruptedTask|null;
+   background?: BackgroundState|null;
++  background_queue?: BackgroundQueueItem[]|null;
+   unattended?: boolean;
+   conclusion: string;
+   error: string;
+@@ -181,6 +182,11 @@ interface AgentState {
+   elapsed_ms?: number;
+ }
+ 
++interface BackgroundQueueItem {
++  intent: string;
++  added_at?: number;
++}
++
+ interface InterruptedTask {
+   task_id?: string;
+   intent: string;
+@@ -565,6 +571,9 @@ function main() {
+   // task reaches a terminal state.
+   const taskQueue: QueuedTask[] = [];
+   let queueWasRunning = false;
++// After clicking 銆屾竻绌烘帓闃熴€?the service confirms by pushing a state without
++// queued items; keep the confirmation message visible for that one render.
++let bgQueueClearedNotice = false;
+   // Quick-policy note on the confirmation card, tied to the pending id so it
+   // survives state refreshes triggered by saving the policy.
+   let confirmPolicyNote = '';
+@@ -798,11 +807,6 @@ function main() {
+   let bgCountdownTimer: number|null = null;
+   let bgCountdownDeadline = 0;
+   let bgCountdownPendingId = '';
+-  // Background task queue (0.14.0): intents waiting for the running background
+-  // task to finish (max 3, auto-started in order).
+-  const bgQueue: string[] = [];
+-  let bgQueueWasRunning = false;
+-
+   function stopBgCountdown() {
+     if (bgCountdownTimer !== null) {
+       window.clearInterval(bgCountdownTimer);
+@@ -819,48 +823,39 @@ function main() {
+   // the service as `background`. Runs concurrently with the foreground task;
+   // shows its own status, budget, live text, confirmation/takeover prompts,
+   // conclusion and a collapsed trace.
+-  function renderBgQueue() {
+-    if (bgQueue.length === 0) {
++  // Native persistent background queue (0.16.0): rendered from the service
++  // state (`background_queue`), so the queue is not panel memory 鈥?it survives
++  // a panel reload and a browser restart, and the service starts the next
++  // queued intent automatically when the running background task ends.
++  function renderBgQueue(queue: BackgroundQueueItem[]) {
++    if (!queue || queue.length === 0) {
+       bgQueueRowEl.hidden = true;
+       bgQueueEl.textContent = '';
+       return;
+     }
+     bgQueueRowEl.hidden = false;
+-    bgQueueEl.textContent = '鍚庡彴鎺掗槦锛? + bgQueue.length + '锛夛細' +
+-        bgQueue.map((q, i) => (i + 1) + '. ' + clipText(q, 26)).join('  ');
++    bgQueueEl.textContent = '鍚庡彴鎺掗槦锛? + queue.length + '锛夛細' +
++        queue.map((q, i) => (i + 1) + '. ' + clipText(q.intent || '', 26))
++            .join('  ');
+   }
+ 
+   function renderBackground(bg: BackgroundState|null|undefined,
++                             queue: BackgroundQueueItem[],
+                              allowQueue: boolean) {
+     const bgRunning = Boolean(bg && bg.running);
+-    // Background queue (0.14.0): when a running background task ends, start
+-    // the next queued intent automatically. Only evaluated from the live view
+-    // (never while looking at a read-only history entry).
+-    if (allowQueue) {
+-      if (bgQueueWasRunning && !bgRunning && bgQueue.length > 0) {
+-        const next = bgQueue.shift();
+-        renderBgQueue();
+-        if (next) {
+-          window.setTimeout(() => {
+-            chrome.send('startBackgroundTask', [next]);
+-          }, 700);
+-        }
+-      }
+-      bgQueueWasRunning = bgRunning;
+-    }
+     runBackgroundEl.disabled = false;
+     runBackgroundEl.title = bgRunning ?
+-        '鍚庡彴浠诲姟姝ｅ湪杩愯锛氱偣姝ゆ妸鏂颁换鍔″姞鍏ュ悗鍙伴槦鍒楋紙鏈€澶氭帓闃?3 涓紝褰撳墠鍚庡彴浠诲姟缁撴潫鍚庤嚜鍔ㄤ緷娆¤繍琛岋級' :
++        '鍚庡彴浠诲姟姝ｅ湪杩愯锛氱偣姝ゆ妸鏂颁换鍔″姞鍏ュ悗鍙伴槦鍒楋紙鏈€澶氭帓闃?3 涓紝褰撳墠鍚庡彴浠诲姟缁撴潫鍚庤嚜鍔ㄤ緷娆¤繍琛岋紱闃熷垪鐢辨祻瑙堝櫒淇濆瓨锛屽埛鏂伴〉闈㈡垨閲嶅惎鍚庝粛浼氱户缁級' :
+         BG_RUN_TITLE;
+     const hasBg = Boolean(bg) &&
+         Boolean(bg!.running || bg!.intent || bg!.conclusion || bg!.error);
+-    if (!hasBg && bgQueue.length === 0) {
++    if (!hasBg && queue.length === 0) {
+       backgroundCard.hidden = true;
+       bgQueueRowEl.hidden = true;
+       return;
+     }
+     backgroundCard.hidden = false;
+-    renderBgQueue();
++    renderBgQueue(allowQueue ? queue : []);
+     if (!bg) {
+       bgStatusEl.textContent = '鎺掗槦涓?;
+       bgStatusEl.classList.remove('error');
+@@ -1357,6 +1352,11 @@ function main() {
+     const liveRunning = Boolean(latestState && latestState.running);
+     renderInterrupted(state.interrupted, liveRunning, viewingHistory);
+     statusEl.textContent = state.status || (state.running ? '杩愯涓? : '绌洪棽');
++    if (bgQueueClearedNotice && !viewingHistory &&
++        !(state.background_queue && state.background_queue.length)) {
++      statusEl.textContent = '宸叉竻绌哄悗鍙版帓闃?;
++      bgQueueClearedNotice = false;
++    }
+     statusEl.classList.toggle('error', state.error !== '');
+     updateBudget(state);
+     if (!viewingHistory) {
+@@ -1447,6 +1447,7 @@ function main() {
+     renderPending(viewingHistory ? null : (state.pending || null));
+     renderTakeover(viewingHistory ? null : (state.pending_takeover || null));
+     renderBackground(viewingHistory ? null : (state.background || null),
++                     viewingHistory ? [] : (state.background_queue || []),
+                      !viewingHistory);
+     const canRememberConclusion = !viewingHistory && !state.running &&
+         Boolean(state.conclusion);
+@@ -2189,22 +2190,8 @@ function main() {
+       statusEl.textContent = '璇峰厛杈撳叆鍚庡彴浠诲姟鐨勬剰鍥?;
+       return;
+     }
+-    // Background task already running: queue the composed intent (0.14.0).
+-    if (latestState && latestState.background &&
+-        latestState.background.running) {
+-      if (bgQueue.length >= 3) {
+-        statusEl.textContent =
+-            '鍚庡彴闃熷垪宸叉弧锛堟渶澶?3 涓級锛岃绛夊綋鍓嶅悗鍙颁换鍔＄粨鏉熸垨鍏堟竻绌烘帓闃?;
+-        return;
+-      }
+-      bgQueue.push(intent);
+-      if (bgQueue.length === 1 && latestState.background) {
+-        lastComposedIntent = intent;
+-      }
+-      renderBgQueue();
+-      statusEl.textContent = `宸插姞鍏ュ悗鍙版帓闃燂紙绗?${bgQueue.length} 浣嶏級`;
+-      return;
+-    }
++    // The service decides (0.16.0): start now, or queue natively (max 3,
++    // persisted, auto-started in order) when a background task is active.
+     if (askContext) {
+       lastComposedIntent = intent;
+     }
+@@ -2213,16 +2200,26 @@ function main() {
+   });
+ 
+   bgQueueClearEl.addEventListener('click', () => {
+-    bgQueue.length = 0;
+-    renderBgQueue();
++    bgQueueClearedNotice = true;
++    chrome.send('clearBackgroundQueue');
+     statusEl.textContent = '宸叉竻绌哄悗鍙版帓闃?;
++    statusEl.classList.remove('error');
+   });
+ 
+   addWebUiListener('background-result',
+-                   (result: {ok: boolean, error?: string}) => {
+-                     if (!result.ok && result.error) {
+-                       statusEl.textContent = result.error;
+-                       statusEl.classList.add('error');
++                   (result: {ok: boolean, error?: string, queued?: boolean,
++                             position?: number}) => {
++                     if (!result.ok) {
++                       if (result.error) {
++                         statusEl.textContent = result.error;
++                         statusEl.classList.add('error');
++                       }
++                       return;
++                     }
++                     statusEl.classList.remove('error');
++                     if (result.queued) {
++                       statusEl.textContent =
++                           `宸插姞鍏ュ悗鍙版帓闃燂紙绗?${result.position || 1} 浣嶏級`;
+                      }
+                    });
+ 

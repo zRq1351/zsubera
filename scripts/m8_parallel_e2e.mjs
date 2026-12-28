@@ -11,7 +11,8 @@
 //   - independent cancel: cancelling the running background task marks it
 //     已取消 without touching the still-running foreground task, and closes the
 //     background tab; the foreground task then completes normally;
-//   - a second background task is rejected while one is already running;
+//   - a second background task is queued (native persistent queue, 0.16.0)
+//     while one is already running, and 清空排队 removes it again;
 //   - a background task that needs human confirmation surfaces its own card in
 //     the background panel; approving it lets the worker continue (cross-site
 //     click) and finish.
@@ -189,6 +190,8 @@ const READ = `(() => {
     bgConfirmSummary: txt('#bg-confirm-summary'),
     bgConfirmCountdown: txt('#bg-confirm-countdown'),
     bgCancelHidden: document.querySelector('#bg-cancel').hidden,
+    bgQueueHidden: document.querySelector('#bg-queue-row').hidden,
+    bgQueueText: txt('#bg-queue'),
     bgTraceCount: document.querySelectorAll('#bg-trace li').length,
     chips: Array.from(document.querySelectorAll('.session-chip')).map((c) =>
         ((c.querySelector('.chip-label') || {}).textContent || '').trim()),
@@ -304,9 +307,15 @@ async function main() {
     await clickBackground();
     let running = await waitUi(ac, (s) => !s.bgHidden && !s.bgCancelHidden && s.bgIntent.includes('后台慢任务'), 15000);
     const tabsWhileBg = await pageTabs();
-    // A second background task is rejected while one is running.
+    // Native persistent queue (0.16.0): a second background task is queued
+    // (not rejected) while one is running; clear it again so it cannot run
+    // after the cancellation below.
     await ac.ev(`(() => { chrome.send('startBackgroundTask', ['另一个后台任务']); return true; })()`);
-    const rejected = await waitUi(ac, (s) => s.status.includes('已有后台任务在运行'), 5000);
+    const queued = await waitUi(ac, (s) => s.status.includes('已加入后台排队（第 1 位）') &&
+        !s.bgQueueHidden && s.bgQueueText.includes('另一个后台任务'), 5000);
+    await ac.ev(`(() => { document.getElementById('bg-queue-clear').click(); return true; })()`);
+    const queueCleared = await waitUi(ac, (s) => s.bgQueueHidden &&
+        s.status.includes('已清空后台排队'), 5000);
     await ac.ev(`(() => { document.getElementById('bg-cancel').click(); return true; })()`);
     let cancelled = await waitUi(ac, (s) => !s.bgHidden && s.bgStatus === '已取消' && s.bgCancelHidden, 8000);
     const fgStillRunning = !cancelled.cancelHidden && !cancelled.conclusion.includes('前台任务二完成');
@@ -315,8 +324,11 @@ async function main() {
     check('background task opens its own tab (2 page tabs) while the foreground target stays put',
           running.bgCancelHidden === false && tabsWhileBg === 2,
           JSON.stringify({tabsWhileBg}));
-    check('a second background task is rejected while one is running',
-          rejected.status.includes('已有后台任务在运行'), rejected.status.slice(0, 40));
+    check('a second background task is queued while one is running, and 清空排队 removes it again',
+          queued.status.includes('已加入后台排队（第 1 位）') && !queued.bgQueueHidden &&
+          queued.bgQueueText.includes('另一个后台任务') &&
+          queueCleared.bgQueueHidden && queueCleared.status.includes('已清空后台排队'),
+          JSON.stringify({queued: queued.status.slice(0, 30), cleared: queueCleared.bgQueueHidden}));
     check('cancelling the background task leaves the foreground task running; its tab closes and foreground completes',
           cancelled.bgStatus === '已取消' && fgStillRunning && tabsAfterCancel === 1 &&
           end.conclusion.includes('前台任务二完成') &&

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.16.0 — 2026-12-29
+
+### 原生持久后台队列（服务端排队 + 跨刷新 / 重启自动接力）
+- **服务端队列**：`AgentService::StartBackgroundTask(intent, &error, int* queue_position = nullptr)` 在已有后台任务准备/运行中时不再拒绝，而是把意图加入服务端 `bg_queue_`（上限 3 个，第 4 个返回「后台队列已满（最多 3 个），请等当前后台任务结束或先清空排队」）；`*queue_position` 返回 0 表示立即启动、1..3 表示入队位次。队列每次变化写入 `<profile>/zsubera-agent-bgqueue.json`（`{version:1, queue:[{intent, added_at}]}`，线程池写入），并通过 `GetState().background_queue` 下发给面板。无痕/临时隔离会话与后台 worker 不读写该文件。立即启动逻辑抽为私有 `StartBackgroundTaskNow()`（原行为不变：新建后台标签页、从当前普通标签页 URL / 前台受控页 / about:blank 起步、加载完成后启动 worker），引用上下文仍在接受后台意图时消费。
+- **自动接力**：后台 worker 结束（完成/失败/取消；`OnBackgroundStateChanged` 完成会话并入并关闭后台标签页后）、取消尚在加载的后台标签页、后台标签页被销毁时调用 `MaybeStartNextQueuedBackground()`：空闲时取队首 `StartNextQueuedBackgroundTask()`（先确认成功创建后台标签页，再把队首出队并落盘；空意图出队跳过）。启动时 `LoadBackgroundQueue()` 读回持久化队列并出现在 `GetState()` 中，随后自动尝试起队首；若此刻还没有浏览器窗口，则以 1 秒重试定时器 `bg_queue_retry_timer_` 等窗口可用后再启动——不需要打开面板或任何用户操作。
+- **清空**：`ClearBackgroundQueue()`（WebUI `clearBackgroundQueue`）清空并落盘空队列，不影响正在准备/运行的后台任务。`background-result` 新增 `queued` 与 `position` 字段。
+- **面板**：后台排队改为从服务状态 `state.background_queue` 渲染（`renderBgQueue(queue)`），删除 0.14.0 的面板本地 `bgQueue` 数组与 `running true→false` 自动续跑逻辑；「后台运行」始终交给服务决定，入队结果提示「已加入后台排队（第 N 位）」；「清空排队」发送 `clearBackgroundQueue` 并在状态栏提示「已清空后台排队」（通过 `bgQueueClearedNotice` 跨一次状态刷新保留确认文案）。
+- **测试**：新增 `scripts/m8_bgqueue2_e2e.mjs`（**5/5 PASS**：排队写入 `Default/zsubera-agent-bgqueue.json` 为有序 [甲, 乙] 且 UI 显示「后台排队（2）」；新开 chrome://agent 标签页仍显示同一队列（证明不是面板内存）；运行中的慢后台任务 + 两条排队被强杀重启后，不打开面板即按序自动跑完甲→乙（被中断的运行中任务不会重跑）、队列文件清空；打开面板时两条结果都已并入历史 chips 且队列行隐藏；「清空排队」落盘空队列且被清空的丙在慢任务自然完成后也从未被模型调用）。`m8_bgqueue_e2e.mjs` 保持 **5/5 PASS**；`m8_parallel_e2e.mjs` 按新语义更新（运行中再开后台任务→入队并可「清空排队」）后 **7/7 PASS**。全量 **67 个 E2E 套件 / 483 处断言 PASS**（67/67 一次通过，含 `m1_e2e` 18950/18951 端口）；版本号升至 0.16.0 后 `m8_update_e2e` 复跑 PASS。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：在演示商城商品页发起后台任务「请读取当前页面的商品名称和价格，只回答名称和价格。」后立刻再提交「这个页面是做什么的？用一句话回答。」——状态提示「已加入后台排队（第 1 位）」，`Default/zsubera-agent-bgqueue.json` 持久化为该意图；第一个后台任务真实完成（结论「商品名称：星云 27Q / 价格：¥1,399」）后，排队的第二个任务由服务端自动启动并用真实模型完成（结论概括这是「示例商城 DEMO STORE」的商品详情页），队列文件清空为 `[]`，两条结果都并入历史 chips（`REAL 0.16.0 SMOKE: PASS`，3/3）。
+- **限制（如实说明）**：同一时间仍只运行 1 个后台任务；持久化只覆盖排队中的意图——浏览器崩溃/退出时正在运行的后台任务不会恢复（0.15.0 的未完成任务恢复只针对前台手动任务）；排队任务被取到时与手动「后台运行」一样按当时活动标签页 URL（或前台受控页、否则 about:blank）起步——真实冒烟中第二个任务即在 about:blank 起步后自行切换到同窗口的商城标签页完成；无痕/隔离会话不读写队列文件；此前记录的下载列表交叉记录、站点记忆注入时机等限制保持不变。
+- Chromium 补丁新增 `chromium-patches/0016-zsubera-0.16.0.patch`（6 个文件，+273 / -63，相对 0.15.0 提交 `b0beb9b7ce317` 的增量；`chromium/src` 提交 `99060c6d02565`）。
+
 ## 0.15.0 — 2026-12-29
 
 ### 崩溃 / 退出恢复：中断后可继续上次任务
