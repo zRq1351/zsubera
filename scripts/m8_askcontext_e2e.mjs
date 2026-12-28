@@ -189,6 +189,9 @@ async function main() {
   const chrome = spawn(CHROME, [
     `--user-data-dir=${userDataDir}`, '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-sync',
+    // Keep the page visible/scriptable even when the test window is occluded
+    // by other desktop windows (Windows native occlusion detection).
+    '--disable-features=CalculateNativeWinOcclusion',
     `--remote-debugging-port=${DEBUG_PORT}`, PAGE_URL,
   ], {
     env: {

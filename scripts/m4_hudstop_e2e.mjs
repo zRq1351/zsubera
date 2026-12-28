@@ -375,6 +375,14 @@ async function main() {
                           w: running.stopWidth, h: running.stopHeight,
                           aria: running.stopAria}));
 
+    // Make sure the first model request has actually been dispatched (under
+    // load the HUD appears before agentd session + request are in flight):
+    // the baseline must include it, otherwise an already-sent request arriving
+    // right after the stop click is miscounted as "a request after stop".
+    for (let i = 0; i < 150 && calls.length < 1; i++) {
+      await sleep(60);
+    }
+    await sleep(200);
     const callsBeforeStop = calls.length;
 
     // Click the stop button from inside the page (as a user would).

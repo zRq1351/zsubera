@@ -1,0 +1,573 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 029ff643d673d..32802876eee5c 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1495,6 +1495,113 @@ void AgentService::RemoveSiteNote(const std::string& id) {
+   NotifyState();
+ }
+ 
++bool AgentService::UpdateSiteNote(const std::string& id,
++                                  const std::string& note,
++                                  std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不保存站点记忆");
++  }
++  const std::string trimmed(
++      base::TrimWhitespaceASCII(note, base::TRIM_ALL));
++  if (trimmed.empty()) {
++    return fail("站点记忆内容不能为空");
++  }
++  if (trimmed.size() > 300) {
++    return fail("站点记忆过长（最多 300 字节，约 100 个汉字）");
++  }
++  base::DictValue* target = nullptr;
++  for (base::Value& value : site_notes_) {
++    if (value.is_dict() && NoteDictString(value.GetDict(), "id") == id) {
++      target = &value.GetDict();
++      break;
++    }
++  }
++  if (!target) {
++    return fail("找不到这条站点记忆（可能已被删除）");
++  }
++  const std::string origin = NoteDictString(*target, "origin");
++  for (const base::Value& value : site_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& dict = value.GetDict();
++    if (NoteDictString(dict, "id") == id) {
++      continue;
++    }
++    if (NoteDictString(dict, "origin") == origin &&
++        NoteDictString(dict, "note") == trimmed) {
++      return fail("该站点已有相同的站点记忆");
++    }
++  }
++  if (NoteDictString(*target, "note") == trimmed) {
++    if (error_out) {
++      error_out->clear();
++    }
++    return true;
++  }
++  target->Set("note", trimmed);
++  SaveSiteNotes();
++  NotifyState();
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
++bool AgentService::RememberConclusionForTarget(std::string* error_out,
++                                               std::string* origin_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (is_background_worker_) {
++    return fail("后台任务组件不能保存站点记忆");
++  }
++  if (running_) {
++    return fail("任务运行中：请等任务结束后再把结论记到站点记忆");
++  }
++  if (profile_ && profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不保存站点记忆");
++  }
++  if (isolated_) {
++    return fail("临时隔离会话不保存站点记忆");
++  }
++  // Whitespace-collapsed summary so the note stays readable and fits 300 B.
++  const std::string summary =
++      ClipUtf8(CollapseWhitespace(conclusion_), 280);
++  if (summary.empty()) {
++    return fail("当前没有可保存的任务结论");
++  }
++  content::WebContents* target = target_contents_.get();
++  if (!target || target->IsBeingDestroyed()) {
++    return fail("当前没有可关联的 http/https 页面：请先在普通网页上完成任务");
++  }
++  const std::string origin =
++      SiteOriginForUrl(target->GetLastCommittedURL());
++  if (origin.empty()) {
++    return fail("当前受控页面不是 http/https 普通网页，无法关联站点记忆");
++  }
++  std::string error;
++  if (!AddSiteNote(origin, summary, &error)) {
++    return fail(error);
++  }
++  if (origin_out) {
++    *origin_out = origin;
++  }
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
+ void AgentService::SaveSiteNotes() const {
+   if (!profile_ || profile_->IsOffTheRecord()) {
+     return;
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 2eb209a748891..d060610580ffa 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -151,6 +151,17 @@ class AgentService : public base::SupportsUserData::Data,
+                    const std::string& note,
+                    std::string* error_out);
+   void RemoveSiteNote(const std::string& id);
++  // Edits an existing note's text (origin unchanged; same validation/limits
++  // as AddSiteNote; a duplicate text in the same origin is rejected).
++  bool UpdateSiteNote(const std::string& id,
++                      const std::string& note,
++                      std::string* error_out);
++  // One-click 「把结论记到当前站点」 (0.14.0): saves a whitespace-collapsed
++  // summary (max 280 bytes) of the last finished task's conclusion as a site
++  // note for the controlled page's origin. Fails while a task runs, for
++  // isolated/OTR sessions, or when there is no conclusion / no http(s) page.
++  bool RememberConclusionForTarget(std::string* error_out,
++                                   std::string* origin_out);
+ 
+   // Background task (0.11.0): runs `intent` in a NEW background tab owned by a
+   // private worker AgentService, concurrently with the foreground task, so the
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index d7d6ea7776a89..ceab4948de3e4 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -283,6 +283,14 @@ void AgentUIHandler::RegisterMessages() {
+       "removeSiteNote",
+       base::BindRepeating(&AgentUIHandler::HandleRemoveSiteNote,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "updateSiteNote",
++      base::BindRepeating(&AgentUIHandler::HandleUpdateSiteNote,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "rememberConclusion",
++      base::BindRepeating(&AgentUIHandler::HandleRememberConclusion,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "startBackgroundTask",
+       base::BindRepeating(&AgentUIHandler::HandleStartBackgroundTask,
+@@ -749,6 +757,43 @@ void AgentUIHandler::HandleRemoveSiteNote(const base::ListValue& args) {
+       args[0].GetString());
+ }
+ 
++void AgentUIHandler::HandleUpdateSiteNote(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (args.size() >= 2 && args[0].is_string() && args[1].is_string()) {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->UpdateSiteNote(
++        args[0].GetString(), args[1].GetString(), &error);
++    if (ok) {
++      error.clear();
++    }
++  } else {
++    error = "无效的站点记忆参数";
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("site-note-result", result);
++}
++
++void AgentUIHandler::HandleRememberConclusion(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  std::string origin;
++  Profile* profile = Profile::FromWebUI(web_ui());
++  const bool ok = zsubera::AgentService::GetForProfile(profile)
++                      ->RememberConclusionForTarget(&error, &origin);
++  if (ok) {
++    error.clear();
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  result.Set("origin", origin);
++  FireWebUIListener("site-note-result", result);
++}
++
+ void AgentUIHandler::HandleStartBackgroundTask(const base::ListValue& args) {
+   AllowJavascript();
+   base::DictValue result;
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index f3609195e4899..2fb97a676cb5b 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -101,6 +101,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleAddTemplate(const base::ListValue& args);
+   void HandleRemoveTemplate(const base::ListValue& args);
+   void HandleRemoveSiteNote(const base::ListValue& args);
++  void HandleUpdateSiteNote(const base::ListValue& args);
++  void HandleRememberConclusion(const base::ListValue& args);
+   void HandleStartBackgroundTask(const base::ListValue& args);
+   void HandleCancelBackgroundTask(const base::ListValue& args);
+   void HandleResolveBackgroundConfirmation(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index b8363d52dc338..fe0c51385655e 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.13.0";
++inline constexpr char kZsuberaVersion[] = "0.14.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index e7d4e59767fac..0bcbf7d0d6e76 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -124,7 +124,16 @@
+ 
+       <div id="site-notes-row" class="template-row">
+         <span class="muted">站点记忆：</span>
++        <select id="site-notes-filter" hidden title="按站点筛选站点记忆"></select>
+         <div id="site-notes-list" class="template-list" aria-live="polite"></div>
++        <span id="site-note-status" class="muted" aria-live="polite"></span>
++      </div>
++      <div id="site-note-editor" class="template-row" hidden>
++        <span class="muted">编辑站点记忆：</span>
++        <input id="site-note-edit-input" type="text" maxlength="120" autocomplete="off"
++            placeholder="修改这条站点偏好（最长约 100 个汉字）">
++        <button id="site-note-save" type="button" class="primary">保存</button>
++        <button id="site-note-cancel" type="button">取消</button>
+       </div>
+ 
+       <div id="budget-row" hidden>
+@@ -161,6 +170,10 @@
+         </div>
+         <p id="bg-intent" class="muted"></p>
+         <p id="bg-budget" class="muted"></p>
++        <div id="bg-queue-row" class="row wrap" hidden>
++          <span id="bg-queue" class="muted"></span>
++          <button id="bg-queue-clear" type="button" title="清空所有等待运行的后台任务">清空排队</button>
++        </div>
+         <div id="bg-stream-row" class="bg-stream" hidden>
+           <span class="stream-dot" aria-hidden="true"></span>
+           <span id="bg-stream-text"></span>
+@@ -243,6 +256,12 @@
+         <div id="conclusion" class="markdown"></div>
+       </section>
+ 
++      <div id="remember-conclusion-row" class="row wrap" hidden>
++        <button id="remember-conclusion" type="button"
++            title="把本次任务的结论（摘要，最多约 280 字节）保存为当前网页所在站点的「站点记忆」；以后在该网站发起的任务会自动带入，可在上方「站点记忆」中编辑或删除">把结论记到当前站点</button>
++        <span class="muted">保存后出现在上方「站点记忆」，仅对同一网站生效</span>
++      </div>
++
+       <section id="downloads-card" hidden>
+         <h2>本次下载</h2>
+         <ul id="downloads" class="downloads-list"></ul>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 6790a2de83fce..1221d43febb75 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -380,6 +380,24 @@ function main() {
+   const templateStatusEl =
+       getRequiredElement<HTMLSpanElement>('template-status');
+   const siteNotesListEl = getRequiredElement<HTMLElement>('site-notes-list');
++  const siteNotesFilterEl =
++      getRequiredElement<HTMLSelectElement>('site-notes-filter');
++  const siteNoteStatusEl =
++      getRequiredElement<HTMLSpanElement>('site-note-status');
++  const siteNoteEditorEl = getRequiredElement<HTMLElement>('site-note-editor');
++  const siteNoteEditInputEl =
++      getRequiredElement<HTMLInputElement>('site-note-edit-input');
++  const siteNoteSaveEl = getRequiredElement<HTMLButtonElement>('site-note-save');
++  const siteNoteCancelEl =
++      getRequiredElement<HTMLButtonElement>('site-note-cancel');
++  const rememberConclusionRowEl =
++      getRequiredElement<HTMLElement>('remember-conclusion-row');
++  const rememberConclusionEl =
++      getRequiredElement<HTMLButtonElement>('remember-conclusion');
++  const bgQueueRowEl = getRequiredElement<HTMLElement>('bg-queue-row');
++  const bgQueueEl = getRequiredElement<HTMLSpanElement>('bg-queue');
++  const bgQueueClearEl =
++      getRequiredElement<HTMLButtonElement>('bg-queue-clear');
+   const runBackgroundEl =
+       getRequiredElement<HTMLButtonElement>('run-background');
+   const backgroundCard = getRequiredElement<HTMLElement>('background-card');
+@@ -762,6 +780,10 @@ function main() {
+   let bgCountdownTimer: number|null = null;
+   let bgCountdownDeadline = 0;
+   let bgCountdownPendingId = '';
++  // Background task queue (0.14.0): intents waiting for the running background
++  // task to finish (max 3, auto-started in order).
++  const bgQueue: string[] = [];
++  let bgQueueWasRunning = false;
+ 
+   function stopBgCountdown() {
+     if (bgCountdownTimer !== null) {
+@@ -779,17 +801,62 @@ function main() {
+   // the service as `background`. Runs concurrently with the foreground task;
+   // shows its own status, budget, live text, confirmation/takeover prompts,
+   // conclusion and a collapsed trace.
+-  function renderBackground(bg: BackgroundState|null|undefined) {
++  function renderBgQueue() {
++    if (bgQueue.length === 0) {
++      bgQueueRowEl.hidden = true;
++      bgQueueEl.textContent = '';
++      return;
++    }
++    bgQueueRowEl.hidden = false;
++    bgQueueEl.textContent = '后台排队（' + bgQueue.length + '）：' +
++        bgQueue.map((q, i) => (i + 1) + '. ' + clipText(q, 26)).join('  ');
++  }
++
++  function renderBackground(bg: BackgroundState|null|undefined,
++                             allowQueue: boolean) {
+     const bgRunning = Boolean(bg && bg.running);
+-    runBackgroundEl.disabled = bgRunning;
++    // Background queue (0.14.0): when a running background task ends, start
++    // the next queued intent automatically. Only evaluated from the live view
++    // (never while looking at a read-only history entry).
++    if (allowQueue) {
++      if (bgQueueWasRunning && !bgRunning && bgQueue.length > 0) {
++        const next = bgQueue.shift();
++        renderBgQueue();
++        if (next) {
++          window.setTimeout(() => {
++            chrome.send('startBackgroundTask', [next]);
++          }, 700);
++        }
++      }
++      bgQueueWasRunning = bgRunning;
++    }
++    runBackgroundEl.disabled = false;
+     runBackgroundEl.title = bgRunning ?
+-        '后台任务正在运行：请等它结束或先取消它（同一时间只运行一个后台任务）' :
++        '后台任务正在运行：点此把新任务加入后台队列（最多排队 3 个，当前后台任务结束后自动依次运行）' :
+         BG_RUN_TITLE;
+-    if (!bg || (!bg.running && !bg.intent && !bg.conclusion && !bg.error)) {
++    const hasBg = Boolean(bg) &&
++        Boolean(bg!.running || bg!.intent || bg!.conclusion || bg!.error);
++    if (!hasBg && bgQueue.length === 0) {
+       backgroundCard.hidden = true;
++      bgQueueRowEl.hidden = true;
+       return;
+     }
+     backgroundCard.hidden = false;
++    renderBgQueue();
++    if (!bg) {
++      bgStatusEl.textContent = '排队中';
++      bgStatusEl.classList.remove('error');
++      bgIntentEl.textContent = '';
++      bgBudgetEl.textContent = '';
++      bgCancelEl.hidden = true;
++      bgConfirmEl.hidden = true;
++      stopBgCountdown();
++      bgTakeoverEl.hidden = true;
++      bgConclusionCardEl.hidden = true;
++      bgStreamRowEl.hidden = true;
++      bgTraceDetailsEl.hidden = true;
++      return;
++    }
+     bgStatusEl.textContent = bg.status || (bg.running ? '运行中' : '空闲');
+     bgStatusEl.classList.toggle('error', Boolean(bg.error));
+     bgIntentEl.textContent = '意图：' + (bg.intent || '');
+@@ -1327,7 +1394,12 @@ function main() {
+     }
+     renderPending(viewingHistory ? null : (state.pending || null));
+     renderTakeover(viewingHistory ? null : (state.pending_takeover || null));
+-    renderBackground(viewingHistory ? null : (state.background || null));
++    renderBackground(viewingHistory ? null : (state.background || null),
++                     !viewingHistory);
++    const canRememberConclusion = !viewingHistory && !state.running &&
++        Boolean(state.conclusion);
++    rememberConclusionRowEl.hidden = !canRememberConclusion;
++    rememberConclusionEl.disabled = !canRememberConclusion;
+     renderPlan(viewingHistory ? null : (state.pending_plan || null));
+     renderActivePlan(state.active_plan, state.active_plan_items,
+                      viewingHistory || !state.running);
+@@ -1802,14 +1874,64 @@ function main() {
+   // ---- Site memory notes (0.13.0) ------------------------------------------
+ 
+   let lastSiteNotesKey = '';
++  let editingSiteNoteId = '';
++  let siteNotesFilterValue = 'all';
++
++  function openSiteNoteEditor(n: SiteNote) {
++    editingSiteNoteId = n.id;
++    siteNoteEditorEl.hidden = false;
++    siteNoteEditInputEl.value = n.note;
++    siteNoteEditInputEl.focus();
++    siteNoteStatusEl.textContent = '';
++  }
++
++  function closeSiteNoteEditor() {
++    editingSiteNoteId = '';
++    siteNoteEditorEl.hidden = true;
++    siteNoteEditInputEl.value = '';
++  }
+ 
+   function renderSiteNotes(state: AgentState) {
+     const notes = state.site_notes || [];
+-    const key = JSON.stringify(notes);
++    const origins: string[] = [];
++    for (const n of notes) {
++      if (!origins.includes(n.origin)) {
++        origins.push(n.origin);
++      }
++    }
++    if (siteNotesFilterValue !== 'all' &&
++        !origins.includes(siteNotesFilterValue)) {
++      siteNotesFilterValue = 'all';
++    }
++    const key = JSON.stringify([notes, siteNotesFilterValue]);
+     if (key === lastSiteNotesKey) {
+       return;
+     }
+     lastSiteNotesKey = key;
++    if (editingSiteNoteId && !notes.some((n) => n.id === editingSiteNoteId)) {
++      closeSiteNoteEditor();
++    }
++    if (origins.length > 1) {
++      siteNotesFilterEl.hidden = false;
++      siteNotesFilterEl.replaceChildren();
++      const addOption = (value: string, label: string) => {
++        const opt = document.createElement('option');
++        opt.value = value;
++        opt.textContent = label;
++        siteNotesFilterEl.appendChild(opt);
++      };
++      addOption('all', `全部站点（${notes.length}）`);
++      for (const origin of origins) {
++        const count = notes.filter((n) => n.origin === origin).length;
++        addOption(origin, `${origin}（${count}）`);
++      }
++      siteNotesFilterEl.value = siteNotesFilterValue;
++    } else {
++      siteNotesFilterEl.hidden = true;
++      siteNotesFilterEl.replaceChildren();
++    }
++    const visible = siteNotesFilterValue === 'all' ?
++        notes : notes.filter((n) => n.origin === siteNotesFilterValue);
+     siteNotesListEl.replaceChildren();
+     if (notes.length === 0) {
+       const empty = document.createElement('span');
+@@ -1819,14 +1941,18 @@ function main() {
+       siteNotesListEl.appendChild(empty);
+       return;
+     }
+-    for (const n of notes) {
++    for (const n of visible) {
+       const wrap = document.createElement('span');
+       wrap.className = 'template-item';
+-      const chip = document.createElement('span');
++      const chip = document.createElement('button');
++      chip.type = 'button';
+       chip.className = 'template-chip site-note-chip';
+       const label = `${n.origin} · ${n.note}`;
+       chip.textContent = label.length > 28 ? label.slice(0, 28) + '…' : label;
+-      chip.title = `${n.origin}\n${n.note}`;
++      chip.title = `${n.origin}\n${n.note}\n（点击编辑）`;
++      chip.addEventListener('click', () => {
++        openSiteNoteEditor(n);
++      });
+       const del = document.createElement('button');
+       del.type = 'button';
+       del.className = 'template-del site-note-del';
+@@ -1842,6 +1968,53 @@ function main() {
+     }
+   }
+ 
++  siteNoteSaveEl.addEventListener('click', () => {
++    if (!editingSiteNoteId) {
++      return;
++    }
++    const text = siteNoteEditInputEl.value.trim();
++    if (!text) {
++      siteNoteStatusEl.textContent = '站点记忆内容不能为空';
++      return;
++    }
++    siteNoteStatusEl.textContent = '正在保存…';
++    chrome.send('updateSiteNote', [editingSiteNoteId, text]);
++  });
++
++  siteNoteCancelEl.addEventListener('click', () => {
++    closeSiteNoteEditor();
++    siteNoteStatusEl.textContent = '';
++  });
++
++  siteNotesFilterEl.addEventListener('change', () => {
++    siteNotesFilterValue = siteNotesFilterEl.value || 'all';
++    lastSiteNotesKey = '';
++    if (latestState) {
++      renderSiteNotes(latestState);
++    }
++  });
++
++  rememberConclusionEl.addEventListener('click', () => {
++    siteNoteStatusEl.textContent = '正在把结论保存到站点记忆…';
++    chrome.send('rememberConclusion');
++  });
++
++  addWebUiListener('site-note-result',
++                   (result: {ok: boolean, error?: string, origin?: string}) => {
++                     if (result.ok) {
++                       if (result.origin) {
++                         siteNoteStatusEl.textContent =
++                             '已把结论记到 ' + result.origin + ' 的站点记忆';
++                       } else {
++                         closeSiteNoteEditor();
++                         siteNoteStatusEl.textContent = '站点记忆已保存';
++                       }
++                     } else {
++                       siteNoteStatusEl.textContent =
++                           result.error || '保存站点记忆失败';
++                     }
++                   });
++
+   templateSaveEl.addEventListener('click', () => {
+     const raw = intentEl.value.trim();
+     if (!raw) {
+@@ -1941,6 +2114,22 @@ function main() {
+       statusEl.textContent = '请先输入后台任务的意图';
+       return;
+     }
++    // Background task already running: queue the composed intent (0.14.0).
++    if (latestState && latestState.background &&
++        latestState.background.running) {
++      if (bgQueue.length >= 3) {
++        statusEl.textContent =
++            '后台队列已满（最多 3 个），请等当前后台任务结束或先清空排队';
++        return;
++      }
++      bgQueue.push(intent);
++      if (bgQueue.length === 1 && latestState.background) {
++        lastComposedIntent = intent;
++      }
++      renderBgQueue();
++      statusEl.textContent = `已加入后台排队（第 ${bgQueue.length} 位）`;
++      return;
++    }
+     if (askContext) {
+       lastComposedIntent = intent;
+     }
+@@ -1948,6 +2137,12 @@ function main() {
+     chrome.send('startBackgroundTask', [intent]);
+   });
+ 
++  bgQueueClearEl.addEventListener('click', () => {
++    bgQueue.length = 0;
++    renderBgQueue();
++    statusEl.textContent = '已清空后台排队';
++  });
++
+   addWebUiListener('background-result',
+                    (result: {ok: boolean, error?: string}) => {
+                      if (!result.ok && result.error) {

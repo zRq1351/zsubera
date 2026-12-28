@@ -147,6 +147,9 @@ public class ZW {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   public static bool Focus(uint target) {
     IntPtr found = IntPtr.Zero;
@@ -160,8 +163,14 @@ public class ZW {
     }, IntPtr.Zero);
     if (found == IntPtr.Zero) return false;
     ShowWindow(found, 9);
+    // Tap Alt to unlock SetForegroundWindow for a background process, then
+    // switch to the window and verify it really became the foreground window.
+    keybd_event(0x12, 0, 0, UIntPtr.Zero);
+    keybd_event(0x12, 0, 2, UIntPtr.Zero);
+    SwitchToThisWindow(found, true);
     SetForegroundWindow(found);
-    return true;
+    System.Threading.Thread.Sleep(150);
+    return GetForegroundWindow() == found;
   }
 }
 "@
@@ -172,7 +181,23 @@ Add-Type -AssemblyName System.Windows.Forms
 ${keys.map((k) => `[System.Windows.Forms.SendKeys]::SendWait("${k}")
 Start-Sleep -Milliseconds 300`).join('\n')}
 `;
-  const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], {encoding: 'utf8'});
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps],
+                      {encoding: 'utf8', windowsHide: true});
+  return (r.stdout || '') + (r.stderr || '');
+}
+
+// Sends real keyboard input to the current foreground window (the open native
+// context menu) without touching focus: the PowerShell process runs hidden so
+// it neither flashes a console window nor steals the foreground.
+function sendKeysToForeground(keys) {
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+${keys.map((k) => `[System.Windows.Forms.SendKeys]::SendWait("${k}")
+Start-Sleep -Milliseconds 300`).join('\n')}
+`;
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden',
+                                         '-Command', ps],
+                      {encoding: 'utf8', windowsHide: true});
   return (r.stdout || '') + (r.stderr || '');
 }
 
@@ -215,6 +240,9 @@ async function main() {
   const chrome = spawn(CHROME, [
     `--user-data-dir=${userDataDir}`, '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-sync',
+    // Keep the page visible/scriptable even when the test window is occluded
+    // by other desktop windows (Windows native occlusion detection).
+    '--disable-features=CalculateNativeWinOcclusion',
     `--remote-debugging-port=${DEBUG_PORT}`, PAGE_URL,
   ], {
     env: {
@@ -262,18 +290,35 @@ async function main() {
     //    through real keyboard input (Down, Enter).
     await fetch(`${D}/json/activate/${pageTarget.id}`);
     await sleep(300);
-    const focusOut = driveNativeMenu(chrome.pid, []);
-    log('focus helper:', focusOut.trim().replace(/\r?\n/g, ' | '));
     const rect = await pc.ev(`(() => {
       const r = document.querySelector('#lnk').getBoundingClientRect();
       return {x: r.left + r.width / 2, y: r.top + r.height / 2, url: document.querySelector('#lnk').href};
     })()`);
-    await pc.send('Input.dispatchMouseEvent', {type: 'mousePressed', x: rect.x, y: rect.y, button: 'right', buttons: 2, clickCount: 1});
-    await pc.send('Input.dispatchMouseEvent', {type: 'mouseReleased', x: rect.x, y: rect.y, button: 'right', buttons: 0, clickCount: 1});
-    await sleep(700);
-    const menuOut = driveNativeMenu(chrome.pid, ['{DOWN}', '{ENTER}']);
-    log('menu keys helper:', menuOut.trim().replace(/\r?\n/g, ' | '));
-    let snap = await waitUi(ac, (s) => s.askVisible && s.askBadge === '引用链接', 10000);
+    // The native menu needs the Chrome window in the foreground and real
+    // keyboard input; under a busy desktop the first attempt can miss (e.g.
+    // another window stole focus), so retry a few times.
+    let snap = null;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const focusOut = driveNativeMenu(chrome.pid, []);
+      log(`focus helper (attempt ${attempt}):`,
+          focusOut.trim().replace(/\r?\n/g, ' | '));
+      await sleep(250);
+      await pc.send('Input.dispatchMouseEvent', {type: 'mousePressed', x: rect.x, y: rect.y, button: 'right', buttons: 2, clickCount: 1});
+      await pc.send('Input.dispatchMouseEvent', {type: 'mouseReleased', x: rect.x, y: rect.y, button: 'right', buttons: 0, clickCount: 1});
+      await sleep(700);
+      const menuOut = sendKeysToForeground(['{DOWN}', '{ENTER}']);
+      log('menu keys helper:', menuOut.trim().replace(/\r?\n/g, ' | '));
+      snap = await waitUi(ac, (s) => s.askVisible && s.askBadge === '引用链接', 2500);
+      if (snap && snap.askVisible && snap.askBadge === '引用链接') {
+        break;
+      }
+      // Dismiss any leftover menu and try again.
+      sendKeysToForeground(['{ESC}']);
+      await sleep(300);
+    }
+    if (!snap || !snap.askVisible || snap.askBadge !== '引用链接') {
+      snap = await waitUi(ac, (s) => s.askVisible && s.askBadge === '引用链接', 2000);
+    }
     check('context menu 「问 Zsubera：引用此链接…」 opens a link citation chip (badge/source/link/prompts)',
           snap.askVisible && snap.askBadge === '引用链接' &&
           snap.askSource.includes('链接引用页') && snap.askText.includes(LINK_URL) &&
