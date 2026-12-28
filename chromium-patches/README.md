@@ -1,7 +1,7 @@
-# Zsubera Chromium 薄 fork 补丁集（0.4.0 / 0.4.1 / 0.5.1 / 0.5.5 / 0.6.0 / 0.6.1 / 0.7.0）
+# Zsubera Chromium 薄 fork 补丁集（0.4.0 / 0.4.1 / 0.5.1 / 0.5.5 / 0.6.0 / 0.6.1 / 0.7.0 / 0.8.0）
 
 本目录保存 Zsubera 相对 Chromium 上游的全部源码改动，便于重建与升级上游时 rebase。
-`chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录七份补丁为准；
+`chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录八份补丁为准；
 本地 `chromium/src` 仓库另有对应分支 `zsubera-0.4.0` 与 `zsubera-0.5.1` 可供 `git format-patch` / `git cherry-pick`。
 
 ## 基线
@@ -25,6 +25,7 @@
 | `0005-zsubera-0.6.0.patch` | 5 个文件，+383 / -31 | 0.6.0 增量：结构化提取工具 extract_table/extract_links（schema、提示词、只读授权、提示注入扫描）、hover 先 Page.bringToFront + 180ms 再 mouseMoved、版本常量 0.6.0（相对 `06f513ba3cd70`） |
 | `0006-zsubera-0.6.1.patch` | 3 个文件，+164 / -76 | 0.6.1 增量：hover 等待菜单过渡、click 激活后重新解析目标坐标并拒绝盲点隐藏目标、`__zsResolve` 多匹配优先可见节点、instant 滚动、版本常量 0.6.1（相对 `a800e5d5442f2`） |
 | `0007-zsubera-0.7.0.patch` | 9 个文件，+505 / -6 | 0.7.0 增量：网页右键菜单「问 Zsubera：基于所选文字… / 让 Zsubera 处理此页面…」（`render_view_context_menu.cc`，本地命令 ID 48810）、`AgentService::SetAskContext/ClearAskContext` 与 `GetState().ask{seq,selection,title,url}`、`AskAgentWithContext`、WebUI 消息 `askCurrentPage/clearAskContext`、面板引用卡片（徽标/来源/引文/快捷指令/移除）与意图组装（明确标注引文为不可信网页数据）、版本常量 0.7.0（相对 `d08a72ed1a7fc`） |
+| `0008-zsubera-0.8.0.patch` | 9 个文件，+1418 / -7 | 0.8.0 增量：浏览器进程内调度器（`AgentService` 每秒 tick，随首个常规窗口创建而常驻，不依赖 chrome://agent 标签页）——定时任务（后台标签页等页面提交并加载完成后运行完整 Agent 任务、结束后自动关闭标签页；无人值守时需人工确认的写操作经 agentd 自动拒绝，需要人工接管时直接中止并记录）与页面盯梢（无模型调用的页面内容哈希/关键词检测，满足条件写入提醒），持久化到 `<profile>/zsubera-agent-schedules.json`，`GetState()` 暴露 `schedules/alerts/unattended`，WebUI 消息 `addSchedule/removeSchedule/toggleSchedule/runScheduleNow/clearAlerts` 与 `schedule-result`；面板新增「定时 / 盯梢」标签页（表单、卡片列表、提醒列表）；版本常量 0.8.0（相对 `f07680ea06af8`） |
 
 `0002-zsubera-product.patch` 包含：
 
@@ -51,7 +52,7 @@
 cd D:\workspace\zsubera\chromium\src
 git checkout 1d756d086f0e1
 
-# 2) 按序应用全部补丁（含二进制图标；0003 依赖 0002，0004–0007 依次叠加）
+# 2) 按序应用全部补丁（含二进制图标；0003 依赖 0002，0004–0008 依次叠加）
 git apply --binary ..\..\chromium-patches\0001-toolchain-env.patch
 git apply --binary ..\..\chromium-patches\0002-zsubera-product.patch
 git apply --binary ..\..\chromium-patches\0003-zsubera-0.5.1.patch
@@ -59,6 +60,7 @@ git apply --binary ..\..\chromium-patches\0004-zsubera-0.5.5.patch
 git apply --binary ..\..\chromium-patches\0005-zsubera-0.6.0.patch
 git apply --binary ..\..\chromium-patches\0006-zsubera-0.6.1.patch
 git apply --binary ..\..\chromium-patches\0007-zsubera-0.7.0.patch
+git apply --binary ..\..\chromium-patches\0008-zsubera-0.8.0.patch
 
 # 3) 行尾修复（不产生 git diff，但每次重新 checkout 后需确认）
 #    系统 core.autocrlf=true 会把该文件检出为 CRLF，构建时 tld_cleanup 报 Duplicate rule found

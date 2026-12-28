@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 — 2026-12-29
+
+### 常驻 Agent：浏览器进程内定时任务与页面盯梢
+- **浏览器进程调度器**：`AgentService` 新增每秒 tick 的调度器（`schedule_timer_`），随首个常规浏览器窗口创建而常驻（`ZsuberaAgentSidePanelCoordinator` 构造时接入 `AgentService::GetForProfile`），不需要保持 `chrome://agent` 标签页打开，也不依赖任何扩展的后台页。设定持久化到 `<profile>/zsubera-agent-schedules.json`（`schedules` + `alerts`，原子替换写入，最多 20 条设定 / 30 条提醒 / 每条 10 条运行历史）；浏览器重启后继续生效，错过的计划在下次启动后的第一个 tick 立即补跑一次。无痕/临时隔离会话不读写该文件、不启动调度器。
+- **定时任务（kind=task）**：按间隔（1 秒–7 天，UI 以分钟填写）在后台标签页打开设定网址（留空则 `about:blank`），等页面提交且停止加载（最长约 15 秒）后再启动完整的 Agent 任务；任务结束（完成/失败/取消）后自动关闭该后台标签页，不干扰用户正在浏览的标签页与焦点。结果（结论/错误、步数、耗时、状态、时间）写入设定卡片与运行历史；每次完成/失败都会生成一条提醒。
+- **无人值守语义**：定时任务运行期间 `unattended_=true` —— 策略层返回 `confirm` 的操作不弹确认卡片，而是经 `agentd::ResolveConfirmation(false)` 自动拒绝（拒绝进入 agentd 权威审计链，模型收到「无人值守任务不能进行人工确认，已自动拒绝」并继续只读步骤）；检测到验证码/登录墙或模型请求人工接管时不再暂停等待，而是直接以「无人值守任务需要人工接管」失败并记录。只读操作、同站预览写操作与策略拒绝逻辑不变。
+- **页面盯梢（kind=watch）**：不调用模型。调度器在后台标签页用进程内 CDP 读取页面快照（`read_page` 同源正文，等待正文可读最长约 15 秒），空白归一化后做本地判断：`changed`（FNV-1a 64 内容哈希与上次比较，首次建立基线）、`contains`（出现关键词，大小写不敏感）、`not_contains`（关键词消失）；状态发生跃迁时生成带页面标题/主机与摘录的提醒，结束即关闭标签页。失败（加载超时/读取失败）也会记录状态与提醒但不推进基线。
+- **WebUI**：新增 WebUI 消息 `addSchedule`（`schedule-result` 返回 `{ok,error}`）、`removeSchedule`、`toggleSchedule`、`runScheduleNow`、`clearAlerts`；`GetState()` 新增 `schedules[]`（id/name/kind/url/intent/interval_ms/enabled/next_run_ms/last_run_ms/last_status/last_conclusion/last_error/last_excerpt/keyword/condition/last_hash/last_hit/runs[]）、`alerts[]`（title/detail/url/ok/at）与 `unattended`。Agent 面板新增「定时 / 盯梢」标签页（`#view-schedules`）：新建表单（类型/名称/网址/意图或盯梢条件+关键词/间隔分钟）、提醒列表（可清空）、设定卡片（类型徽标、间隔、下次/上次时间与状态、结论摘要、暂停/启用、立即运行、删除）；有任务正在运行时点「立即运行」会生成一条「当前有任务正在运行」提醒而不排队。
+- 未做/限制：定时任务的触发依赖浏览器进程存活 —— 浏览器关闭/机器关机期间不执行，重新启动后补跑一次；定时任务仍受单任务步数/时长预算约束；盯梢只读取页面正文文本（不含图片/PDF/跨域 iframe），仅检测当前已提交页面的内容，不执行点击或登录；无痕/临时隔离窗口内不提供定时任务；本次未包含原计划的 `wait_for` 定位调优、流式输出与引用追问增强（留待后续版本）。
+- 新增 `scripts/m8_scheduled_e2e.mjs`（**9/9 PASS**）：定时/盯梢标签页与空状态、表单创建盯梢（徽标/间隔/提示）、持久化到 `Default/zsubera-agent-schedules.json`、盯梢检查不调用模型且关键词缺失不提醒、关键词出现后提醒（标题/摘录/状态跃迁）、表单创建定时任务并在后台标签页运行后自动关闭（结论/提醒/模型收到意图）、无人值守跨站点击自动拒绝（无确认卡片、模型收到拒绝说明）、调度器定时器自动触发（1.5 秒间隔：基线 → 内容变化提醒，不点立即运行）、暂停/删除/清空提醒。全量 **53 个 E2E 套件 / 407 处断言 PASS**（`m1_e2e` 因演示夹具占用 18787 端口用 `ZSUBERA_E2E_SITE_PORT=18950 ZSUBERA_E2E_LLM_PORT=18951` 复跑 PASS）。
+- 真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）：通过 `addSchedule` 创建定时任务（本地新闻页、意图「总结这个页面的主要内容…并写出星云台灯 Pro 的售价」）并立即运行 → 后台标签页运行真实 Agent 任务，结论含星云台灯 Pro 与 199 元，卡片显示「已完成」并产生「定时任务完成」提醒（`REAL SCHED SMOKE: PASS`）。
+- Chromium 补丁新增 `chromium-patches/0008-zsubera-0.8.0.patch`（9 个文件，+1418 / -7，相对 0.7.0 提交 `f07680ea06af8` 的增量；`chromium/src` 提交 `ea53ef1d330e9`）。
+
 ## 0.7.0 — 2026-12-29
 
 ### 把网页内容交给 Agent：「问 Zsubera」右键菜单 + 引用当前页 / 选中的文字

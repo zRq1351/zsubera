@@ -1,5 +1,5 @@
 // Copyright 2026 The Zsubera Authors
-// Zsubera 0.7.0 per-user installer (no administrator rights required).
+// Zsubera 0.8.0 per-user installer (no administrator rights required).
 // The installer binary is a small stub with the portable release zip (plus the
 // launcher and uninstaller) appended, followed by a 32-byte footer:
 // magic "ZSUBERASETUP0001" + int64 payload offset + int64 payload size.
@@ -18,7 +18,7 @@ using Microsoft.Win32;
 static class SetupCore
 {
     public const string AppName = "Zsubera";
-    public const string AppVersion = "0.7.0";
+    public const string AppVersion = "0.8.0";
     public const string Publisher = "Zsubera";
     public const string Magic = "ZSUBERASETUP0001";
     public const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zsubera";

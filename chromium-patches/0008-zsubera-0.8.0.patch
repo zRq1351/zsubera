@@ -1,0 +1,1676 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 340e6a84e83f9..b09339252f60b 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -6,6 +6,7 @@
+ #include "chrome/browser/agent/agent_service.h"
+ 
+ #include <algorithm>
++#include <cstdint>
+ #include <optional>
+ #include <regex>
+ #include <string>
+@@ -40,6 +41,7 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/download/public/common/download_item.h"
+@@ -299,6 +301,50 @@ base::FilePath AgentSessionsFilePath(const base::FilePath& profile_path) {
+   return profile_path.AppendASCII("zsubera-agent-sessions.json");
+ }
+ 
++base::FilePath AgentSchedulesFilePath(const base::FilePath& profile_path) {
++  return profile_path.AppendASCII("zsubera-agent-schedules.json");
++}
++
++int64_t ScheduleNowMs() {
++  return base::Time::Now().InMillisecondsSinceUnixEpoch();
++}
++
++// FNV-1a 64-bit hash: stable across runs and browser restarts (persisted to
++// detect page content changes for watch schedules without storing whole pages).
++uint64_t StableHash64(const std::string& data) {
++  uint64_t hash = 1469598103934665603ULL;
++  for (unsigned char c : data) {
++    hash ^= c;
++    hash *= 1099511628211ULL;
++  }
++  return hash;
++}
++
++std::string StableHashHex(const std::string& data) {
++  return base::StringPrintf("%016llX",
++                            static_cast<unsigned long long>(StableHash64(data)));
++}
++
++// Collapses whitespace runs to single spaces so cosmetic HTML whitespace does
++// not look like a content change.
++std::string CollapseWhitespace(const std::string& text) {
++  std::string out;
++  out.reserve(text.size());
++  bool pending_space = false;
++  for (char c : text) {
++    if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
++      pending_space = !out.empty();
++      continue;
++    }
++    if (pending_space) {
++      out.push_back(' ');
++      pending_space = false;
++    }
++    out.push_back(c);
++  }
++  return out;
++}
++
+ // Session persistence does small file I/O; always run it on the thread pool
+ // (WebUI message handlers must not block the UI thread).
+ std::string ReadSessionsFile(const base::FilePath& path) {
+@@ -671,6 +717,15 @@ bool DetectHumanTakeoverChallenge(const std::string& redacted_json,
+ 
+ AgentService::AgentService(Profile* profile) : profile_(profile) {
+   LoadArchivedSessions();
++  if (profile_ && !profile_->IsOffTheRecord()) {
++    LoadSchedules();
++    // Browser-process scheduler (0.8.0): ticks once a second while the profile
++    // is alive so scheduled tasks and page watches run without any open
++    // chrome://agent tab or third-party extension background page.
++    schedule_timer_.Start(FROM_HERE, base::Seconds(1),
++                          base::BindRepeating(&AgentService::OnSchedulerTick,
++                                              base::Unretained(this)));
++  }
+   if (profile_) {
+     download_manager_ = profile_->GetDownloadManager();
+     if (download_manager_) {
+@@ -680,6 +735,10 @@ AgentService::AgentService(Profile* profile) : profile_(profile) {
+ }
+ 
+ AgentService::~AgentService() {
++  schedule_timer_.Stop();
++  schedule_load_timer_.Stop();
++  watch_timer_.Stop();
++  watch_cdp_.reset();
+   download_timer_.Stop();
+   for (download::DownloadItem* item : observed_downloads_) {
+     if (item) {
+@@ -795,6 +854,9 @@ base::DictValue AgentService::GetState() const {
+   state.Set("sessions", sessions_.Clone());
+   state.Set("undo_count", UndoCountForTarget());
+   state.Set("isolated", isolated_);
++  state.Set("schedules", schedules_.Clone());
++  state.Set("alerts", alerts_.Clone());
++  state.Set("unattended", unattended_);
+   if (!ask_selection_.empty() || !ask_title_.empty() || !ask_url_.empty()) {
+     base::DictValue ask;
+     ask.Set("seq", ask_seq_);
+@@ -884,6 +946,14 @@ void AgentService::EnterHumanTakeover(const std::string& kind,
+   if (!running_ || awaiting_takeover_) {
+     return;
+   }
++  if (unattended_) {
++    // Nobody is watching a scheduled run: a captcha / login wall cannot be
++    // solved by a human, so abort clearly instead of pausing forever.
++    AddTrace("takeover", "无人值守任务需要人工接管，已中止",
++             base::StrCat({reason, "（来源：", source, "）"}));
++    Fail(base::StrCat({"无人值守任务需要人工接管：", reason}));
++    return;
++  }
+   awaiting_takeover_ = true;
+   takeover_kind_ = kind.empty() ? "manual" : kind;
+   takeover_reason_ =
+@@ -1007,6 +1077,15 @@ void AgentService::CleanupAfterTask() {
+     isolated_window_.reset();
+   }
+   isolated_ = false;
++  // Scheduled task bookkeeping: record the outcome on the schedule, then close
++  // the background tab the scheduler opened for it (never a user tab).
++  unattended_ = false;
++  if (!active_schedule_id_.empty()) {
++    const std::string sid = active_schedule_id_;
++    active_schedule_id_.clear();
++    RecordScheduledTaskFinished(sid);
++  }
++  CloseScheduledTab();
+ }
+ 
+ std::vector<std::string> AgentService::GetArchivedSessionTabUrls(
+@@ -1253,6 +1332,726 @@ void AgentService::SaveArchivedSessions() const {
+                      *json));
+ }
+ 
++// ---- Scheduled tasks & page watch (0.8.0) ----------------------------------
++
++namespace {
++std::string DictString(const base::DictValue& dict, const char* key) {
++  const std::string* value = dict.FindString(key);
++  return value ? *value : std::string();
++}
++
++double DictNumber(const base::DictValue& dict, const char* key, double fallback) {
++  if (std::optional<double> d = dict.FindDouble(key)) {
++    return *d;
++  }
++  if (std::optional<int> i = dict.FindInt(key)) {
++    return static_cast<double>(*i);
++  }
++  return fallback;
++}
++}  // namespace
++
++base::DictValue* AgentService::FindSchedule(const std::string& id) {
++  for (base::Value& value : schedules_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    base::DictValue& dict = value.GetDict();
++    if (DictString(dict, "id") == id) {
++      return &dict;
++    }
++  }
++  return nullptr;
++}
++
++BrowserWindowInterface* AgentService::FindBrowserForSchedules() const {
++  for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
++    if (browser && browser->GetProfile() == profile_ &&
++        browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++        browser->GetTabStripModel()) {
++      return browser;
++    }
++  }
++  return nullptr;
++}
++
++bool AgentService::AddSchedule(const base::DictValue& spec,
++                               std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不保存定时任务");
++  }
++  if (schedules_.size() >= 20) {
++    return fail("最多保存 20 个定时任务或页面盯梢");
++  }
++  const std::string kind =
++      DictString(spec, "kind") == "watch" ? "watch" : "task";
++  const std::string url(
++      base::TrimWhitespaceASCII(DictString(spec, "url"), base::TRIM_ALL));
++  const std::string intent(
++      base::TrimWhitespaceASCII(DictString(spec, "intent"), base::TRIM_ALL));
++  std::string name(
++      base::TrimWhitespaceASCII(DictString(spec, "name"), base::TRIM_ALL));
++  const std::string keyword(
++      base::TrimWhitespaceASCII(DictString(spec, "keyword"), base::TRIM_ALL));
++  std::string condition = DictString(spec, "condition");
++  const int64_t interval_ms = std::clamp<int64_t>(
++      static_cast<int64_t>(DictNumber(spec, "interval_ms", 3600000)),
++      1000, 7LL * 24 * 3600 * 1000);
++  if (!url.empty()) {
++    GURL gurl(url);
++    if (!gurl.is_valid() || !gurl.SchemeIsHTTPOrHTTPS()) {
++      return fail("网址必须是有效的 http/https 地址");
++    }
++  }
++  std::string intent_value;
++  std::string keyword_value;
++  if (kind == "watch") {
++    if (url.empty()) {
++      return fail("页面盯梢必须填写 http/https 网址");
++    }
++    if (condition != "contains" && condition != "not_contains" &&
++        condition != "changed") {
++      condition = "changed";
++    }
++    if (condition != "changed" && keyword.empty()) {
++      return fail("关键词条件需要填写关键词");
++    }
++    keyword_value = ClipUtf8(keyword, 200);
++  } else {
++    if (intent.empty()) {
++      return fail("定时任务必须填写任务意图");
++    }
++    if (intent.size() > 2000) {
++      intent_value = ClipUtf8(intent, 2000);
++    } else {
++      intent_value = intent;
++    }
++  }
++  if (name.empty()) {
++    name = kind == "watch"
++               ? base::StrCat({"盯梢 ", GURL(url).host()})
++               : ClipUtf8(intent_value, 40);
++  }
++  name = ClipUtf8(name, 120);
++  const int64_t now = ScheduleNowMs();
++  const std::string id =
++      base::StrCat({"sched-", base::NumberToString(now), "-",
++                    base::NumberToString(++schedule_seq_)});
++  base::DictValue entry;
++  entry.Set("id", id);
++  entry.Set("name", name);
++  entry.Set("kind", kind);
++  entry.Set("url", url);
++  entry.Set("intent", intent_value);
++  entry.Set("interval_ms", static_cast<double>(interval_ms));
++  entry.Set("enabled", true);
++  entry.Set("created_at", static_cast<double>(now));
++  // First run one interval after creation (「立即运行」 triggers it right away).
++  entry.Set("next_run_ms", static_cast<double>(now + interval_ms));
++  entry.Set("last_run_ms", 0.0);
++  entry.Set("last_status", std::string());
++  entry.Set("last_conclusion", std::string());
++  entry.Set("last_error", std::string());
++  entry.Set("last_excerpt", std::string());
++  entry.Set("last_hash", std::string());
++  entry.Set("last_hit", false);
++  entry.Set("keyword", keyword_value);
++  entry.Set("condition", condition);
++  entry.Set("runs", base::ListValue());
++  schedules_.Append(std::move(entry));
++  SaveSchedules();
++  NotifyState();
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
++void AgentService::RemoveSchedule(const std::string& id) {
++  bool removed = false;
++  for (auto it = schedules_.begin(); it != schedules_.end(); ++it) {
++    if (!it->is_dict()) {
++      continue;
++    }
++    if (DictString(it->GetDict(), "id") != id) {
++      continue;
++    }
++    if (watch_id_ == id) {
++      watch_timer_.Stop();
++      watch_id_.clear();
++      watch_cdp_.reset();
++      CloseWatchTab();
++    }
++    schedules_.erase(it);
++    removed = true;
++    break;
++  }
++  if (!removed) {
++    return;
++  }
++  SaveSchedules();
++  NotifyState();
++}
++
++void AgentService::SetScheduleEnabled(const std::string& id, bool enabled) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    return;
++  }
++  schedule->Set("enabled", enabled);
++  if (enabled) {
++    const double interval = DictNumber(*schedule, "interval_ms", 3600000);
++    schedule->Set("next_run_ms",
++                  static_cast<double>(ScheduleNowMs()) + interval);
++  }
++  SaveSchedules();
++  NotifyState();
++}
++
++void AgentService::RunScheduleNow(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    return;
++  }
++  const std::string name = DictString(*schedule, "name");
++  const std::string kind = DictString(*schedule, "kind");
++  if (running_ || !watch_id_.empty()) {
++    AddAlert(id, name, kind == "watch" ? "watch" : "task",
++             "当前有任务正在运行，无法立即执行",
++             base::StrCat({"定时任务「", name, "」没有执行：请等当前任务结束后再试"}),
++             DictString(*schedule, "url"), false);
++    SaveSchedules();
++    NotifyState();
++    return;
++  }
++  TriggerSchedule(id);
++}
++
++void AgentService::ClearAlerts() {
++  if (alerts_.empty()) {
++    return;
++  }
++  alerts_.clear();
++  SaveSchedules();
++  NotifyState();
++}
++
++void AgentService::AddAlert(const std::string& schedule_id,
++                            const std::string& name,
++                            const std::string& kind,
++                            const std::string& title,
++                            const std::string& detail,
++                            const std::string& url,
++                            bool ok) {
++  const int64_t now = ScheduleNowMs();
++  base::DictValue alert;
++  alert.Set("id", base::StrCat({"alert-", base::NumberToString(now), "-",
++                                base::NumberToString(alerts_.size() + 1)}));
++  alert.Set("schedule_id", schedule_id);
++  alert.Set("name", ClipUtf8(name, 120));
++  alert.Set("kind", kind);
++  alert.Set("at", static_cast<double>(now));
++  alert.Set("title", ClipUtf8(title, 160));
++  alert.Set("detail", ClipUtf8(detail, 500));
++  alert.Set("url", ClipUtf8(url, 300));
++  alert.Set("ok", ok);
++  base::ListValue updated;
++  updated.Append(std::move(alert));
++  for (const base::Value& value : alerts_) {
++    if (updated.size() >= 30) {
++      break;
++    }
++    updated.Append(value.Clone());
++  }
++  alerts_ = std::move(updated);
++}
++
++void AgentService::SaveSchedules() const {
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  base::DictValue root;
++  root.Set("version", 1);
++  root.Set("schedules", schedules_.Clone());
++  root.Set("alerts", alerts_.Clone());
++  std::optional<std::string> json = base::WriteJson(root);
++  if (!json) {
++    return;
++  }
++  SessionsFileRunner()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&WriteSessionsFile, AgentSchedulesFilePath(profile_path),
++                     *json));
++}
++
++void AgentService::LoadSchedules() {
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  SessionsFileRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&ReadSessionsFile, AgentSchedulesFilePath(profile_path)),
++      base::BindOnce(&AgentService::OnSchedulesLoaded,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnSchedulesLoaded(std::string content) {
++  if (content.empty() || !schedules_.empty() || !alerts_.empty()) {
++    // Nothing persisted, or the user already created something while loading.
++    return;
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(content, base::JSON_PARSE_RFC);
++  if (!parsed) {
++    return;
++  }
++  if (const base::ListValue* schedules = parsed->FindList("schedules")) {
++    for (const base::Value& value : *schedules) {
++      if (!value.is_dict() || schedules_.size() >= 20) {
++        continue;
++      }
++      const base::DictValue& dict = value.GetDict();
++      if (DictString(dict, "id").empty() || DictString(dict, "kind").empty()) {
++        continue;
++      }
++      schedules_.Append(value.Clone());
++    }
++  }
++  if (const base::ListValue* alerts = parsed->FindList("alerts")) {
++    for (const base::Value& value : *alerts) {
++      if (!value.is_dict() || alerts_.size() >= 30) {
++        continue;
++      }
++      alerts_.Append(value.Clone());
++    }
++  }
++  if (!schedules_.empty() || !alerts_.empty()) {
++    NotifyState();
++  }
++}
++
++void AgentService::OnSchedulerTick() {
++  if (!profile_ || profile_->IsOffTheRecord() || running_ || !watch_id_.empty() ||
++      schedules_.empty()) {
++    return;
++  }
++  const double now = static_cast<double>(ScheduleNowMs());
++  for (base::Value& value : schedules_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    base::DictValue& schedule = value.GetDict();
++    if (!schedule.FindBool("enabled").value_or(false)) {
++      continue;
++    }
++    if (DictNumber(schedule, "next_run_ms", 0) > now) {
++      continue;
++    }
++    const std::string id = DictString(schedule, "id");
++    if (id.empty()) {
++      continue;
++    }
++    TriggerSchedule(id);
++    return;  // one schedule at a time
++  }
++}
++
++void AgentService::TriggerSchedule(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    return;
++  }
++  if (DictString(*schedule, "kind") == "watch") {
++    RunWatch(id);
++  } else {
++    RunScheduledTask(id);
++  }
++}
++
++void AgentService::RunScheduledTask(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule || running_) {
++    return;
++  }
++  const std::string name = DictString(*schedule, "name");
++  const std::string intent = DictString(*schedule, "intent");
++  const std::string url = DictString(*schedule, "url");
++  if (intent.empty()) {
++    FinishWatch(id, false, "无法执行", "定时任务缺少任务意图", false, "");
++    return;
++  }
++  BrowserWindowInterface* browser = FindBrowserForSchedules();
++  if (!browser) {
++    // No browser window open: keep the schedule due and retry on a later tick.
++    schedule->Set("next_run_ms",
++                  static_cast<double>(ScheduleNowMs() + 5000));
++    return;
++  }
++  GURL gurl(url);
++  const GURL open_url = (gurl.is_valid() && gurl.SchemeIsHTTPOrHTTPS())
++                            ? gurl
++                            : GURL("about:blank");
++  TabStripModel* strip = browser->GetTabStripModel();
++  content::WebContents* tab = chrome::AddAndReturnTabAt(
++      browser, open_url, strip ? strip->count() : -1,
++      /*foreground=*/false);
++  if (!tab) {
++    FinishWatch(id, false, "无法执行", "新建后台标签页失败", false, "");
++    return;
++  }
++  // Wait for the background tab to load before the model starts working so it
++  // never operates on a still-blank page.
++  pending_schedule_tab_ = tab->GetWeakPtr();
++  pending_schedule_id_ = id;
++  schedule_load_polls_ = 0;
++  schedule_load_timer_.Start(
++      FROM_HERE, base::Milliseconds(200),
++      base::BindOnce(&AgentService::WaitForScheduledTabLoad,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::WaitForScheduledTabLoad() {
++  const std::string id = pending_schedule_id_;
++  if (id.empty()) {
++    return;
++  }
++  content::WebContents* tab = pending_schedule_tab_.get();
++  if (!tab || tab->IsBeingDestroyed()) {
++    pending_schedule_tab_.reset();
++    pending_schedule_id_.clear();
++    FinishWatch(id, false, "无法执行", "后台标签页在加载期间被关闭", false, "");
++    return;
++  }
++  const GURL committed = tab->GetLastCommittedURL();
++  base::DictValue* schedule = FindSchedule(id);
++  const GURL wanted(schedule ? DictString(*schedule, "url") : std::string());
++  const bool wait_for_url =
++      wanted.is_valid() && wanted.SchemeIsHTTPOrHTTPS();
++  const bool committed_target =
++      !wait_for_url ||
++      (committed.SchemeIsHTTPOrHTTPS() && committed.host() == wanted.host());
++  // Proceed once the target URL is committed and loading finished, or after
++  // roughly 15 seconds even if the page never fires load (slow ads etc.).
++  if ((committed_target && !tab->IsLoading()) || ++schedule_load_polls_ >= 75) {
++    BeginScheduledTask();
++    return;
++  }
++  schedule_load_timer_.Start(
++      FROM_HERE, base::Milliseconds(200),
++      base::BindOnce(&AgentService::WaitForScheduledTabLoad,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::BeginScheduledTask() {
++  const std::string id = pending_schedule_id_;
++  content::WebContents* tab = pending_schedule_tab_.get();
++  pending_schedule_tab_.reset();
++  pending_schedule_id_.clear();
++  base::DictValue* schedule = FindSchedule(id);
++  if (!tab || tab->IsBeingDestroyed()) {
++    if (schedule && !running_) {
++      FinishWatch(id, false, "无法执行", "后台标签页不可用", false, "");
++    }
++    return;
++  }
++  if (!schedule || running_) {
++    // Schedule deleted or another task started while waiting: discard the tab.
++    scheduled_tab_ = tab->GetWeakPtr();
++    CloseScheduledTab();
++    return;
++  }
++  const std::string name = DictString(*schedule, "name");
++  const std::string intent = DictString(*schedule, "intent");
++  scheduled_tab_ = tab->GetWeakPtr();
++  active_schedule_id_ = id;
++  unattended_ = true;
++  StartTask(intent, tab, /*plan_first=*/false);
++  if (running_ && active_schedule_id_ == id) {
++    AddTrace("schedule", base::StrCat({"由定时任务触发：", name}),
++             base::StrCat({"schedule_id=", id,
++                           "（无人值守：需要人工确认的写操作会被自动拒绝）"}));
++    NotifyState();
++  }
++}
++
++void AgentService::RunWatch(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule || running_ || !watch_id_.empty()) {
++    return;
++  }
++  const GURL gurl(DictString(*schedule, "url"));
++  if (!gurl.is_valid() || !gurl.SchemeIsHTTPOrHTTPS()) {
++    FinishWatch(id, false, "无法执行", "盯梢网址无效", false, "");
++    return;
++  }
++  BrowserWindowInterface* browser = FindBrowserForSchedules();
++  if (!browser) {
++    schedule->Set("next_run_ms",
++                  static_cast<double>(ScheduleNowMs() + 5000));
++    return;
++  }
++  TabStripModel* strip = browser->GetTabStripModel();
++  content::WebContents* tab = chrome::AddAndReturnTabAt(
++      browser, gurl, strip ? strip->count() : -1, /*foreground=*/false);
++  if (!tab) {
++    FinishWatch(id, false, "无法执行", "新建后台标签页失败", false, "");
++    return;
++  }
++  watch_id_ = id;
++  watch_tab_ = tab->GetWeakPtr();
++  watch_polls_ = 0;
++  watch_cdp_ = std::make_unique<AgentCdpSession>(tab);
++  if (!watch_cdp_->Attach()) {
++    FinishWatch(id, false, "无法执行", "无法附加进程内 CDP 会话", false, "");
++    return;
++  }
++  // Let the background tab start loading, then poll the page snapshot.
++  watch_timer_.Start(FROM_HERE, base::Milliseconds(350),
++                     base::BindOnce(&AgentService::OnWatchPoll,
++                                    weak_factory_.GetWeakPtr(), id));
++}
++
++void AgentService::OnWatchPoll(const std::string& id) {
++  if (watch_id_ != id || !watch_cdp_) {
++    return;
++  }
++  watch_cdp_->ReadPage(base::BindOnce(&AgentService::OnWatchResult,
++                                      weak_factory_.GetWeakPtr(), id));
++}
++
++void AgentService::OnWatchResult(const std::string& id,
++                                 bool ok,
++                                 const std::string& error,
++                                 const base::DictValue& result) {
++  if (watch_id_ != id) {
++    return;
++  }
++  const std::string ready = DictString(result, "ready");
++  const std::string page_url = DictString(result, "url");
++  const std::string title = DictString(result, "title");
++  const std::string text = DictString(result, "text");
++  const std::string collapsed = CollapseWhitespace(text);
++  const bool loaded = ok && !collapsed.empty() && ready != "loading" &&
++                      page_url.rfind("about:", 0) != 0;
++  if (!loaded) {
++    if (++watch_polls_ >= 40) {
++      FinishWatch(id, false, "页面加载超时",
++                  ok ? "页面在约 15 秒内没有可读正文（可能是空页面或持续加载）"
++                     : base::StrCat({"读取页面失败：", error}),
++                  false, "");
++      return;
++    }
++    watch_timer_.Start(FROM_HERE, base::Milliseconds(350),
++                       base::BindOnce(&AgentService::OnWatchPoll,
++                                      weak_factory_.GetWeakPtr(), id));
++    return;
++  }
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    FinishWatch(id, false, "无法执行", "盯梢任务已被删除", false, "");
++    return;
++  }
++  const std::string condition = DictString(*schedule, "condition");
++  const std::string keyword = DictString(*schedule, "keyword");
++  const std::string last_hash = DictString(*schedule, "last_hash");
++  const bool last_hit = schedule->FindBool("last_hit").value_or(false);
++  const std::string host(GURL(page_url).host());
++  const std::string title_part =
++      title.empty() ? base::StrCat({host, " ", page_url})
++                    : base::StrCat({title, "（", host, "）"});
++  const std::string hash = StableHashHex(collapsed);
++  bool alert = false;
++  std::string status;
++  std::string detail;
++  std::string excerpt;
++  std::string new_hash = hash;
++  bool new_hit = last_hit;
++  if (condition == "contains" || condition == "not_contains") {
++    const std::string hay = base::ToLowerASCII(collapsed);
++    const std::string needle = base::ToLowerASCII(keyword);
++    const size_t pos =
++        needle.empty() ? std::string::npos : hay.find(needle);
++    const bool found = pos != std::string::npos;
++    const bool hit = condition == "contains" ? found : !found;
++    if (found) {
++      size_t start = pos > 60 ? pos - 60 : 0;
++      // Never start inside a multi-byte UTF-8 sequence (base::Value DCHECKs on
++      // invalid UTF-8).
++      while (start > 0 &&
++             (static_cast<unsigned char>(collapsed[start]) & 0xC0) == 0x80) {
++        --start;
++      }
++      excerpt = ClipUtf8(collapsed.substr(start), 240);
++    } else {
++      excerpt = ClipUtf8(collapsed, 240);
++    }
++    if (hit && !last_hit) {
++      alert = true;
++      status = condition == "contains"
++                   ? base::StrCat({"命中关键词「", keyword, "」"})
++                   : base::StrCat({"关键词「", keyword, "」已消失"});
++      detail = base::StrCat({title_part, "：", status});
++    } else if (hit) {
++      status = condition == "contains"
++                   ? base::StrCat({"仍包含关键词「", keyword, "」"})
++                   : base::StrCat({"关键词「", keyword, "」仍未出现"});
++      detail = title_part;
++    } else {
++      status = condition == "contains"
++                   ? base::StrCat({"未出现关键词「", keyword, "」"})
++                   : base::StrCat({"仍包含关键词「", keyword, "」"});
++      detail = title_part;
++    }
++    new_hit = hit;
++  } else {
++    // "changed": compare a whitespace-normalized content hash with the
++    // previous check. The first successful check records the baseline.
++    if (last_hash.empty()) {
++      status = "已建立基线";
++      detail = base::StrCat(
++          {title_part, "：已记录初始内容，之后内容变化时会提醒"});
++    } else if (hash != last_hash) {
++      alert = true;
++      status = "页面内容已变化";
++      detail = base::StrCat({title_part, "：页面内容与上次检查相比发生变化"});
++    } else {
++      status = "页面内容无变化";
++      detail = title_part;
++    }
++    excerpt = ClipUtf8(collapsed, 240);
++  }
++  schedule->Set("last_hash", new_hash);
++  schedule->Set("last_hit", new_hit);
++  FinishWatch(id, true, status, detail, alert, excerpt);
++}
++
++void AgentService::FinishWatch(const std::string& id,
++                               bool ok,
++                               const std::string& status,
++                               const std::string& detail,
++                               bool alert,
++                               const std::string& excerpt) {
++  if (watch_id_ == id) {
++    watch_timer_.Stop();
++    watch_id_.clear();
++    watch_cdp_.reset();
++    CloseWatchTab();
++  }
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    NotifyState();
++    return;
++  }
++  const int64_t now = ScheduleNowMs();
++  const double interval = DictNumber(*schedule, "interval_ms", 3600000);
++  const std::string name = DictString(*schedule, "name");
++  const std::string kind = DictString(*schedule, "kind");
++  const std::string url = DictString(*schedule, "url");
++  schedule->Set("last_run_ms", static_cast<double>(now));
++  schedule->Set("next_run_ms", static_cast<double>(now) + interval);
++  schedule->Set("last_status", ClipUtf8(status, 200));
++  schedule->Set("last_error", ok ? std::string() : ClipUtf8(detail, 500));
++  if (kind == "watch") {
++    schedule->Set("last_excerpt", ClipUtf8(excerpt, 300));
++  } else {
++    schedule->Set("last_conclusion",
++                  ok ? ClipUtf8(detail, 1200) : std::string());
++  }
++  // Run history (newest first, capped at 10).
++  base::ListValue runs;
++  base::DictValue run;
++  run.Set("at", static_cast<double>(now));
++  run.Set("ok", ok);
++  run.Set("status", ClipUtf8(status, 200));
++  run.Set("detail", ClipUtf8(detail, 600));
++  runs.Append(std::move(run));
++  if (const base::ListValue* previous = schedule->FindList("runs")) {
++    for (const base::Value& value : *previous) {
++      if (runs.size() >= 10) {
++        break;
++      }
++      runs.Append(value.Clone());
++    }
++  }
++  schedule->Set("runs", std::move(runs));
++  if (alert) {
++    const std::string alert_title =
++        kind == "watch"
++            ? base::StrCat({"页面盯梢：", name, " · ", status})
++            : base::StrCat({ok ? "定时任务完成：" : "定时任务失败：", name});
++    AddAlert(id, name, kind, alert_title, detail, url, ok);
++  }
++  SaveSchedules();
++  NotifyState();
++}
++
++void AgentService::RecordScheduledTaskFinished(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    return;
++  }
++  const bool ok = status_ == "已完成";
++  std::string detail = ok ? conclusion_ : (error_.empty() ? status_ : error_);
++  if (detail.empty()) {
++    detail = status_;
++  }
++  FinishWatch(id, ok, status_, detail, /*alert=*/true, "");
++}
++
++void AgentService::CloseScheduledTab() {
++  content::WebContents* tab = scheduled_tab_.get();
++  scheduled_tab_.reset();
++  if (!tab || tab->IsBeingDestroyed()) {
++    return;
++  }
++  if (target_contents_.get() == tab) {
++    cdp_.reset();
++    target_contents_ = base::WeakPtr<content::WebContents>();
++  }
++  tabs::TabInterface* tab_interface =
++      tabs::TabInterface::MaybeGetFromContents(tab);
++  BrowserWindowInterface* browser =
++      tab_interface ? tab_interface->GetBrowserWindowInterface() : nullptr;
++  TabStripModel* strip = browser ? browser->GetTabStripModel() : nullptr;
++  const int index =
++      strip ? strip->GetIndexOfWebContents(tab) : TabStripModel::kNoTab;
++  if (strip && index != TabStripModel::kNoTab && strip->count() > 1) {
++    strip->CloseWebContentsAt(index, CLOSE_USER_GESTURE);
++  }
++}
++
++void AgentService::CloseWatchTab() {
++  content::WebContents* tab = watch_tab_.get();
++  watch_tab_.reset();
++  if (!tab || tab->IsBeingDestroyed()) {
++    return;
++  }
++  tabs::TabInterface* tab_interface =
++      tabs::TabInterface::MaybeGetFromContents(tab);
++  BrowserWindowInterface* browser =
++      tab_interface ? tab_interface->GetBrowserWindowInterface() : nullptr;
++  TabStripModel* strip = browser ? browser->GetTabStripModel() : nullptr;
++  const int index =
++      strip ? strip->GetIndexOfWebContents(tab) : TabStripModel::kNoTab;
++  if (strip && index != TabStripModel::kNoTab && strip->count() > 1) {
++    strip->CloseWebContentsAt(index, CLOSE_USER_GESTURE);
++  }
++}
++
+ void AgentService::Fail(const std::string& error) {
+   if (error_.empty()) {
+     error_ = error;
+@@ -3393,6 +4192,18 @@ void AgentService::OnAuthorized(const AgentToolCall& tool_call,
+         FROM_HERE, base::Milliseconds(confirm_expires_ms_ + 1500),
+         base::BindOnce(&AgentService::ResolveConfirmation,
+                        weak_factory_.GetWeakPtr(), false));
++    if (unattended_) {
++      // Scheduled (unattended) run: nobody can approve a confirmation card.
++      // Auto-reject through agentd so the refusal is in the authoritative audit
++      // chain and the model is told to continue with read-only steps.
++      AddTrace("confirm", "无人值守任务自动拒绝需要确认的操作：" + confirm_summary_,
++               base::StrCat({"confirmation_id=", confirm_id_,
++                             " reason=", confirm_reason_, "\n",
++                             JoinFields(confirm_fields_)}));
++      RefreshAudit();
++      ResolveConfirmation(false);
++      return;
++    }
+     AddTrace("confirm", "等待人工确认：" + confirm_summary_,
+              base::StrCat({"confirmation_id=", confirm_id_,
+                            " reason=", confirm_reason_, "\n",
+@@ -3490,6 +4301,8 @@ void AgentService::OnConfirmationResolved(const AgentToolCall& tool_call,
+   RefreshAudit();
+   OnToolDone(tool_call, false,
+              base::StrCat({"操作未执行：人工确认未通过（reason=", reason,
++                           unattended_ ? "；无人值守任务不能进行人工确认，已自动拒绝"
++                                       : (approved ? "" : "；用户拒绝或确认已过期"),
+                            "）"}),
+              base::DictValue());
+ }
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 1517e59c0b539..50a749222f99a 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -112,6 +112,20 @@ class AgentService : public base::SupportsUserData::Data,
+                      const std::string& url);
+   void ClearAskContext();
+ 
++  // Scheduled tasks & page watch (0.8.0). Schedules run inside the browser
++  // process (timer in AgentService), persist to
++  // <profile>/zsubera-agent-schedules.json and don't need an open chrome://agent
++  // tab. "task" schedules start an ordinary task in a background tab that is
++  // closed when the task ends; unattended runs never wait for human
++  // confirmation (writes that need approval are auto-rejected). "watch"
++  // schedules evaluate a page without a model call and raise an alert when the
++  // configured condition fires.
++  bool AddSchedule(const base::DictValue& spec, std::string* error_out);
++  void RemoveSchedule(const std::string& id);
++  void SetScheduleEnabled(const std::string& id, bool enabled);
++  void RunScheduleNow(const std::string& id);
++  void ClearAlerts();
++
+   bool IsRunning() const { return running_; }
+   // Snapshot {running, status, intent, conclusion, error, trace[], pending{},
+   // audit[], session_id, created_at, sessions[]}. `sessions` holds previously
+@@ -414,6 +428,64 @@ class AgentService : public base::SupportsUserData::Data,
+   // Index of the undo entry currently being restored (-1 when idle).
+   int pending_undo_index_ = -1;
+ 
++  // ---- Scheduled tasks & page watch (0.8.0) --------------------------------
++  void LoadSchedules();
++  void OnSchedulesLoaded(std::string content);
++  void SaveSchedules() const;
++  void OnSchedulerTick();
++  void TriggerSchedule(const std::string& id);
++  void RunScheduledTask(const std::string& id);
++  // Waits until the background tab opened for a scheduled task has committed
++  // its URL and stopped loading (or a short cap elapsed), then starts the task
++  // so the model never operates on a still-blank page.
++  void WaitForScheduledTabLoad();
++  void BeginScheduledTask();
++  void RunWatch(const std::string& id);
++  void OnWatchPoll(const std::string& id);
++  void OnWatchResult(const std::string& id,
++                     bool ok,
++                     const std::string& error,
++                     const base::DictValue& result);
++  void FinishWatch(const std::string& id,
++                   bool ok,
++                   const std::string& status,
++                   const std::string& detail,
++                   bool alert,
++                   const std::string& excerpt);
++  void CloseWatchTab();
++  void CloseScheduledTab();
++  void RecordScheduledTaskFinished(const std::string& id);
++  base::DictValue* FindSchedule(const std::string& id);
++  BrowserWindowInterface* FindBrowserForSchedules() const;
++  void AddAlert(const std::string& schedule_id,
++                const std::string& name,
++                const std::string& kind,
++                const std::string& title,
++                const std::string& detail,
++                const std::string& url,
++                bool ok);
++  base::RepeatingTimer schedule_timer_;
++  base::ListValue schedules_;
++  base::ListValue alerts_;
++  int schedule_seq_ = 0;
++  // Id of the schedule whose task is currently running (empty for user tasks).
++  std::string active_schedule_id_;
++  // True while a scheduled (unattended) task runs: confirmations are rejected
++  // automatically and human takeover requests fail the task instead of pausing.
++  bool unattended_ = false;
++  base::WeakPtr<content::WebContents> scheduled_tab_;
++  // Background tab of a scheduled task that is still loading (not yet started).
++  base::WeakPtr<content::WebContents> pending_schedule_tab_;
++  std::string pending_schedule_id_;
++  base::OneShotTimer schedule_load_timer_;
++  int schedule_load_polls_ = 0;
++  // Page watch currently being evaluated (deterministic, no model call).
++  std::string watch_id_;
++  std::unique_ptr<AgentCdpSession> watch_cdp_;
++  base::WeakPtr<content::WebContents> watch_tab_;
++  base::OneShotTimer watch_timer_;
++  int watch_polls_ = 0;
++
+   base::WeakPtrFactory<AgentService> weak_factory_{this};
+ };
+ 
+diff --git a/chrome/browser/agent/agent_side_panel_coordinator.cc b/chrome/browser/agent/agent_side_panel_coordinator.cc
+index c396811561c70..b9ecadddee045 100644
+--- a/chrome/browser/agent/agent_side_panel_coordinator.cc
++++ b/chrome/browser/agent/agent_side_panel_coordinator.cc
+@@ -5,6 +5,8 @@
+ #include "chrome/browser/agent/agent_side_panel_coordinator.h"
+ 
+ #include "base/check_deref.h"
++#include "chrome/browser/agent/agent_service.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "content/public/browser/web_contents.h"
+ 
+@@ -16,6 +18,15 @@ ZsuberaAgentSidePanelCoordinator::ZsuberaAgentSidePanelCoordinator(
+   // The Zsubera Agent UI is hosted by the floating overlay panel inside
+   // BrowserView (ZsuberaAgentOverlayHost), not by a docked side panel: the
+   // page must keep its full width. Nothing is registered with the side panel.
++  //
++  // Create the per-profile AgentService as soon as the first regular browser
++  // window exists so its browser-process scheduler (scheduled tasks / page
++  // watch, 0.8.0) is alive right from browser startup, without waiting for a
++  // chrome://agent tab to be opened.
++  if (Profile* profile = browser->GetProfile();
++      profile && profile->IsRegularProfile()) {
++    zsubera::AgentService::GetForProfile(profile);
++  }
+ }
+ 
+ ZsuberaAgentSidePanelCoordinator::~ZsuberaAgentSidePanelCoordinator() =
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index b85dd72d90e98..1ae94c20a823d 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -250,6 +250,24 @@ void AgentUIHandler::RegisterMessages() {
+   web_ui()->RegisterMessageCallback(
+       "testLlm", base::BindRepeating(&AgentUIHandler::HandleTestLlm,
+                                      base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "addSchedule", base::BindRepeating(&AgentUIHandler::HandleAddSchedule,
++                                         base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "removeSchedule",
++      base::BindRepeating(&AgentUIHandler::HandleRemoveSchedule,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "toggleSchedule",
++      base::BindRepeating(&AgentUIHandler::HandleToggleSchedule,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "runScheduleNow",
++      base::BindRepeating(&AgentUIHandler::HandleRunScheduleNow,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "clearAlerts", base::BindRepeating(&AgentUIHandler::HandleClearAlerts,
++                                         base::Unretained(this)));
+ }
+ 
+ void AgentUIHandler::OnJavascriptAllowed() {
+@@ -604,6 +622,62 @@ void AgentUIHandler::HandleUndoWrite(const base::ListValue& args) {
+   zsubera::AgentService::GetForProfile(profile)->UndoLastWrite();
+ }
+ 
++void AgentUIHandler::HandleAddSchedule(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (!args.empty() && args[0].is_dict()) {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->AddSchedule(
++        args[0].GetDict(), &error);
++    if (ok) {
++      error.clear();
++    }
++  } else {
++    error = "无效的定时任务参数";
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("schedule-result", result);
++}
++
++void AgentUIHandler::HandleRemoveSchedule(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.empty() || !args[0].is_string()) {
++    return;
++  }
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->RemoveSchedule(
++      args[0].GetString());
++}
++
++void AgentUIHandler::HandleToggleSchedule(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.size() < 2 || !args[0].is_string() || !args[1].is_bool()) {
++    return;
++  }
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->SetScheduleEnabled(
++      args[0].GetString(), args[1].GetBool());
++}
++
++void AgentUIHandler::HandleRunScheduleNow(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.empty() || !args[0].is_string()) {
++    return;
++  }
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->RunScheduleNow(
++      args[0].GetString());
++}
++
++void AgentUIHandler::HandleClearAlerts(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->ClearAlerts();
++}
++
+ void AgentUIHandler::HandleSteer(const base::ListValue& args) {
+   AllowJavascript();
+   if (args.empty() || !args[0].is_string()) {
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index ab643fbc986f7..4d18560074013 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -92,6 +92,11 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleSteer(const base::ListValue& args);
+   void HandleAskCurrentPage(const base::ListValue& args);
+   void HandleClearAskContext(const base::ListValue& args);
++  void HandleAddSchedule(const base::ListValue& args);
++  void HandleRemoveSchedule(const base::ListValue& args);
++  void HandleToggleSchedule(const base::ListValue& args);
++  void HandleRunScheduleNow(const base::ListValue& args);
++  void HandleClearAlerts(const base::ListValue& args);
+   void HandleSavePolicy(const base::ListValue& args);
+   void HandleSaveBudget(const base::ListValue& args);
+   void HandlePolicyFromConfirm(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 0896fd8d6bc15..7733a4b0aa477 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.7.0";
++inline constexpr char kZsuberaVersion[] = "0.8.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index cb8a9b653221f..d147846ccc85a 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -16,6 +16,8 @@
+       <nav class="tabs" role="tablist" aria-label="Zsubera Agent 视图">
+         <button id="tab-task" class="tab active" type="button" role="tab"
+             aria-selected="true">任务</button>
++        <button id="tab-schedules" class="tab" type="button" role="tab"
++            aria-selected="false">定时 / 盯梢</button>
+         <button id="tab-settings" class="tab" type="button" role="tab"
+             aria-selected="false">设置</button>
+       </nav>
+@@ -341,6 +343,80 @@
+         <p id="policy-status" class="muted" aria-live="polite"></p>
+       </section>
+     </div>
++
++    <div id="view-schedules" hidden>
++      <section class="panel">
++        <h2>新建定时任务 / 页面盯梢</h2>
++        <p class="muted">定时任务与页面盯梢由浏览器进程内的调度器执行：不需要保持 chrome://agent 标签页打开，也不依赖任何扩展。定时任务会在后台标签页中运行一次完整的 Agent 任务（任务结束后自动关闭该标签页）；无人值守期间需要人工确认的写操作会被自动拒绝，只读步骤照常进行。页面盯梢只读取页面内容做本地比对，不调用模型。设定与运行记录保存在当前浏览器配置文件中，重启后仍然生效。</p>
++
++        <div class="field">
++          <label for="sched-kind">类型</label>
++          <select id="sched-kind">
++            <option value="task">定时任务（让 Agent 按计划在后台执行任务）</option>
++            <option value="watch">页面盯梢（检测内容变化 / 关键词，满足时提醒）</option>
++          </select>
++        </div>
++
++        <div class="field">
++          <label for="sched-name">名称（可选）</label>
++          <input id="sched-name" type="text" autocomplete="off"
++              placeholder="例如：每日热榜摘要 / 商品到货提醒">
++        </div>
++
++        <div class="field">
++          <label for="sched-url">目标网址（页面盯梢必填；定时任务可选，留空则在新标签页中执行）</label>
++          <input id="sched-url" type="url" autocomplete="off" spellcheck="false"
++              placeholder="https://example.com/page">
++        </div>
++
++        <div class="field" id="sched-intent-field">
++          <label for="sched-intent">任务意图</label>
++          <textarea id="sched-intent" rows="3"
++              placeholder="例如：总结这个页面今天的头条新闻，列出前 5 条"></textarea>
++        </div>
++
++        <div id="sched-watch-fields" hidden>
++          <div class="field">
++            <label for="sched-condition">盯梢条件</label>
++            <select id="sched-condition">
++              <option value="changed">页面内容发生变化</option>
++              <option value="contains">页面出现关键词</option>
++              <option value="not_contains">页面不再包含关键词（关键词消失）</option>
++            </select>
++          </div>
++          <div class="field">
++            <label for="sched-keyword">关键词（出现 / 消失条件必填）</label>
++            <input id="sched-keyword" type="text" autocomplete="off"
++                placeholder="例如：有货 / 已售罄">
++          </div>
++        </div>
++
++        <div class="field">
++          <label for="sched-interval">检查间隔（分钟，1–10080）</label>
++          <input id="sched-interval" type="number" min="1" max="10080" step="1"
++              inputmode="numeric" value="60">
++        </div>
++
++        <div class="row wrap">
++          <button id="sched-add" type="button" class="primary">添加</button>
++        </div>
++        <p id="sched-status" class="muted" aria-live="polite"></p>
++      </section>
++
++      <section class="panel" id="sched-alerts-panel" hidden>
++        <div class="sched-head">
++          <h2>提醒</h2>
++          <button id="alerts-clear" type="button">清空提醒</button>
++        </div>
++        <ul id="sched-alerts" class="sched-alerts"></ul>
++      </section>
++
++      <section class="panel">
++        <h2>我的定时任务与盯梢</h2>
++        <p id="sched-empty" class="muted">还没有定时任务或页面盯梢。</p>
++        <ul id="sched-list" class="sched-list"></ul>
++      </section>
++    </div>
+   </main>
+ 
+   <div id="onboarding-overlay" hidden role="dialog" aria-modal="true"
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 651648e2b5dfa..96d24194595bd 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -73,7 +73,8 @@ body {
+ }
+ 
+ #view-task,
+-#view-settings {
++#view-settings,
++#view-schedules {
+   display: flex;
+   flex-direction: column;
+   gap: 10px;
+@@ -1551,3 +1552,95 @@ code {
+     overflow-x: auto;
+   }
+ }
++
++/* ---- Scheduled tasks / page watch (0.8.0) -------------------------------- */
++
++.sched-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++
++.sched-list,
++.sched-alerts {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++}
++
++.sched-card,
++.sched-alert {
++  border: 1px solid var(--agent-border);
++  border-radius: 10px;
++  background: var(--agent-input-bg);
++  padding: 9px 11px;
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.sched-card.sched-paused {
++  opacity: 0.72;
++}
++
++.sched-card-head,
++.sched-alert-head {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 8px;
++  flex-wrap: wrap;
++}
++
++.sched-name {
++  font-size: 13px;
++  overflow-wrap: anywhere;
++}
++
++.sched-pill {
++  flex: none;
++  font-size: 11px;
++  padding: 1px 7px;
++  border-radius: 999px;
++  background: var(--agent-accent-soft);
++  color: var(--agent-accent);
++  font-weight: 600;
++}
++
++.sched-meta,
++.sched-url {
++  font-size: 12px;
++  overflow-wrap: anywhere;
++}
++
++.sched-last,
++.sched-alert-detail {
++  font-size: 12px;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++}
++
++.sched-alert {
++  border-left: 3px solid var(--agent-success);
++}
++
++.sched-alert.sched-alert-warn {
++  border-left-color: var(--agent-error);
++}
++
++.sched-actions {
++  margin-top: 4px;
++}
++
++.sched-actions button {
++  padding: 3px 9px;
++  font-size: 12px;
++}
++
++.sched-remove {
++  color: var(--agent-error);
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index dca56ae817426..8fb0b5516e5eb 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -66,11 +66,57 @@ interface AskContext {
+   url: string;
+ }
+ 
++interface ScheduleRun {
++  at: number;
++  ok: boolean;
++  status: string;
++  detail: string;
++}
++
++interface ScheduleItem {
++  id: string;
++  name: string;
++  kind: string;
++  url: string;
++  intent: string;
++  interval_ms: number;
++  enabled: boolean;
++  next_run_ms: number;
++  last_run_ms: number;
++  last_status: string;
++  last_conclusion: string;
++  last_error: string;
++  last_excerpt: string;
++  keyword: string;
++  condition: string;
++  runs?: ScheduleRun[];
++}
++
++interface ScheduleAlert {
++  id: string;
++  schedule_id: string;
++  name: string;
++  kind: string;
++  at: number;
++  title: string;
++  detail: string;
++  url: string;
++  ok: boolean;
++}
++
++interface ScheduleResult {
++  ok: boolean;
++  error?: string;
++}
++
+ interface AgentState {
+   running: boolean;
+   status: string;
+   intent: string;
+   ask?: AskContext|null;
++  schedules?: ScheduleItem[];
++  alerts?: ScheduleAlert[];
++  unattended?: boolean;
+   conclusion: string;
+   error: string;
+   trace: TraceItem[];
+@@ -281,8 +327,29 @@ function main() {
+   // Settings view elements.
+   const tabTask = getRequiredElement<HTMLButtonElement>('tab-task');
+   const tabSettings = getRequiredElement<HTMLButtonElement>('tab-settings');
++  const tabSchedules = getRequiredElement<HTMLButtonElement>('tab-schedules');
+   const viewTask = getRequiredElement<HTMLElement>('view-task');
+   const viewSettings = getRequiredElement<HTMLElement>('view-settings');
++  const viewSchedules = getRequiredElement<HTMLElement>('view-schedules');
++  // Scheduled tasks / page watch view elements.
++  const schedKindEl = getRequiredElement<HTMLSelectElement>('sched-kind');
++  const schedNameEl = getRequiredElement<HTMLInputElement>('sched-name');
++  const schedUrlEl = getRequiredElement<HTMLInputElement>('sched-url');
++  const schedIntentEl = getRequiredElement<HTMLTextAreaElement>('sched-intent');
++  const schedIntentField = getRequiredElement<HTMLElement>('sched-intent-field');
++  const schedWatchFields = getRequiredElement<HTMLElement>('sched-watch-fields');
++  const schedConditionEl =
++      getRequiredElement<HTMLSelectElement>('sched-condition');
++  const schedKeywordEl = getRequiredElement<HTMLInputElement>('sched-keyword');
++  const schedIntervalEl =
++      getRequiredElement<HTMLInputElement>('sched-interval');
++  const schedAddEl = getRequiredElement<HTMLButtonElement>('sched-add');
++  const schedStatusEl = getRequiredElement<HTMLParagraphElement>('sched-status');
++  const schedEmptyEl = getRequiredElement<HTMLParagraphElement>('sched-empty');
++  const schedListEl = getRequiredElement<HTMLUListElement>('sched-list');
++  const schedAlertsPanel = getRequiredElement<HTMLElement>('sched-alerts-panel');
++  const schedAlertsEl = getRequiredElement<HTMLUListElement>('sched-alerts');
++  const alertsClearEl = getRequiredElement<HTMLButtonElement>('alerts-clear');
+   const baseUrlEl = getRequiredElement<HTMLInputElement>('llm-base-url');
+   const modelEl = getRequiredElement<HTMLInputElement>('llm-model');
+   const apiKeyEl = getRequiredElement<HTMLInputElement>('llm-api-key');
+@@ -1251,8 +1318,195 @@ function main() {
+       renderState(latestState);
+     }
+     renderSessions(latestState);
++    renderSchedules(latestState);
++  }
++
++  // ---- Scheduled tasks / page watch (0.8.0) --------------------------------
++
++  let lastSchedulesKey = '';
++
++  function formatInterval(intervalMs: number): string {
++    const minutes = Math.max(1, Math.round((intervalMs || 0) / 60000));
++    if (minutes % 1440 === 0) {
++      return `每 ${minutes / 1440} 天`;
++    }
++    if (minutes % 60 === 0) {
++      return `每 ${minutes / 60} 小时`;
++    }
++    return `每 ${minutes} 分钟`;
+   }
+ 
++  function scheduleKindLabel(s: ScheduleItem): string {
++    if (s.kind === 'watch') {
++      if (s.condition === 'contains') {
++        return `盯梢 · 出现关键词「${s.keyword}」`;
++      }
++      if (s.condition === 'not_contains') {
++        return `盯梢 · 关键词「${s.keyword}」消失`;
++      }
++      return '盯梢 · 页面内容变化';
++    }
++    return '定时任务';
++  }
++
++  function renderSchedules(state: AgentState) {
++    const schedules = state.schedules || [];
++    const alerts = state.alerts || [];
++    const key = JSON.stringify([schedules, alerts]);
++    if (key === lastSchedulesKey) {
++      return;
++    }
++    lastSchedulesKey = key;
++
++    schedAlertsPanel.hidden = alerts.length === 0;
++    schedAlertsEl.replaceChildren();
++    for (const a of alerts) {
++      const li = document.createElement('li');
++      li.className = 'sched-alert' + (a.ok ? '' : ' sched-alert-warn');
++      const head = document.createElement('div');
++      head.className = 'sched-alert-head';
++      const title = document.createElement('strong');
++      title.textContent = a.title || a.name || '提醒';
++      const when = document.createElement('span');
++      when.className = 'muted';
++      when.textContent = formatClock(a.at);
++      head.append(title, when);
++      li.appendChild(head);
++      if (a.detail) {
++        const detail = document.createElement('div');
++        detail.className = 'sched-alert-detail';
++        detail.textContent = a.detail;
++        li.appendChild(detail);
++      }
++      schedAlertsEl.appendChild(li);
++    }
++
++    schedEmptyEl.hidden = schedules.length > 0;
++    schedListEl.replaceChildren();
++    for (const s of schedules) {
++      const li = document.createElement('li');
++      li.className = 'sched-card' + (s.enabled ? '' : ' sched-paused');
++      li.dataset['id'] = s.id;
++
++      const head = document.createElement('div');
++      head.className = 'sched-card-head';
++      const name = document.createElement('strong');
++      name.className = 'sched-name';
++      name.textContent = s.name || s.id;
++      const pill = document.createElement('span');
++      pill.className = 'sched-pill';
++      pill.textContent = scheduleKindLabel(s);
++      head.append(name, pill);
++      li.appendChild(head);
++
++      const meta = document.createElement('div');
++      meta.className = 'sched-meta muted';
++      const parts = [formatInterval(s.interval_ms)];
++      parts.push(s.enabled ? `下次 ${formatClock(s.next_run_ms)}` :
++                             '已暂停');
++      if (s.last_run_ms) {
++        parts.push(`上次 ${formatClock(s.last_run_ms)} · ${
++            s.last_status || '已运行'}`);
++      } else {
++        parts.push('尚未运行');
++      }
++      meta.textContent = parts.join(' ｜ ');
++      li.appendChild(meta);
++
++      if (s.url) {
++        const urlLine = document.createElement('div');
++        urlLine.className = 'sched-url muted';
++        urlLine.textContent = s.url;
++        li.appendChild(urlLine);
++      }
++      const lastDetail = s.last_conclusion || s.last_error || s.last_excerpt;
++      if (lastDetail) {
++        const detail = document.createElement('div');
++        detail.className = 'sched-last';
++        detail.textContent = lastDetail.length > 220 ?
++            lastDetail.slice(0, 220) + '…' : lastDetail;
++        li.appendChild(detail);
++      }
++
++      const actions = document.createElement('div');
++      actions.className = 'row wrap sched-actions';
++      const toggle = document.createElement('button');
++      toggle.type = 'button';
++      toggle.className = 'sched-toggle';
++      toggle.textContent = s.enabled ? '暂停' : '启用';
++      toggle.addEventListener('click', () => {
++        chrome.send('toggleSchedule', [s.id, !s.enabled]);
++      });
++      const runNow = document.createElement('button');
++      runNow.type = 'button';
++      runNow.className = 'sched-run';
++      runNow.textContent = '立即运行';
++      runNow.title = '不等待计划时间，马上执行一次（若当前有任务在运行则会提示稍后再试）';
++      runNow.addEventListener('click', () => {
++        chrome.send('runScheduleNow', [s.id]);
++      });
++      const remove = document.createElement('button');
++      remove.type = 'button';
++      remove.className = 'sched-remove';
++      remove.textContent = '删除';
++      remove.addEventListener('click', () => {
++        chrome.send('removeSchedule', [s.id]);
++      });
++      actions.append(toggle, runNow, remove);
++      li.appendChild(actions);
++      schedListEl.appendChild(li);
++    }
++  }
++
++  function syncSchedKind() {
++    const watch = schedKindEl.value === 'watch';
++    schedIntentField.hidden = watch;
++    schedWatchFields.hidden = !watch;
++  }
++
++  schedKindEl.addEventListener('change', syncSchedKind);
++  syncSchedKind();
++
++  schedAddEl.addEventListener('click', () => {
++    const kind = schedKindEl.value === 'watch' ? 'watch' : 'task';
++    const rawMinutes = Number(schedIntervalEl.value);
++    const minutes = Math.min(
++        10080, Math.max(1, Number.isFinite(rawMinutes) ? rawMinutes : 60));
++    const payload: {[key: string]: string|number} = {
++      kind,
++      name: schedNameEl.value.trim(),
++      url: schedUrlEl.value.trim(),
++      interval_ms: Math.round(minutes * 60000),
++    };
++    if (kind === 'watch') {
++      payload['condition'] = schedConditionEl.value;
++      payload['keyword'] = schedKeywordEl.value.trim();
++    } else {
++      payload['intent'] = schedIntentEl.value.trim();
++    }
++    schedStatusEl.classList.remove('error');
++    schedStatusEl.textContent = '正在添加…';
++    chrome.send('addSchedule', [payload]);
++  });
++
++  addWebUiListener('schedule-result', (result: ScheduleResult) => {
++    if (result.ok) {
++      schedStatusEl.textContent = '已添加，将按计划在浏览器进程内自动执行';
++      schedStatusEl.classList.remove('error');
++      schedNameEl.value = '';
++      schedUrlEl.value = '';
++      schedIntentEl.value = '';
++      schedKeywordEl.value = '';
++    } else {
++      schedStatusEl.textContent = result.error || '添加失败';
++      schedStatusEl.classList.add('error');
++    }
++  });
++
++  alertsClearEl.addEventListener('click', () => {
++    chrome.send('clearAlerts');
++  });
++
+   startEl.addEventListener('click', () => {
+     const raw = intentEl.value.trim();
+     if (!raw && !askContext) {
+@@ -1517,15 +1771,23 @@ function main() {
+ 
+   function showTab(which: string) {
+     const showSettings = which === 'settings';
+-    viewTask.hidden = showSettings;
++    const showSchedules = which === 'schedules';
++    const showTask = !showSettings && !showSchedules;
++    viewTask.hidden = !showTask;
+     viewSettings.hidden = !showSettings;
+-    tabTask.classList.toggle('active', !showSettings);
++    viewSchedules.hidden = !showSchedules;
++    tabTask.classList.toggle('active', showTask);
+     tabSettings.classList.toggle('active', showSettings);
+-    tabTask.setAttribute('aria-selected', String(!showSettings));
++    tabSchedules.classList.toggle('active', showSchedules);
++    tabTask.setAttribute('aria-selected', String(showTask));
+     tabSettings.setAttribute('aria-selected', String(showSettings));
++    tabSchedules.setAttribute('aria-selected', String(showSchedules));
+     if (showSettings) {
+       chrome.send('getSettings');
+     }
++    if (showSchedules) {
++      chrome.send('getState');
++    }
+   }
+ 
+   function setSettingsStatus(text: string, isError: boolean = false) {
+@@ -1621,6 +1883,10 @@ function main() {
+     showTab('settings');
+   });
+ 
++  tabSchedules.addEventListener('click', () => {
++    showTab('schedules');
++  });
++
+   saveSettingsEl.addEventListener('click', () => {
+     if (settingsBusy) {
+       return;
+@@ -2043,8 +2309,9 @@ function main() {
+   // chrome://agent/#about (app-menu "关于 Zsubera") opens settings scrolled to
+   // the version / update panel.
+   const initialHash = location.hash;
+-  showTab(initialHash === '#settings' || initialHash === '#about' ? 'settings' :
+-                                                                    'task');
++  showTab(initialHash === '#settings' || initialHash === '#about'
++              ? 'settings'
++              : (initialHash === '#schedules' ? 'schedules' : 'task'));
+   if (initialHash === '#about') {
+     const updatePanel = document.getElementById('update-panel');
+     if (updatePanel) {
