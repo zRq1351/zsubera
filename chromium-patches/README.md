@@ -1,7 +1,7 @@
-# Zsubera Chromium 薄 fork 补丁集（0.4.0 / 0.4.1 / 0.5.1 / 0.5.5 / 0.6.0 / 0.6.1）
+# Zsubera Chromium 薄 fork 补丁集（0.4.0 / 0.4.1 / 0.5.1 / 0.5.5 / 0.6.0 / 0.6.1 / 0.7.0）
 
 本目录保存 Zsubera 相对 Chromium 上游的全部源码改动，便于重建与升级上游时 rebase。
-`chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录六份补丁为准；
+`chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录七份补丁为准；
 本地 `chromium/src` 仓库另有对应分支 `zsubera-0.4.0` 与 `zsubera-0.5.1` 可供 `git format-patch` / `git cherry-pick`。
 
 ## 基线
@@ -24,6 +24,7 @@
 | `0004-zsubera-0.5.5.patch` | 14 个文件，+1112 / -46 | 0.5.2–0.5.5 增量产品改动：upload/download 工具与下载卡片、验证码/登录墙人工接管、扩展治理开关、慢加载页面 DOMContentLoaded 导航完成与超时快照回退、凭据金库异步检查修复、版本常量与工具链环境修复（相对 `1fddc4f42fe49`） |
 | `0005-zsubera-0.6.0.patch` | 5 个文件，+383 / -31 | 0.6.0 增量：结构化提取工具 extract_table/extract_links（schema、提示词、只读授权、提示注入扫描）、hover 先 Page.bringToFront + 180ms 再 mouseMoved、版本常量 0.6.0（相对 `06f513ba3cd70`） |
 | `0006-zsubera-0.6.1.patch` | 3 个文件，+164 / -76 | 0.6.1 增量：hover 等待菜单过渡、click 激活后重新解析目标坐标并拒绝盲点隐藏目标、`__zsResolve` 多匹配优先可见节点、instant 滚动、版本常量 0.6.1（相对 `a800e5d5442f2`） |
+| `0007-zsubera-0.7.0.patch` | 9 个文件，+505 / -6 | 0.7.0 增量：网页右键菜单「问 Zsubera：基于所选文字… / 让 Zsubera 处理此页面…」（`render_view_context_menu.cc`，本地命令 ID 48810）、`AgentService::SetAskContext/ClearAskContext` 与 `GetState().ask{seq,selection,title,url}`、`AskAgentWithContext`、WebUI 消息 `askCurrentPage/clearAskContext`、面板引用卡片（徽标/来源/引文/快捷指令/移除）与意图组装（明确标注引文为不可信网页数据）、版本常量 0.7.0（相对 `d08a72ed1a7fc`） |
 
 `0002-zsubera-product.patch` 包含：
 
@@ -50,10 +51,14 @@
 cd D:\workspace\zsubera\chromium\src
 git checkout 1d756d086f0e1
 
-# 2) 按序应用三份补丁（含二进制图标，0003 依赖 0002）
+# 2) 按序应用全部补丁（含二进制图标；0003 依赖 0002，0004–0007 依次叠加）
 git apply --binary ..\..\chromium-patches\0001-toolchain-env.patch
 git apply --binary ..\..\chromium-patches\0002-zsubera-product.patch
 git apply --binary ..\..\chromium-patches\0003-zsubera-0.5.1.patch
+git apply --binary ..\..\chromium-patches\0004-zsubera-0.5.5.patch
+git apply --binary ..\..\chromium-patches\0005-zsubera-0.6.0.patch
+git apply --binary ..\..\chromium-patches\0006-zsubera-0.6.1.patch
+git apply --binary ..\..\chromium-patches\0007-zsubera-0.7.0.patch
 
 # 3) 行尾修复（不产生 git diff，但每次重新 checkout 后需确认）
 #    系统 core.autocrlf=true 会把该文件检出为 CRLF，构建时 tld_cleanup 报 Duplicate rule found
@@ -80,7 +85,7 @@ node ..\..\scripts\check-chromium-patches.mjs
 
 ## 升级上游时（rebase 建议）
 
-1. `git fetch upstream` 后：`git rebase --onto <new_base> 1d756d086f0e1 zsubera-0.5.1`（或按补丁 cherry-pick，依次 `0001` → `0002` → `0003`）。
+1. `git fetch upstream` 后：`git rebase --onto <new_base> 1d756d086f0e1 zsubera-0.5.1`（或按补丁 cherry-pick，依次 `0001` → … → `0007`）。
 2. 易冲突的高频接线点：`action_app_menu_manager.cc`、`browser_view.{h,cc}`、`side_panel_entry_id.h`、`chrome_action_id.h`、`chrome_web_ui_configs.cc`、`chrome_paks.gni`、`resource_ids.spec`、`toolbar_*` / `webui_toolbar*`、`new_tab_page/*`、`omnibox_placeholder_util.cc`、`browser_actions.cc`。
 3. 新目录 `chrome/browser/agent/` 与 `chrome/browser/resources/agent/` 自成一体，通常不冲突，只需核对 `BUILD.gn` 依赖与注册点。
 4. rebase 通过后：重新编 `out\Agent\chrome.exe`、重跑 `node scripts\m*_e2e.mjs`（44 个套件）、更新本 README 的基线/提交号并重新导出补丁。

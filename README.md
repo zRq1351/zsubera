@@ -18,7 +18,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - 模型可接任意 **OpenAI 兼容 API**（DeepSeek、OpenAI 等）；API Key 存入 **Windows 凭据管理器**，不写入配置文件。
 - 数据与策略留在本机，不依赖云端浏览器服务。
 
-> 当前版本：**0.6.1**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**0.7.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -27,6 +27,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 ### Agent 能力
 - **20 个内置工具**：`open_url`、`read_page`、`find_in_page`、`extract_table`、`extract_links`、`open_tab`、`switch_tab`、`close_tab`、`list_tabs`、`click`、`fill`、`select_option`、`press_key`、`wait_for`、`hover`、`scroll`、`upload`、`download`、`update_plan`、`request_human_takeover`。
 - **结构化页面提取**：`extract_table` 把 HTML 表格转成 `headers/rows` JSON（自动选最大表格，最多 200 行×30 列）；`extract_links` 提取去重后的绝对链接并支持关键词过滤（最多 150 条），均为只读并纳入提示注入扫描。
+- **问 Zsubera / 引用当前页**：在网页上选中文字后右键「问 Zsubera：基于所选文字…」（未选中时为「让 Zsubera 处理此页面…」），或在 Agent 面板点「引用当前页 / 选中的文字」，即可把页面标题、网址与选中文字作为引用卡片带入任务；引文明确标注为网页不可信数据，附带解释/总结/翻译等快捷指令，可随时移除。
 - **多标签任务**：支持跨标签页操作；任务归档后可在历史里一键「恢复此任务的页面」。
 - **计划模式**：先给出执行计划请用户批准/编辑，执行中可通过 `update_plan` 更新进度卡片。
 - **悬浮 Agent 面板 + 页内 HUD**：右侧悬浮面板不挤压页面；页内 HUD 显示当前状态、停止按钮与确认提示；工具栏入口永久固定。
@@ -72,7 +73,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 | 本地真实模型 `scripts/eval-real.mjs` | **7/7 PASS** | 多标签比价、表单填写、隐私脱敏+提示注入、计划审阅、HUD 停止、取消后新任务、报告自动导出 |
 | 真实站点只读 `scripts/eval-real-sites.mjs` | **44/44 PASS** | 44 个公共站点首页（R1–R44），单次全量约 292s，全程只读 `navigate/read/allow` |
 | 真实站点交互 `scripts/eval-real-sites-interactive.mjs` | **5/5 PASS** | 百度搜索/翻页、MDN 搜索、必应搜索完成；博客园搜索命中人机验证被人工接管检测自动暂停（`blocked_takeover`） |
-| Fake-LLM E2E 套件 | **51 个 E2E 套件 / 390 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、自动更新等 |
+| Fake-LLM E2E 套件 | **52 个 E2E 套件 / 398 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字、自动更新等 |
 
 复跑命令（需要已配置真实模型的 Zsubera 窗口监听 `--remote-debugging-port=9333`）：
 
@@ -107,7 +108,7 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
 | `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
@@ -157,13 +158,14 @@ node scripts/m8_extensions_e2e.mjs
 node scripts/m8_slowload_e2e.mjs
 node scripts/m8_extract_e2e.mjs
 node scripts/m8_hovermenu_e2e.mjs
+node scripts/m8_askcontext_e2e.mjs
 ```
 
 ---
 
 ## 发布
 
-推送与 `VERSION` 一致的标签（例如 `v0.6.1`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
+推送与 `VERSION` 一致的标签（例如 `v0.7.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
 
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
