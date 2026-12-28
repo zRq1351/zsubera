@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.0 — 2026-12-29
+
+### 崩溃 / 退出恢复：中断后可继续上次任务
+- **任务日志**：手动前台普通任务运行期间（非后台 worker、非临时隔离、非定时/盯梢无人值守），`AgentService` 将当前任务快照写入 `<profile>/zsubera-agent-active-task.json`（`{version:1, active:{task_id, intent, status, url, step, max_steps, tool_calls, started_at, updated_at, trace_tail}}`；intent 截 2000 字节、status 截 120 字节、url 仅 http/https 截 1000 字节、`trace_tail` 取最近 6 条非 model 轨迹标题）。启动任务、步数或工具调用数变化、以及运行中至多每 1.5 秒刷新一次（线程池写入）；任务正常结束（完成/失败/取消）时写入 `active: null`，因此浏览器崩溃或关闭时仍保留 `active` 即表示「未正常结束」。无痕/临时隔离与后台 worker 不读写该文件。
+- **下次启动提示**：主服务启动时 `LoadActiveTask()` 读取日志，若 `active` 非空则以 `interrupted` 字段加入 `GetState()`；面板在任务视图顶部显示横幅（`#interrupted-banner` / `#interrupted-text`，查看历史任务时隐藏）：「上次任务未正常结束：「意图摘要」（状态，已执行 N/M 步，工具 K 次）。继续会开始一次全新的任务（新预算、不继承旧授权或确认），或忽略。上次页面：<url>」，按钮「继续上次任务」（`#interrupted-continue`，运行中禁用）与「忽略」（`#interrupted-dismiss`）。
+- **继续（全新任务、不继承授权）**：WebUI 新增 `continueInterruptedTask` → `AgentUIHandler::HandleContinueInterruptedTask` 选择目标页（与 `startTask` 相同：优先当前普通标签页，否则首个普通标签页，永不控制 chrome://agent）后调用 `AgentService::ContinueInterruptedTask(target, &error)`。组合意图为「继续上次未完成的任务：<原意图>」+ 中断说明（原状态、已执行步数/步数上限、工具调用次数、上次操作页面 URL、中断前最近轨迹；无轨迹时说明尚未产生轨迹）+ 要求先核对当前页面与已完成部分、避免重复已执行的写操作；随后走正常 `StartTask`（新任务 ID、新预算、重新走策略/确认）。成功回 `interrupted-result {ok:true}`，失败给出明确原因（如「当前有任务正在运行：请等它结束或先取消，再继续上次任务」「没有可继续的未完成任务」「没有可用的普通网页标签页：请先打开一个网页再继续上次任务」）。任意新任务（`StartTask`）都会清掉待恢复提示。
+- **忽略**：WebUI 新增 `dismissInterruptedTask` → `DismissInterruptedTask()` 清除提示；若无任务运行同时把日志写成 `active: null`（不会清掉正在运行任务的日志）。
+- **测试**：新增 `scripts/m8_recovery_e2e.mjs`（**6/6 PASS**：任务运行中强杀浏览器后日志仍保留 active（意图/状态/步数/url/trace_tail）；同 profile 重启显示「上次任务未正常结束」及意图/预算/上次页面；点「继续上次任务」发送含 继续上次未完成的任务 + 原意图 + 上次操作的页面 + 中断前轨迹 的新任务并完成（结论「续跑恢复完成」）；待处理期间日志未丢、干净结束后写 `active: null`；第二次中断（任务乙）只提示最新任务；点「忽略」隐藏横幅、写 `active: null` 且不启动任务/不调用模型）。全量 **66 个 E2E 套件 / 478 处断言 PASS**（66/66 一次通过）。版本号升至 0.15.0 后 `m8_update_e2e` 复跑 **PASS**。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：真实任务「请读取当前页面的商品名称和价格，并告诉我这个页面是做什么的。」在「模型思考中（第 2/14 步）」时被强杀，重启后「上次任务未正常结束」横幅显示原意图；点「继续上次任务」后真实模型 3.1 秒内完成，结论含「商品名称：星云 27Q / 价格：¥1,399 / 示例商城 DEMO STORE」，错误为空、横幅隐藏、日志 `active: null`（`REAL 0.15.0 SMOKE: PASS`，3/3）。
+- **限制（如实说明）**：只记录单个当前手动任务（后台 worker、定时任务/页面盯梢、临时隔离任务不写恢复日志；后台任务结束后仍并入历史会话）；恢复不还原页面滚动/表单/购物车等网站侧状态，也不保留模型上下文——模型只看到原意图、上次页面 URL、状态与最近轨迹摘要，需要重新读取页面核对；同一 profile 被两个 Chrome 进程同时使用的极端情况不保证；此前记录的后台排队不持久化、同一时间仅 1 个后台任务、下载列表交叉记录、站点记忆注入时机等限制保持不变。
+- Chromium 补丁新增 `chromium-patches/0015-zsubera-0.15.0.patch`（7 个文件，+385 / -1，相对 0.14.0 提交 `0be055b110879` 的增量；`chromium/src` 提交 `b0beb9b7ce317`）。
+
 ## 0.14.0 — 2026-12-29
 
 ### 站点记忆管理增强 + 后台任务排队

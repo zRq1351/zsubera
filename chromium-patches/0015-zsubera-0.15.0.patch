@@ -1,0 +1,535 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 32802876eee5c..2a60cdfce9595 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -335,6 +335,10 @@ base::FilePath AgentSiteNotesFilePath(const base::FilePath& profile_path) {
+   return profile_path.AppendASCII("zsubera-agent-site-notes.json");
+ }
+ 
++base::FilePath AgentActiveTaskFilePath(const base::FilePath& profile_path) {
++  return profile_path.AppendASCII("zsubera-agent-active-task.json");
++}
++
+ // "scheme://host[:port]" for an http/https URL; empty for anything else.
+ std::string SiteOriginForUrl(const GURL& url) {
+   if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+@@ -806,6 +810,7 @@ AgentService::AgentService(Profile* profile, bool background_worker)
+       LoadSchedules();
+       LoadTemplates();
+       LoadSiteNotes();
++      LoadActiveTask();
+       // Browser-process scheduler (0.8.0): ticks once a second while the
+       // profile is alive so scheduled tasks and page watches run without any
+       // open chrome://agent tab or third-party extension background page.
+@@ -953,6 +958,10 @@ base::DictValue AgentService::GetState() const {
+   state.Set("unattended", unattended_);
+   state.Set("templates", templates_.Clone());
+   state.Set("site_notes", site_notes_.Clone());
++  if (has_interrupted_task_) {
++    state.Set("interrupted", interrupted_task_.Clone());
++  }
++  MaybeSaveActiveTask();
+   // Background task (0.11.0): relay the worker's live state (or the pending
+   // tab-start placeholder). The worker's own GetState() never nests another
+   // background block because it has no worker of its own.
+@@ -1263,6 +1272,208 @@ void AgentService::CleanupAfterTask() {
+     RecordScheduledTaskFinished(sid);
+   }
+   CloseScheduledTab();
++  // A cleanly finished task (or a scheduled/isolated one that never had a
++  // journal) leaves `active: null` so the next start does not offer recovery.
++  SaveActiveTask(true);
++}
++
++void AgentService::LoadActiveTask() {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  SessionsFileRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&ReadSessionsFile, AgentActiveTaskFilePath(profile_path)),
++      base::BindOnce(&AgentService::OnActiveTaskLoaded,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnActiveTaskLoaded(std::string content) {
++  if (is_background_worker_ || running_ || has_interrupted_task_ ||
++      content.empty()) {
++    return;
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(content, base::JSON_PARSE_RFC);
++  if (!parsed) {
++    return;
++  }
++  const base::DictValue* active = parsed->FindDict("active");
++  if (!active || NoteDictString(*active, "intent").empty()) {
++    return;
++  }
++  interrupted_task_ = active->Clone();
++  has_interrupted_task_ = true;
++  NotifyState();
++}
++
++void AgentService::SaveActiveTask(bool clear) const {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  base::DictValue root;
++  root.Set("version", 1);
++  const bool journalable = running_ && !isolated_ && !unattended_ &&
++                           !task_id_.empty() && !intent_.empty();
++  if (clear || !journalable) {
++    root.Set("active", base::Value());
++  } else {
++    base::DictValue active;
++    active.Set("task_id", task_id_);
++    active.Set("intent", ClipUtf8(intent_, 2000));
++    active.Set("status", ClipUtf8(status_, 120));
++    std::string url;
++    if (target_contents_) {
++      const GURL committed = target_contents_->GetLastCommittedURL();
++      if (committed.SchemeIsHTTPOrHTTPS()) {
++        url = ClipUtf8(committed.spec(), 1000);
++      }
++    }
++    active.Set("url", url);
++    active.Set("step", step_);
++    active.Set("max_steps", max_steps_);
++    active.Set("tool_calls", tool_calls_);
++    active.Set("started_at", static_cast<double>(task_started_ms_));
++    active.Set("updated_at",
++               static_cast<double>(
++                   base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    base::ListValue trace_tail;
++    for (const base::Value& entry : trace_) {
++      if (!entry.is_dict()) {
++        continue;
++      }
++      const base::DictValue& dict = entry.GetDict();
++      const std::string kind = NoteDictString(dict, "kind");
++      if (kind == "model") {
++        continue;
++      }
++      base::DictValue item;
++      item.Set("kind", kind);
++      item.Set("title", ClipUtf8(NoteDictString(dict, "title"), 160));
++      trace_tail.Append(std::move(item));
++      if (trace_tail.size() > 6) {
++        trace_tail.erase(trace_tail.begin());
++      }
++    }
++    active.Set("trace_tail", std::move(trace_tail));
++    root.Set("active", std::move(active));
++  }
++  std::optional<std::string> json = base::WriteJson(root);
++  active_task_saved_ms_ = base::Time::Now().InMillisecondsSinceUnixEpoch();
++  saved_active_step_ = step_;
++  saved_active_tool_calls_ = tool_calls_;
++  if (!json) {
++    return;
++  }
++  SessionsFileRunner()->PostTask(
++      FROM_HERE, base::BindOnce(&WriteSessionsFile,
++                                AgentActiveTaskFilePath(profile_path), *json));
++}
++
++void AgentService::MaybeSaveActiveTask() const {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord() ||
++      !running_ || isolated_ || unattended_) {
++    return;
++  }
++  const int64_t now = base::Time::Now().InMillisecondsSinceUnixEpoch();
++  if (step_ == saved_active_step_ &&
++      tool_calls_ == saved_active_tool_calls_ &&
++      now - active_task_saved_ms_ < 1500) {
++    return;
++  }
++  SaveActiveTask(false);
++}
++
++bool AgentService::ContinueInterruptedTask(
++    content::WebContents* target_contents,
++    std::string* error_out) {
++  auto fail = [error_out](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (is_background_worker_) {
++    return fail("鍚庡彴浠诲姟缁勪欢涓嶈兘鎭㈠浠诲姟");
++  }
++  if (running_) {
++    return fail("褰撳墠鏈変换鍔℃鍦ㄨ繍琛岋細璇风瓑瀹冪粨鏉熸垨鍏堝彇娑堬紝鍐嶇户缁笂娆′换鍔?);
++  }
++  if (!has_interrupted_task_) {
++    return fail("娌℃湁鍙户缁殑鏈畬鎴愪换鍔?);
++  }
++  const std::string original_intent = NoteDictString(interrupted_task_, "intent");
++  if (original_intent.empty()) {
++    return fail("涓婃浠诲姟璁板綍缂哄皯鎰忓浘锛屾棤娉曠户缁?);
++  }
++  if (!target_contents) {
++    return fail("娌℃湁鍙敤鐨勬櫘閫氱綉椤垫爣绛鹃〉锛氳鍏堟墦寮€涓€涓綉椤靛啀缁х画涓婃浠诲姟");
++  }
++  const std::string last_status = NoteDictString(interrupted_task_, "status");
++  const std::string last_url = NoteDictString(interrupted_task_, "url");
++  const int last_step = interrupted_task_.FindInt("step").value_or(0);
++  const int last_max_steps = interrupted_task_.FindInt("max_steps").value_or(0);
++  const int last_tool_calls = interrupted_task_.FindInt("tool_calls").value_or(0);
++  std::string trace_note;
++  if (const base::ListValue* tail = interrupted_task_.FindList("trace_tail")) {
++    for (const base::Value& item : *tail) {
++      if (!item.is_dict()) {
++        continue;
++      }
++      const std::string title = NoteDictString(item.GetDict(), "title");
++      if (title.empty()) {
++        continue;
++      }
++      if (!trace_note.empty()) {
++        trace_note += " 鈫?";
++      }
++      trace_note += title;
++    }
++  }
++  std::string composed = "缁х画涓婃鏈畬鎴愮殑浠诲姟锛? + original_intent + "\n\n";
++  composed += "璇存槑锛氳繖涓换鍔′笂娆″湪娴忚鍣ㄥ叧闂垨宕╂簝鏃朵腑鏂紙褰撴椂鐘舵€侊細" +
++              (last_status.empty() ? std::string("杩愯涓?) : last_status) +
++              "锛涘凡鎵ц " + base::NumberToString(last_step) + "/" +
++              base::NumberToString(last_max_steps) + " 姝ワ紝宸ュ叿璋冪敤 " +
++              base::NumberToString(last_tool_calls) + " 娆★級銆?;
++  if (!last_url.empty()) {
++    composed += "涓婃鎿嶄綔鐨勯〉闈細" + last_url + "銆?;
++  }
++  if (!trace_note.empty()) {
++    composed += "涓柇鍓嶆渶杩戠殑鎵ц杞ㄨ抗锛? + trace_note + "銆?;
++  } else {
++    composed += "涓柇鍓嶅皻鏈骇鐢熸墽琛岃建杩癸紙妯″瀷杩樻病鏈夎繑鍥炵粨鏋滄垨宸ュ叿缁撴灉锛夈€?;
++  }
++  composed +=
++      "\n璇峰厛鏍稿褰撳墠椤甸潰涓庡凡缁忓畬鎴愮殑閮ㄥ垎锛堝繀瑕佹椂閲嶆柊璇诲彇椤甸潰纭鐘舵€侊級锛?
++      "閬垮厤閲嶅宸叉墽琛岀殑鍐欐搷浣滐紝鍐嶆帴鐫€鎶婁换鍔″仛瀹岋紱姝ゅ墠鏄惁瀹屾垚杩囧啓鎿嶄綔浠ヤ笂娆?
++      "杞ㄨ抗涓哄噯锛屼笉纭畾鏃跺厛妫€鏌ュ啀鎿嶄綔銆?;
++  // Consume the prompt: the resumed task is brand new and journals itself.
++  interrupted_task_.clear();
++  has_interrupted_task_ = false;
++  StartTask(composed, target_contents, /*plan_first=*/false);
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
++void AgentService::DismissInterruptedTask() {
++  interrupted_task_.clear();
++  has_interrupted_task_ = false;
++  // Never wipe the journal of a task that is currently running.
++  if (!running_) {
++    SaveActiveTask(true);
++  }
++  NotifyState();
+ }
+ 
+ std::vector<std::string> AgentService::GetArchivedSessionTabUrls(
+@@ -3195,6 +3406,9 @@ void AgentService::StartTask(const std::string& intent,
+   ask_url_.clear();
+   ask_link_.clear();
+   last_wait_timeout_key_.clear();
++  // A new manual task replaces any offered recovery prompt (0.15.0).
++  interrupted_task_.clear();
++  has_interrupted_task_ = false;
+   if (!target_contents) {
+     task_started_ms_ = base::Time::Now().InMillisecondsSinceUnixEpoch();
+     task_id_ = base::StrCat({"task-", base::NumberToString(task_started_ms_)});
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index d060610580ffa..6976aed67d805 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -156,6 +156,16 @@ class AgentService : public base::SupportsUserData::Data,
+   bool UpdateSiteNote(const std::string& id,
+                       const std::string& note,
+                       std::string* error_out);
++  // Crash/exit recovery (0.15.0): a manual task interrupted by a browser crash
++  // or exit is journaled to <profile>/zsubera-agent-active-task.json and
++  // surfaced as `interrupted` in GetState(). Continuing starts a brand-new
++  // task (fresh budget, fresh policy checks, no inherited authorization) whose
++  // intent embeds the original intent, last page URL and the trace tail before
++  // the interruption. Dismissing clears the prompt and the journal.
++  bool ContinueInterruptedTask(content::WebContents* target_contents,
++                               std::string* error_out);
++  void DismissInterruptedTask();
++
+   // One-click 銆屾妸缁撹璁板埌褰撳墠绔欑偣銆?(0.14.0): saves a whitespace-collapsed
+   // summary (max 280 bytes) of the last finished task's conclusion as a site
+   // note for the controlled page's origin. Fails while a task runs, for
+@@ -573,6 +583,16 @@ class AgentService : public base::SupportsUserData::Data,
+   void ExecuteRememberSiteNote(const AgentToolCall& tool_call);
+   base::ListValue site_notes_;
+   int site_note_seq_ = 0;
++  // Crash/exit recovery journal (0.15.0).
++  void LoadActiveTask();
++  void OnActiveTaskLoaded(std::string content);
++  void SaveActiveTask(bool clear) const;
++  void MaybeSaveActiveTask() const;
++  base::DictValue interrupted_task_;
++  bool has_interrupted_task_ = false;
++  mutable int64_t active_task_saved_ms_ = 0;
++  mutable int saved_active_step_ = -1;
++  mutable int saved_active_tool_calls_ = -1;
+   // Id of the schedule whose task is currently running (empty for user tasks).
+   std::string active_schedule_id_;
+   // True while a scheduled (unattended) task runs: confirmations are rejected
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index ceab4948de3e4..41fd0c2651b77 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -291,6 +291,14 @@ void AgentUIHandler::RegisterMessages() {
+       "rememberConclusion",
+       base::BindRepeating(&AgentUIHandler::HandleRememberConclusion,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "continueInterruptedTask",
++      base::BindRepeating(&AgentUIHandler::HandleContinueInterruptedTask,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "dismissInterruptedTask",
++      base::BindRepeating(&AgentUIHandler::HandleDismissInterruptedTask,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "startBackgroundTask",
+       base::BindRepeating(&AgentUIHandler::HandleStartBackgroundTask,
+@@ -794,6 +802,61 @@ void AgentUIHandler::HandleRememberConclusion(const base::ListValue& args) {
+   FireWebUIListener("site-note-result", result);
+ }
+ 
++void AgentUIHandler::HandleContinueInterruptedTask(
++    const base::ListValue& args) {
++  AllowJavascript();
++  // Same target selection as HandleStartTask: never control chrome://agent,
++  // prefer the active normal tab, otherwise the first normal tab.
++  content::WebContents* web_contents = web_ui()->GetWebContents();
++  BrowserWindowInterface* browser =
++      webui::GetBrowserWindowInterface(web_contents);
++  content::WebContents* target = nullptr;
++  if (browser) {
++    auto is_agent_page = [](content::WebContents* contents) {
++      if (!contents) {
++        return false;
++      }
++      const GURL& url = contents->GetVisibleURL();
++      return url.SchemeIs(content::kChromeUIScheme) &&
++             url.host() == kZsuberaAgentHost;
++    };
++    if (tabs::TabInterface* tab = browser->GetActiveTabInterface()) {
++      content::WebContents* active = tab->GetContents();
++      if (active && active != web_contents && !is_agent_page(active)) {
++        target = active;
++      }
++    }
++    if (!target) {
++      TabStripModel* tab_strip = browser->GetTabStripModel();
++      for (int i = 0; tab_strip && i < tab_strip->count(); ++i) {
++        content::WebContents* candidate = tab_strip->GetWebContentsAt(i);
++        if (candidate && candidate != web_contents &&
++            !is_agent_page(candidate)) {
++          target = candidate;
++          break;
++        }
++      }
++    }
++  }
++  base::DictValue result;
++  std::string error;
++  Profile* profile = Profile::FromWebUI(web_ui());
++  const bool ok = zsubera::AgentService::GetForProfile(profile)
++                      ->ContinueInterruptedTask(target, &error);
++  if (ok) {
++    error.clear();
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("interrupted-result", result);
++}
++
++void AgentUIHandler::HandleDismissInterruptedTask(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->DismissInterruptedTask();
++}
++
+ void AgentUIHandler::HandleStartBackgroundTask(const base::ListValue& args) {
+   AllowJavascript();
+   base::DictValue result;
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 2fb97a676cb5b..41dff96a4a1db 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -103,6 +103,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleRemoveSiteNote(const base::ListValue& args);
+   void HandleUpdateSiteNote(const base::ListValue& args);
+   void HandleRememberConclusion(const base::ListValue& args);
++  void HandleContinueInterruptedTask(const base::ListValue& args);
++  void HandleDismissInterruptedTask(const base::ListValue& args);
+   void HandleStartBackgroundTask(const base::ListValue& args);
+   void HandleCancelBackgroundTask(const base::ListValue& args);
+   void HandleResolveBackgroundConfirmation(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index fe0c51385655e..7eafc3c1bb551 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.14.0";
++inline constexpr char kZsuberaVersion[] = "0.15.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 0bcbf7d0d6e76..9cf08b6312f1e 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -66,6 +66,16 @@
+         </span>
+       </div>
+ 
++      <div id="interrupted-banner" class="banner" hidden>
++        <span id="interrupted-text"></span>
++        <span class="banner-actions">
++          <button id="interrupted-continue" type="button"
++              title="浠ヤ竴娆″叏鏂颁换鍔＄户缁笂娆¤涓柇鐨勪换鍔★細甯︿笂鍘熸剰鍥俱€佷笂娆￠〉闈㈠湴鍧€涓庝腑鏂墠杞ㄨ抗锛涗笉缁ф壙浠讳綍鏃ф巿鏉冩垨纭锛屽啓鎿嶄綔浠嶆寜褰撳墠绛栫暐閲嶆柊纭銆備細鍏抽棴鏃ф彁绀哄苟娓呮帀鎸佷箙鍖栫殑涓柇璁板綍">缁х画涓婃浠诲姟</button>
++          <button id="interrupted-dismiss" type="button"
++              title="涓嶅啀鎻愮ず杩欐涓柇鐨勪换鍔★紝鍚屾椂娓呮帀鎸佷箙鍖栫殑涓柇璁板綍">蹇界暐</button>
++        </span>
++      </div>
++
+       <section class="composer">
+         <div class="composer-head">
+           <label for="intent">浠诲姟鎰忓浘</label>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 1221d43febb75..b22cae3b2be51 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -156,6 +156,7 @@ interface AgentState {
+   alerts?: ScheduleAlert[];
+   templates?: TaskTemplate[];
+   site_notes?: SiteNote[];
++  interrupted?: InterruptedTask|null;
+   background?: BackgroundState|null;
+   unattended?: boolean;
+   conclusion: string;
+@@ -180,6 +181,17 @@ interface AgentState {
+   elapsed_ms?: number;
+ }
+ 
++interface InterruptedTask {
++  task_id?: string;
++  intent: string;
++  status?: string;
++  url?: string;
++  step?: number;
++  max_steps?: number;
++  tool_calls?: number;
++  updated_at?: number;
++}
++
+ interface HistorySession {
+   id: string;
+   intent: string;
+@@ -319,6 +331,12 @@ function main() {
+       getRequiredElement<HTMLButtonElement>('plan-edit-toggle');
+   const planRejectEl = getRequiredElement<HTMLButtonElement>('plan-reject');
+   const historyBanner = getRequiredElement<HTMLElement>('history-banner');
++  const interruptedBanner = getRequiredElement<HTMLElement>('interrupted-banner');
++  const interruptedTextEl = getRequiredElement<HTMLSpanElement>('interrupted-text');
++  const interruptedContinueEl =
++      getRequiredElement<HTMLButtonElement>('interrupted-continue');
++  const interruptedDismissEl =
++      getRequiredElement<HTMLButtonElement>('interrupted-dismiss');
+   const rerunEl = getRequiredElement<HTMLButtonElement>('rerun-session');
+   const restoreSessionTabsEl =
+       getRequiredElement<HTMLButtonElement>('restore-session-tabs');
+@@ -1302,8 +1320,42 @@ function main() {
+     }
+   }
+ 
++  // Crash/exit recovery banner (0.15.0): shown when the previous browser
++  // session ended with a manual task still running. Continuing starts a brand
++  // new task (fresh budget, no inherited authorization); dismissing clears the
++  // prompt and the persisted journal.
++  function renderInterrupted(it: InterruptedTask|null|undefined, running: boolean,
++                            viewingHistory: boolean) {
++    if (viewingHistory || !it || !it.intent) {
++      interruptedBanner.hidden = true;
++      return;
++    }
++    interruptedBanner.hidden = false;
++    const meta: string[] = [];
++    if (it.status) {
++      meta.push(it.status);
++    }
++    if (it.max_steps) {
++      meta.push(`宸叉墽琛?${it.step || 0}/${it.max_steps} 姝);
++    }
++    if (it.tool_calls) {
++      meta.push(`宸ュ叿 ${it.tool_calls} 娆);
++    }
++    const parts = [
++      '涓婃浠诲姟鏈甯哥粨鏉燂細' + clipText(it.intent, 40) +
++      (meta.length ? '锛? + meta.join('锛?) + '锛? : '') +
++      '銆傜户缁細寮€濮嬩竴娆″叏鏂扮殑浠诲姟锛堟柊棰勭畻銆佷笉缁ф壙鏃ф巿鏉冩垨纭锛夛紝鎴栧拷鐣ャ€?
++    ];
++    if (it.url) {
++      parts.push('涓婃椤甸潰锛? + clipText(it.url, 70));
++    }
++    interruptedTextEl.textContent = parts.join(' ');
++    interruptedContinueEl.disabled = running;
++  }
++
+   function renderState(state: AgentState, viewingHistory: boolean = false) {
+     const liveRunning = Boolean(latestState && latestState.running);
++    renderInterrupted(state.interrupted, liveRunning, viewingHistory);
+     statusEl.textContent = state.status || (state.running ? '杩愯涓? : '绌洪棽');
+     statusEl.classList.toggle('error', state.error !== '');
+     updateBudget(state);
+@@ -1999,6 +2051,29 @@ function main() {
+     chrome.send('rememberConclusion');
+   });
+ 
++  interruptedContinueEl.addEventListener('click', () => {
++    interruptedContinueEl.disabled = true;
++    statusEl.textContent = '姝ｅ湪缁х画涓婃鏈畬鎴愮殑浠诲姟鈥?;
++    statusEl.classList.remove('error');
++    chrome.send('continueInterruptedTask');
++  });
++
++  interruptedDismissEl.addEventListener('click', () => {
++    chrome.send('dismissInterruptedTask');
++  });
++
++  addWebUiListener('interrupted-result', (result: {ok: boolean, error?: string}) => {
++    if (result.ok) {
++      statusEl.textContent = '姝ｅ湪缁х画涓婃鏈畬鎴愮殑浠诲姟鈥?;
++      statusEl.classList.remove('error');
++    } else {
++      // Re-render from the latest state to restore the button's normal state.
++      interruptedContinueEl.disabled = Boolean(latestState && latestState.running);
++      statusEl.textContent = result.error || '鏃犳硶缁х画涓婃浠诲姟';
++      statusEl.classList.add('error');
++    }
++  });
++
+   addWebUiListener('site-note-result',
+                    (result: {ok: boolean, error?: string, origin?: string}) => {
+                      if (result.ok) {
