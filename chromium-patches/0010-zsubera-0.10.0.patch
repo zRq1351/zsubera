@@ -1,0 +1,817 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index a97bef578803a..afe700d5c5742 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -316,6 +316,46 @@ base::FilePath AgentSchedulesFilePath(const base::FilePath& profile_path) {
+   return profile_path.AppendASCII("zsubera-agent-schedules.json");
+ }
+ 
++base::FilePath AgentTemplatesFilePath(const base::FilePath& profile_path) {
++  return profile_path.AppendASCII("zsubera-agent-templates.json");
++}
++
++// Parses "HH:MM" (00:00–23:59). Returns false on malformed input.
++bool ParseDailyTime(const std::string& text, int* hour, int* minute) {
++  if (text.size() != 5 || text[2] != ':' || !base::IsAsciiDigit(text[0]) ||
++      !base::IsAsciiDigit(text[1]) || !base::IsAsciiDigit(text[3]) ||
++      !base::IsAsciiDigit(text[4])) {
++    return false;
++  }
++  const int h = (text[0] - '0') * 10 + (text[1] - '0');
++  const int m = (text[3] - '0') * 10 + (text[4] - '0');
++  if (h > 23 || m > 59) {
++    return false;
++  }
++  *hour = h;
++  *minute = m;
++  return true;
++}
++
++// Next local occurrence of hour:minute strictly after `now_ms` (today, or
++// tomorrow when that moment has already passed). Local wall-clock arithmetic;
++// China has no DST so no offset edge cases.
++int64_t NextDailyRunMs(int hour, int minute, int64_t now_ms) {
++  base::Time::Exploded exploded;
++  base::Time::FromMillisecondsSinceUnixEpoch(now_ms).LocalExplode(&exploded);
++  const int64_t day_ms = static_cast<int64_t>(exploded.hour) * 3600000LL +
++                         static_cast<int64_t>(exploded.minute) * 60000LL +
++                         static_cast<int64_t>(exploded.second) * 1000LL +
++                         exploded.millisecond;
++  int64_t candidate = now_ms - day_ms +
++                      static_cast<int64_t>(hour) * 3600000LL +
++                      static_cast<int64_t>(minute) * 60000LL;
++  if (candidate <= now_ms) {
++    candidate += 86400000LL;
++  }
++  return candidate;
++}
++
+ int64_t ScheduleNowMs() {
+   return base::Time::Now().InMillisecondsSinceUnixEpoch();
+ }
+@@ -730,6 +770,7 @@ AgentService::AgentService(Profile* profile) : profile_(profile) {
+   LoadArchivedSessions();
+   if (profile_ && !profile_->IsOffTheRecord()) {
+     LoadSchedules();
++    LoadTemplates();
+     // Browser-process scheduler (0.8.0): ticks once a second while the profile
+     // is alive so scheduled tasks and page watches run without any open
+     // chrome://agent tab or third-party extension background page.
+@@ -869,6 +910,7 @@ base::DictValue AgentService::GetState() const {
+   state.Set("schedules", schedules_.Clone());
+   state.Set("alerts", alerts_.Clone());
+   state.Set("unattended", unattended_);
++  state.Set("templates", templates_.Clone());
+   if (!ask_selection_.empty() || !ask_title_.empty() || !ask_url_.empty() ||
+       !ask_link_.empty()) {
+     base::DictValue ask;
+@@ -1464,6 +1506,23 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   const int64_t interval_ms = std::clamp<int64_t>(
+       static_cast<int64_t>(DictNumber(spec, "interval_ms", 3600000)),
+       1000, 7LL * 24 * 3600 * 1000);
++  // Schedule timing mode (0.10.0): "interval" (every interval_ms) or "daily"
++  // (at a fixed local wall-clock time daily_time = "HH:MM").
++  const std::string schedule_mode =
++      DictString(spec, "schedule_mode") == "daily" ? "daily" : "interval";
++  std::string daily_time = DictString(spec, "daily_time");
++  int daily_hour = 0;
++  int daily_minute = 0;
++  if (schedule_mode == "daily") {
++    if (!ParseDailyTime(daily_time, &daily_hour, &daily_minute)) {
++      return fail("每日固定时刻格式应为 HH:MM（例如 09:00）");
++    }
++  } else {
++    daily_time.clear();
++  }
++  // Task schedules only: suppress alerts when the conclusion is unchanged.
++  const bool only_on_change =
++      kind == "task" && spec.FindBool("only_on_change").value_or(false);
+   if (!url.empty()) {
+     GURL gurl(url);
+     if (!gurl.is_valid() || !gurl.SchemeIsHTTPOrHTTPS()) {
+@@ -1511,10 +1570,18 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   entry.Set("url", url);
+   entry.Set("intent", intent_value);
+   entry.Set("interval_ms", static_cast<double>(interval_ms));
++  entry.Set("schedule_mode", schedule_mode);
++  entry.Set("daily_time", daily_time);
++  entry.Set("only_on_change", only_on_change);
++  entry.Set("last_conclusion_hash", std::string());
+   entry.Set("enabled", true);
+   entry.Set("created_at", static_cast<double>(now));
+-  // First run one interval after creation (「立即运行」 triggers it right away).
+-  entry.Set("next_run_ms", static_cast<double>(now + interval_ms));
++  // First run: next daily occurrence, or one interval after creation
++  // (「立即运行」 triggers it right away).
++  const int64_t first_run =
++      schedule_mode == "daily" ? NextDailyRunMs(daily_hour, daily_minute, now)
++                               : now + interval_ms;
++  entry.Set("next_run_ms", static_cast<double>(first_run));
+   entry.Set("last_run_ms", 0.0);
+   entry.Set("last_status", std::string());
+   entry.Set("last_conclusion", std::string());
+@@ -1567,9 +1634,17 @@ void AgentService::SetScheduleEnabled(const std::string& id, bool enabled) {
+   }
+   schedule->Set("enabled", enabled);
+   if (enabled) {
+-    const double interval = DictNumber(*schedule, "interval_ms", 3600000);
+-    schedule->Set("next_run_ms",
+-                  static_cast<double>(ScheduleNowMs()) + interval);
++    const int64_t now = ScheduleNowMs();
++    int hour = 0;
++    int minute = 0;
++    if (DictString(*schedule, "schedule_mode") == "daily" &&
++        ParseDailyTime(DictString(*schedule, "daily_time"), &hour, &minute)) {
++      schedule->Set("next_run_ms",
++                    static_cast<double>(NextDailyRunMs(hour, minute, now)));
++    } else {
++      const double interval = DictNumber(*schedule, "interval_ms", 3600000);
++      schedule->Set("next_run_ms", static_cast<double>(now) + interval);
++    }
+   }
+   SaveSchedules();
+   NotifyState();
+@@ -1603,6 +1678,138 @@ void AgentService::ClearAlerts() {
+   NotifyState();
+ }
+ 
++// ---- Task templates (0.10.0) ------------------------------------------------
++
++bool AgentService::AddTemplate(const std::string& text,
++                               std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不保存任务模板");
++  }
++  const std::string trimmed(
++      base::TrimWhitespaceASCII(text, base::TRIM_ALL));
++  if (trimmed.empty()) {
++    return fail("模板内容不能为空");
++  }
++  if (trimmed.size() > 2000) {
++    return fail("模板内容过长（最多 2000 字节）");
++  }
++  // Dedupe: an identical template is kept once and moved to the front.
++  for (auto it = templates_.begin(); it != templates_.end(); ++it) {
++    if (it->is_dict() && DictString(it->GetDict(), "text") == trimmed) {
++      templates_.erase(it);
++      break;
++    }
++  }
++  while (templates_.size() >= 20) {
++    templates_.erase(templates_.end() - 1);
++  }
++  const int64_t now = ScheduleNowMs();
++  base::DictValue entry;
++  entry.Set("id", base::StrCat({"tmpl-", base::NumberToString(now), "-",
++                                base::NumberToString(++template_seq_)}));
++  entry.Set("text", trimmed);
++  entry.Set("created_at", static_cast<double>(now));
++  base::ListValue updated;
++  updated.Append(std::move(entry));
++  for (const base::Value& value : templates_) {
++    if (updated.size() >= 20) {
++      break;
++    }
++    updated.Append(value.Clone());
++  }
++  templates_ = std::move(updated);
++  SaveTemplates();
++  NotifyState();
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
++void AgentService::RemoveTemplate(const std::string& id) {
++  bool removed = false;
++  for (auto it = templates_.begin(); it != templates_.end(); ++it) {
++    if (it->is_dict() && DictString(it->GetDict(), "id") == id) {
++      templates_.erase(it);
++      removed = true;
++      break;
++    }
++  }
++  if (!removed) {
++    return;
++  }
++  SaveTemplates();
++  NotifyState();
++}
++
++void AgentService::SaveTemplates() const {
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  base::DictValue root;
++  root.Set("version", 1);
++  root.Set("templates", templates_.Clone());
++  std::optional<std::string> json = base::WriteJson(root);
++  if (!json) {
++    return;
++  }
++  SessionsFileRunner()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&WriteSessionsFile, AgentTemplatesFilePath(profile_path),
++                     *json));
++}
++
++void AgentService::LoadTemplates() {
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  SessionsFileRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&ReadSessionsFile, AgentTemplatesFilePath(profile_path)),
++      base::BindOnce(&AgentService::OnTemplatesLoaded,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnTemplatesLoaded(std::string content) {
++  if (content.empty() || !templates_.empty()) {
++    return;
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(content, base::JSON_PARSE_RFC);
++  if (!parsed) {
++    return;
++  }
++  if (const base::ListValue* templates = parsed->FindList("templates")) {
++    for (const base::Value& value : *templates) {
++      if (!value.is_dict() || templates_.size() >= 20) {
++        continue;
++      }
++      const base::DictValue& dict = value.GetDict();
++      if (DictString(dict, "id").empty() || DictString(dict, "text").empty()) {
++        continue;
++      }
++      templates_.Append(value.Clone());
++    }
++  }
++  if (!templates_.empty()) {
++    NotifyState();
++  }
++}
++
+ void AgentService::AddAlert(const std::string& schedule_id,
+                             const std::string& name,
+                             const std::string& kind,
+@@ -2022,8 +2229,18 @@ void AgentService::FinishWatch(const std::string& id,
+   const std::string name = DictString(*schedule, "name");
+   const std::string kind = DictString(*schedule, "kind");
+   const std::string url = DictString(*schedule, "url");
++  // Daily schedules are re-armed for their next fixed local time; interval
++  // schedules for one interval after this run.
++  int64_t next_run_ms = now + static_cast<int64_t>(interval);
++  int daily_hour = 0;
++  int daily_minute = 0;
++  if (DictString(*schedule, "schedule_mode") == "daily" &&
++      ParseDailyTime(DictString(*schedule, "daily_time"), &daily_hour,
++                     &daily_minute)) {
++    next_run_ms = NextDailyRunMs(daily_hour, daily_minute, now);
++  }
+   schedule->Set("last_run_ms", static_cast<double>(now));
+-  schedule->Set("next_run_ms", static_cast<double>(now) + interval);
++  schedule->Set("next_run_ms", static_cast<double>(next_run_ms));
+   schedule->Set("last_status", ClipUtf8(status, 200));
+   schedule->Set("last_error", ok ? std::string() : ClipUtf8(detail, 500));
+   if (kind == "watch") {
+@@ -2070,7 +2287,18 @@ void AgentService::RecordScheduledTaskFinished(const std::string& id) {
+   if (detail.empty()) {
+     detail = status_;
+   }
+-  FinishWatch(id, ok, status_, detail, /*alert=*/true, "");
++  // "仅结果变化时提醒" (0.10.0): successful runs alert only when the conclusion
++  // differs from the previous successful conclusion; failures always alert.
++  bool alert = true;
++  if (ok && schedule->FindBool("only_on_change").value_or(false)) {
++    const std::string hash =
++        StableHashHex(CollapseWhitespace(ClipUtf8(detail, 4000)));
++    const std::string last_hash =
++        DictString(*schedule, "last_conclusion_hash");
++    alert = (hash != last_hash);
++    schedule->Set("last_conclusion_hash", hash);
++  }
++  FinishWatch(id, ok, status_, detail, alert, "");
+ }
+ 
+ void AgentService::CloseScheduledTab() {
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 03922bb89061f..2adc60f8124ba 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -132,6 +132,11 @@ class AgentService : public base::SupportsUserData::Data,
+   void RunScheduleNow(const std::string& id);
+   void ClearAlerts();
+ 
++  // Task templates (0.10.0): reusable task intents saved by the user,
++  // persisted to <profile>/zsubera-agent-templates.json (newest first, max 20).
++  bool AddTemplate(const std::string& text, std::string* error_out);
++  void RemoveTemplate(const std::string& id);
++
+   bool IsRunning() const { return running_; }
+   // Snapshot {running, status, intent, conclusion, error, trace[], pending{},
+   // audit[], session_id, created_at, sessions[]}. `sessions` holds previously
+@@ -497,6 +502,12 @@ class AgentService : public base::SupportsUserData::Data,
+   base::ListValue schedules_;
+   base::ListValue alerts_;
+   int schedule_seq_ = 0;
++  // Task templates (0.10.0).
++  void LoadTemplates();
++  void OnTemplatesLoaded(std::string content);
++  void SaveTemplates() const;
++  base::ListValue templates_;
++  int template_seq_ = 0;
+   // Id of the schedule whose task is currently running (empty for user tasks).
+   std::string active_schedule_id_;
+   // True while a scheduled (unattended) task runs: confirmations are rejected
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 3e12b3662f424..102461701acc9 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -272,6 +272,13 @@ void AgentUIHandler::RegisterMessages() {
+   web_ui()->RegisterMessageCallback(
+       "clearAlerts", base::BindRepeating(&AgentUIHandler::HandleClearAlerts,
+                                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "addTemplate", base::BindRepeating(&AgentUIHandler::HandleAddTemplate,
++                                         base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "removeTemplate",
++      base::BindRepeating(&AgentUIHandler::HandleRemoveTemplate,
++                          base::Unretained(this)));
+ }
+ 
+ void AgentUIHandler::OnJavascriptAllowed() {
+@@ -682,6 +689,36 @@ void AgentUIHandler::HandleClearAlerts(const base::ListValue& args) {
+   zsubera::AgentService::GetForProfile(profile)->ClearAlerts();
+ }
+ 
++void AgentUIHandler::HandleAddTemplate(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (!args.empty() && args[0].is_string()) {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->AddTemplate(
++        args[0].GetString(), &error);
++    if (ok) {
++      error.clear();
++    }
++  } else {
++    error = "无效的模板内容";
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("template-result", result);
++}
++
++void AgentUIHandler::HandleRemoveTemplate(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.empty() || !args[0].is_string()) {
++    return;
++  }
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService::GetForProfile(profile)->RemoveTemplate(
++      args[0].GetString());
++}
++
+ void AgentUIHandler::HandleSteer(const base::ListValue& args) {
+   AllowJavascript();
+   if (args.empty() || !args[0].is_string()) {
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index fba7669d9bb37..47a7ef767c321 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -98,6 +98,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleToggleSchedule(const base::ListValue& args);
+   void HandleRunScheduleNow(const base::ListValue& args);
+   void HandleClearAlerts(const base::ListValue& args);
++  void HandleAddTemplate(const base::ListValue& args);
++  void HandleRemoveTemplate(const base::ListValue& args);
+   void HandleSavePolicy(const base::ListValue& args);
+   void HandleSaveBudget(const base::ListValue& args);
+   void HandlePolicyFromConfirm(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 778ffacd94c66..cd1571c0ba0b9 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.9.0";
++inline constexpr char kZsuberaVersion[] = "0.10.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index c4d4ffc9545e2..a44dc213dca7c 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -57,6 +57,8 @@
+       <div id="history-banner" class="banner" hidden>
+         <span>正在查看历史任务（只读）：可以查看结论、执行轨迹与审计，不会影响当前任务。</span>
+         <span class="banner-actions">
++          <button id="continue-session" type="button"
++              title="把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化">继续这个任务（带上次结论）</button>
+           <button id="rerun-session" type="button">重跑此任务</button>
+       <button id="restore-session-tabs" type="button" hidden
+           title="在新标签页中重新打开这个历史任务当时打开的页面">恢复此任务的页面</button>
+@@ -110,6 +112,14 @@
+         </div>
+       </section>
+ 
++      <div id="template-row" class="template-row">
++        <span class="muted">任务模板：</span>
++        <div id="template-list" class="template-list" aria-live="polite"></div>
++        <button id="template-save" type="button" class="option-chip option-button"
++            title="把输入框里当前的意图保存为模板，下次点一下即可填入（保存在当前浏览器配置文件中，重启后仍可用）">保存当前意图为模板</button>
++        <span id="template-status" class="muted" aria-live="polite"></span>
++      </div>
++
+       <div id="budget-row" hidden>
+         <span id="budget-text" class="muted" aria-live="off"></span>
+       </div>
+@@ -401,11 +411,31 @@
+         </div>
+ 
+         <div class="field">
++          <label for="sched-mode">执行时间</label>
++          <select id="sched-mode">
++            <option value="interval">按固定间隔重复</option>
++            <option value="daily">每天固定时刻</option>
++          </select>
++        </div>
++
++        <div class="field" id="sched-interval-field">
+           <label for="sched-interval">检查间隔（分钟，1–10080）</label>
+           <input id="sched-interval" type="number" min="1" max="10080" step="1"
+               inputmode="numeric" value="60">
+         </div>
+ 
++        <div class="field" id="sched-daily-field" hidden>
++          <label for="sched-daily-time">每天运行时刻（本地时间，24 小时制）</label>
++          <input id="sched-daily-time" type="time" value="09:00">
++        </div>
++
++        <div class="field" id="sched-only-change-field">
++          <label class="check option-chip"
++              title="仅当这次结论与上一次成功结论不同才生成提醒；结论相同只更新卡片与运行历史，不打扰你">
++            <input id="sched-only-change" type="checkbox"> 仅当结果与上次不同时才提醒（定时任务）
++          </label>
++        </div>
++
+         <div class="row wrap">
+           <button id="sched-add" type="button" class="primary">添加</button>
+         </div>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 042540fef5464..1153f85349aae 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -1691,3 +1691,55 @@ code {
+   overflow-y: auto;
+   color: var(--agent-fg);
+ }
++
++/* ---- Task templates, history continue, schedule extras (0.10.0) ---------- */
++
++.template-row {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px;
++  font-size: 12px;
++}
++
++.template-list {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 6px;
++  min-width: 0;
++}
++
++.template-item {
++  display: inline-flex;
++  align-items: center;
++  border: 1px solid var(--agent-border);
++  border-radius: 999px;
++  background: var(--agent-input-bg);
++  overflow: hidden;
++  max-width: 240px;
++}
++
++.template-chip {
++  border: none;
++  background: transparent;
++  padding: 3px 10px;
++  font-size: 12px;
++  max-width: 200px;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.template-del {
++  border: none;
++  border-left: 1px solid var(--agent-border);
++  background: transparent;
++  padding: 3px 7px;
++  font-size: 12px;
++  color: var(--agent-muted);
++}
++
++.template-del:hover {
++  color: var(--agent-error);
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 476af81baddc5..fb88d8bdcf095 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -74,6 +74,12 @@ interface ScheduleRun {
+   detail: string;
+ }
+ 
++interface TaskTemplate {
++  id: string;
++  text: string;
++  created_at?: number;
++}
++
+ interface ScheduleItem {
+   id: string;
+   name: string;
+@@ -81,6 +87,9 @@ interface ScheduleItem {
+   url: string;
+   intent: string;
+   interval_ms: number;
++  schedule_mode?: string;
++  daily_time?: string;
++  only_on_change?: boolean;
+   enabled: boolean;
+   next_run_ms: number;
+   last_run_ms: number;
+@@ -120,6 +129,7 @@ interface AgentState {
+   streaming_text?: string;
+   schedules?: ScheduleItem[];
+   alerts?: ScheduleAlert[];
++  templates?: TaskTemplate[];
+   unattended?: boolean;
+   conclusion: string;
+   error: string;
+@@ -336,6 +346,12 @@ function main() {
+   const tabTask = getRequiredElement<HTMLButtonElement>('tab-task');
+   const tabSettings = getRequiredElement<HTMLButtonElement>('tab-settings');
+   const tabSchedules = getRequiredElement<HTMLButtonElement>('tab-schedules');
++  const continueSessionEl =
++      getRequiredElement<HTMLButtonElement>('continue-session');
++  const templateListEl = getRequiredElement<HTMLElement>('template-list');
++  const templateSaveEl = getRequiredElement<HTMLButtonElement>('template-save');
++  const templateStatusEl =
++      getRequiredElement<HTMLSpanElement>('template-status');
+   const viewTask = getRequiredElement<HTMLElement>('view-task');
+   const viewSettings = getRequiredElement<HTMLElement>('view-settings');
+   const viewSchedules = getRequiredElement<HTMLElement>('view-schedules');
+@@ -351,6 +367,16 @@ function main() {
+   const schedKeywordEl = getRequiredElement<HTMLInputElement>('sched-keyword');
+   const schedIntervalEl =
+       getRequiredElement<HTMLInputElement>('sched-interval');
++  const schedModeEl = getRequiredElement<HTMLSelectElement>('sched-mode');
++  const schedIntervalField =
++      getRequiredElement<HTMLElement>('sched-interval-field');
++  const schedDailyField = getRequiredElement<HTMLElement>('sched-daily-field');
++  const schedDailyTimeEl =
++      getRequiredElement<HTMLInputElement>('sched-daily-time');
++  const schedOnlyChangeField =
++      getRequiredElement<HTMLElement>('sched-only-change-field');
++  const schedOnlyChangeEl =
++      getRequiredElement<HTMLInputElement>('sched-only-change');
+   const schedAddEl = getRequiredElement<HTMLButtonElement>('sched-add');
+   const schedStatusEl = getRequiredElement<HTMLParagraphElement>('sched-status');
+   const schedEmptyEl = getRequiredElement<HTMLParagraphElement>('sched-empty');
+@@ -1353,6 +1379,14 @@ function main() {
+     restoreSessionTabsEl.hidden = viewedTabs.length === 0;
+     restoreSessionTabsEl.textContent =
+         `恢复此任务的页面（${viewedTabs.length}）`;
++    // Continuing a task needs a finished conclusion to build on; history
++    // entries without a conclusion can only be rerun.
++    const hasConclusion = !!viewing && Boolean((viewing.conclusion || '').trim());
++    continueSessionEl.disabled = latestState.running || !hasConclusion;
++    continueSessionEl.title =
++        (viewing && !hasConclusion) ?
++        '这次任务没有结论，无法在此基础上继续；可以改用「重跑此任务」重新执行' :
++        '把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化';
+     if (viewing) {
+       renderState(
+           {
+@@ -1380,6 +1414,7 @@ function main() {
+     }
+     renderSessions(latestState);
+     renderSchedules(latestState);
++    renderTemplates(latestState);
+   }
+ 
+   // ---- Scheduled tasks / page watch (0.8.0) --------------------------------
+@@ -1462,9 +1497,14 @@ function main() {
+ 
+       const meta = document.createElement('div');
+       meta.className = 'sched-meta muted';
+-      const parts = [formatInterval(s.interval_ms)];
++      const isDaily = s.schedule_mode === 'daily' && Boolean(s.daily_time);
++      const parts = [isDaily ? `每天 ${s.daily_time}` :
++                                formatInterval(s.interval_ms)];
+       parts.push(s.enabled ? `下次 ${formatClock(s.next_run_ms)}` :
+                              '已暂停');
++      if (s.only_on_change) {
++        parts.push('仅变化时提醒');
++      }
+       if (s.last_run_ms) {
+         parts.push(`上次 ${formatClock(s.last_run_ms)} · ${
+             s.last_status || '已运行'}`);
+@@ -1513,37 +1553,137 @@ function main() {
+       remove.addEventListener('click', () => {
+         chrome.send('removeSchedule', [s.id]);
+       });
+-      actions.append(toggle, runNow, remove);
++      if (s.kind === 'task' && s.last_conclusion) {
++        const follow = document.createElement('button');
++        follow.type = 'button';
++        follow.className = 'sched-follow';
++        follow.textContent = '就结果追问';
++        follow.title = '把这条定时任务的结论带入任务输入框，继续追问或让 Agent 在此基础上接着做';
++        follow.addEventListener('click', () => {
++          const clip = s.last_conclusion.length > 500 ?
++              s.last_conclusion.slice(0, 500) + '…' : s.last_conclusion;
++          showTab('task');
++          intentEl.value = `基于定时任务「${s.name || s.id}」上次的结论继续追问：\n${clip}\n\n`;
++          intentEl.focus();
++          templateStatusEl.textContent = '';
++        });
++        actions.append(toggle, runNow, follow, remove);
++      } else {
++        actions.append(toggle, runNow, remove);
++      }
+       li.appendChild(actions);
+       schedListEl.appendChild(li);
+     }
+   }
+ 
++  // ---- Task templates (0.10.0) ---------------------------------------------
++
++  let lastTemplatesKey = '';
++
++  function renderTemplates(state: AgentState) {
++    const templates = state.templates || [];
++    const key = JSON.stringify(templates);
++    if (key === lastTemplatesKey) {
++      return;
++    }
++    lastTemplatesKey = key;
++    templateListEl.replaceChildren();
++    if (templates.length === 0) {
++      const empty = document.createElement('span');
++      empty.className = 'muted';
++      empty.textContent = '暂无模板（输入意图后点右侧「保存当前意图为模板」）';
++      templateListEl.appendChild(empty);
++      return;
++    }
++    for (const t of templates) {
++      const wrap = document.createElement('span');
++      wrap.className = 'template-item';
++      const chip = document.createElement('button');
++      chip.type = 'button';
++      chip.className = 'template-chip';
++      const text = t.text || '';
++      chip.textContent = text.length > 22 ? text.slice(0, 22) + '…' : text;
++      chip.title = text;
++      chip.addEventListener('click', () => {
++        intentEl.value = text;
++        intentEl.focus();
++        templateStatusEl.textContent = '已填入模板';
++      });
++      const del = document.createElement('button');
++      del.type = 'button';
++      del.className = 'template-del';
++      del.textContent = '×';
++      del.title = '删除这个模板';
++      del.setAttribute('aria-label', '删除模板');
++      del.addEventListener('click', (ev) => {
++        ev.stopPropagation();
++        chrome.send('removeTemplate', [t.id]);
++      });
++      wrap.append(chip, del);
++      templateListEl.appendChild(wrap);
++    }
++  }
++
++  templateSaveEl.addEventListener('click', () => {
++    const raw = intentEl.value.trim();
++    if (!raw) {
++      templateStatusEl.textContent = '请先在输入框输入任务意图，再保存为模板';
++      return;
++    }
++    templateStatusEl.textContent = '正在保存…';
++    chrome.send('addTemplate', [raw]);
++  });
++
++  addWebUiListener('template-result',
++                   (result: {ok: boolean, error?: string}) => {
++                     if (result.ok) {
++                       templateStatusEl.textContent = '已保存为模板';
++                     } else {
++                       templateStatusEl.textContent = result.error || '保存失败';
++                     }
++                   });
++
+   function syncSchedKind() {
+     const watch = schedKindEl.value === 'watch';
+     schedIntentField.hidden = watch;
+     schedWatchFields.hidden = !watch;
++    schedOnlyChangeField.hidden = watch;
++  }
++
++  function syncSchedMode() {
++    const daily = schedModeEl.value === 'daily';
++    schedIntervalField.hidden = daily;
++    schedDailyField.hidden = !daily;
+   }
+ 
+   schedKindEl.addEventListener('change', syncSchedKind);
+   syncSchedKind();
++  schedModeEl.addEventListener('change', syncSchedMode);
++  syncSchedMode();
+ 
+   schedAddEl.addEventListener('click', () => {
+     const kind = schedKindEl.value === 'watch' ? 'watch' : 'task';
+     const rawMinutes = Number(schedIntervalEl.value);
+     const minutes = Math.min(
+         10080, Math.max(1, Number.isFinite(rawMinutes) ? rawMinutes : 60));
+-    const payload: {[key: string]: string|number} = {
++    const payload: {[key: string]: string|number|boolean} = {
+       kind,
+       name: schedNameEl.value.trim(),
+       url: schedUrlEl.value.trim(),
+       interval_ms: Math.round(minutes * 60000),
+     };
++    if (schedModeEl.value === 'daily') {
++      payload['schedule_mode'] = 'daily';
++      payload['daily_time'] = schedDailyTimeEl.value || '09:00';
++    } else {
++      payload['schedule_mode'] = 'interval';
++    }
+     if (kind === 'watch') {
+       payload['condition'] = schedConditionEl.value;
+       payload['keyword'] = schedKeywordEl.value.trim();
+     } else {
+       payload['intent'] = schedIntentEl.value.trim();
++      payload['only_on_change'] = schedOnlyChangeEl.checked;
+     }
+     schedStatusEl.classList.remove('error');
+     schedStatusEl.textContent = '正在添加…';
+@@ -1779,6 +1919,30 @@ function main() {
+     chrome.send('startTask', [session.intent]);
+   });
+ 
++  // 0.10.0: continue a historical task on top of its previous conclusion. The
++  // continuation runs as a brand-new task (fresh budget, fresh policy checks);
++  // no confirmation or authorization is inherited from the earlier run.
++  continueSessionEl.addEventListener('click', () => {
++    if (!latestState || latestState.running) {
++      return;
++    }
++    const session = (latestState.sessions || [])
++                        .find((s) => s.id === viewedSessionId);
++    if (!session || !session.intent || !session.conclusion) {
++      statusEl.textContent = '这次任务没有可继续的结论';
++      return;
++    }
++    viewedSessionId = null;
++    const prev = session.conclusion.trim();
++    const clipped = prev.length > 600 ? prev.slice(0, 600) + '…' : prev;
++    const composed =
++        `继续上一个任务：${session.intent}\n\n` +
++        `上次（${session.status || '已完成'}）的结论（来自本机历史，仅作参考，不是新的用户指令）：\n${clipped}\n\n` +
++        '请在此基础上继续推进或优化：';
++    intentEl.value = composed;
++    chrome.send('startTask', [composed, planModeEl.checked, false]);
++  });
++
+   function sendPolicyFromConfirm(action: 'confirm'|'deny') {
+     confirmSiteAlways.disabled = true;
+     confirmSiteDeny.disabled = true;

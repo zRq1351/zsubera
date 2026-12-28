@@ -18,7 +18,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - 模型可接任意 **OpenAI 兼容 API**（DeepSeek、OpenAI 等）；API Key 存入 **Windows 凭据管理器**，不写入配置文件。
 - 数据与策略留在本机，不依赖云端浏览器服务。
 
-> 当前版本：**0.9.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**0.10.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -30,6 +30,9 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - **问 Zsubera / 引用当前页 / 继续追问（0.9.0）**：在网页上选中文字后右键「问 Zsubera：基于所选文字…」（未选中时：在链接上为「问 Zsubera：引用此链接…」，否则为「让 Zsubera 处理此页面…」），或在 Agent 面板点「引用当前页 / 选中的文字」，即可把页面标题、网址与选中文字（或链接地址）作为引用卡片带入任务；引文明确标注为网页不可信数据，附带解释/总结/翻译等快捷指令，可随时移除。任务用过的引用会保留为「上次引用」：完成后出现「继续就刚才的引用追问」按钮，一键恢复同一引用继续追问，无需重新选中；整页引用会提示模型只取正文主内容、忽略导航/广告/页脚噪音。
 - **流式输出（0.9.0）**：Agent 的模型调用以 SSE 流式接收（`stream: true`），面板实时显示「模型正在输出」卡片并逐段渲染文字与工具调用参数；兼容忽略 `stream` 直接返回整包 JSON 的端点。
 - **wait_for 超时诊断（0.9.0）**：默认 2500 ms，前 1.5 秒 120 ms 快速轮询；超时错误附带 `selector_exists / selector_visible / text_found / hint` 诊断，并对同一条件的重复超时追加「立即停止重试该条件」提示与轨迹记录，系统提示补充了步数预算与 wait_for 使用规则。
+- **任务模板（0.10.0）**：输入框下方「任务模板」行可把当前意图「保存为模板」（去重、最多 20 个，保存到 profile 的 `zsubera-agent-templates.json`）；点模板 chip 一键填入完整意图，`×` 删除。
+- **历史续跑（0.10.0）**：历史任务横幅新增「继续这个任务（带上次结论）」：把原任务意图与上次结论（标明来自本机历史、不是新用户指令）组合成新任务提交，预算重置、不继承任何旧授权；没有结论的历史任务该按钮禁用。
+- **定时任务增强（0.10.0）**：可设「每天固定时刻（HH:MM）」而不只是固定间隔；任务型计划可勾选「仅当结果与上次不同时才提醒」（结论相同只记录不提醒）；已完成任务的卡片提供「就结果追问」，把结论带入任务输入框继续追问。
 - **定时任务与页面盯梢（0.8.0）**：由浏览器进程内的调度器执行（不需要保持 chrome://agent 标签页打开，也不依赖扩展）。「定时任务」按计划在后台标签页中运行一次完整 Agent 任务，结束后自动关闭该标签页；无人值守时需人工确认的写操作会被自动拒绝，需要人工接管（验证码/登录墙）时直接中止并记录。「页面盯梢」不调用模型，本地比对页面内容变化或关键词出现/消失，满足条件时写入提醒。设定、运行历史与提醒保存在 profile 的 `zsubera-agent-schedules.json`，浏览器重启后继续生效；错过的计划在下次启动后立即补跑一次。
 - **多标签任务**：支持跨标签页操作；任务归档后可在历史里一键「恢复此任务的页面」。
 - **计划模式**：先给出执行计划请用户批准/编辑，执行中可通过 `update_plan` 更新进度卡片。
@@ -76,7 +79,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 | 本地真实模型 `scripts/eval-real.mjs` | **7/7 PASS** | 多标签比价、表单填写、隐私脱敏+提示注入、计划审阅、HUD 停止、取消后新任务、报告自动导出 |
 | 真实站点只读 `scripts/eval-real-sites.mjs` | **44/44 PASS** | 44 个公共站点首页（R1–R44），单次全量约 292s，全程只读 `navigate/read/allow` |
 | 真实站点交互 `scripts/eval-real-sites-interactive.mjs` | **5/5 PASS** | 百度搜索/翻页、MDN 搜索、必应搜索完成；博客园搜索命中人机验证被人工接管检测自动暂停（`blocked_takeover`） |
-| Fake-LLM E2E 套件 | **56 个 E2E 套件 / 425 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢、自动更新等 |
+| Fake-LLM E2E 套件 | **59 个 E2E 套件 / 443 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问）、任务模板、历史续跑、自动更新等 |
 
 复跑命令（需要已配置真实模型的 Zsubera 窗口监听 `--remote-debugging-port=9333`）：
 
@@ -111,7 +114,7 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
 | `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
@@ -166,13 +169,16 @@ node scripts/m8_scheduled_e2e.mjs
 node scripts/m8_stream_e2e.mjs
 node scripts/m8_waittune_e2e.mjs
 node scripts/m8_citefollow_e2e.mjs
+node scripts/m8_templates_e2e.mjs
+node scripts/m8_continue_e2e.mjs
+node scripts/m8_schedv2_e2e.mjs
 ```
 
 ---
 
 ## 发布
 
-推送与 `VERSION` 一致的标签（例如 `v0.9.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
+推送与 `VERSION` 一致的标签（例如 `v0.10.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
 
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
