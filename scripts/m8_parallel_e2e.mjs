@@ -187,6 +187,7 @@ const READ = `(() => {
     bgConclusion: txt('#bg-conclusion'),
     bgConfirmHidden: document.querySelector('#bg-confirm').hidden,
     bgConfirmSummary: txt('#bg-confirm-summary'),
+    bgConfirmCountdown: txt('#bg-confirm-countdown'),
     bgCancelHidden: document.querySelector('#bg-cancel').hidden,
     bgTraceCount: document.querySelectorAll('#bg-trace li').length,
     chips: Array.from(document.querySelectorAll('.session-chip')).map((c) =>
@@ -325,12 +326,21 @@ async function main() {
     // 4) Background task needing confirmation: approve from the background card.
     await setIntent('后台确认任务：点击页面上的跨站链接');
     await clickBackground();
+    // A cold background worker (spawned agentd + copied-tab load + streamed
+    // model turn) can take a while under parallel load: allow up to 45 s.
     let confirmSnap = await waitUi(ac, (s) => !s.bgHidden && !s.bgConfirmHidden &&
-        s.bgConfirmSummary.length > 0, 20000);
-    check('background worker surfaces its own confirmation card in the background panel',
+        s.bgConfirmSummary.length > 0, 45000);
+    check('background worker surfaces its own confirmation card (summary + live countdown)',
           !confirmSnap.bgConfirmHidden && confirmSnap.bgIntent.includes('后台确认任务') &&
-          confirmSnap.bgConfirmSummary.length > 0 && !confirmSnap.bgCancelHidden,
-          JSON.stringify({summary: confirmSnap.bgConfirmSummary.slice(0, 50)}));
+          confirmSnap.bgConfirmSummary.length > 0 && !confirmSnap.bgCancelHidden &&
+          confirmSnap.bgConfirmCountdown.includes('确认有效期剩余') &&
+          confirmSnap.bgConfirmCountdown.includes('秒'),
+          JSON.stringify({summary: confirmSnap.bgConfirmSummary.slice(0, 40),
+                          countdown: confirmSnap.bgConfirmCountdown,
+                          bgStatus: confirmSnap.bgStatus, bgHidden: confirmSnap.bgHidden,
+                          bgConfirmHidden: confirmSnap.bgConfirmHidden,
+                          bgConclusion: confirmSnap.bgConclusion.slice(0, 40),
+                          bgIntent: confirmSnap.bgIntent.slice(0, 30)}));
     await ac.ev(`(() => { document.getElementById('bg-approve').click(); return true; })()`);
     end = await waitUi(ac, (s) => !s.bgHidden && s.bgConclusion.includes('后台确认完成') &&
         s.bgStatus === '已完成' && s.bgConfirmHidden && s.bgCancelHidden, 25000);

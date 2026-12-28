@@ -1,0 +1,335 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 150f99887e3be..2af8ca96be317 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1059,11 +1059,17 @@ void AskAgentWithContext(content::WebContents* page,
+ 
+ int64_t AgentService::EffectiveElapsedMs(int64_t now_ms) const {
+   if (running_ && task_started_ms_ > 0) {
+-    int64_t paused = takeover_paused_ms_;
++    int64_t paused = takeover_paused_ms_ + confirm_hold_paused_ms_;
+     if (awaiting_takeover_ && takeover_started_ms_ > 0 &&
+         now_ms > takeover_started_ms_) {
+       paused += now_ms - takeover_started_ms_;
+     }
++    // Time spent held on a scheduled task's confirmation card is not billed
++    // to the task's elapsed budget (0.12.0).
++    if (hold_confirm_active_ && confirm_hold_started_ms_ > 0 &&
++        now_ms > confirm_hold_started_ms_) {
++      paused += now_ms - confirm_hold_started_ms_;
++    }
+     return std::max<int64_t>(0, now_ms - task_started_ms_ - paused);
+   }
+   return task_duration_ms_;
+@@ -1213,6 +1219,10 @@ void AgentService::CleanupAfterTask() {
+   // Scheduled task bookkeeping: record the outcome on the schedule, then close
+   // the background tab the scheduler opened for it (never a user tab).
+   unattended_ = false;
++  hold_confirm_for_scheduled_ = false;
++  hold_confirm_active_ = false;
++  confirm_hold_started_ms_ = 0;
++  confirm_hold_paused_ms_ = 0;
+   if (!active_schedule_id_.empty()) {
+     const std::string sid = active_schedule_id_;
+     active_schedule_id_.clear();
+@@ -1558,6 +1568,9 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   // Task schedules only: suppress alerts when the conclusion is unchanged.
+   const bool only_on_change =
+       kind == "task" && spec.FindBool("only_on_change").value_or(false);
++  // Task schedules only: hold for human confirmation instead of auto-denying.
++  const bool hold_confirm =
++      kind == "task" && spec.FindBool("hold_confirm").value_or(false);
+   if (!url.empty()) {
+     GURL gurl(url);
+     if (!gurl.is_valid() || !gurl.SchemeIsHTTPOrHTTPS()) {
+@@ -1608,6 +1621,7 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   entry.Set("schedule_mode", schedule_mode);
+   entry.Set("daily_time", daily_time);
+   entry.Set("only_on_change", only_on_change);
++  entry.Set("hold_confirm", hold_confirm);
+   entry.Set("last_conclusion_hash", std::string());
+   entry.Set("enabled", true);
+   entry.Set("created_at", static_cast<double>(now));
+@@ -2347,6 +2361,8 @@ void AgentService::BeginScheduledTask() {
+   scheduled_tab_ = tab->GetWeakPtr();
+   active_schedule_id_ = id;
+   unattended_ = true;
++  hold_confirm_for_scheduled_ =
++      schedule->FindBool("hold_confirm").value_or(false);
+   StartTask(intent, tab, /*plan_first=*/false);
+   if (running_ && active_schedule_id_ == id) {
+     AddTrace("schedule", base::StrCat({"由定时任务触发：", name}),
+@@ -4833,13 +4849,40 @@ void AgentService::OnAuthorized(const AgentToolCall& tool_call,
+     write_expected_effect_.clear();
+     write_risk_.clear();
+     write_preview_fields_.clear();
+-    // Local safety net: resolve shortly after agentd's confirmation TTL so
+-    // the task cannot hang forever if the user ignores the card.
+-    confirm_timer_.Start(
+-        FROM_HERE, base::Milliseconds(confirm_expires_ms_ + 1500),
+-        base::BindOnce(&AgentService::ResolveConfirmation,
+-                       weak_factory_.GetWeakPtr(), false));
+     if (unattended_) {
++      if (hold_confirm_for_scheduled_ && !active_schedule_id_.empty()) {
++        // 挂起等我处理 (0.12.0): do NOT auto-reject and do not run the short
++        // local expiry timer. Pause the task budget timer, surface the pending
++        // confirmation card + an alert, and wait for the user's allow/deny.
++        // The hold time is excluded from the elapsed budget. A 30-minute local
++        // safety net still rejects the operation if nobody ever answers.
++        hold_confirm_active_ = true;
++        confirm_hold_started_ms_ =
++            base::Time::Now().InMillisecondsSinceUnixEpoch();
++        task_timer_.Stop();
++        AddTrace("confirm", "定时任务挂起等待你确认：" + confirm_summary_,
++                 base::StrCat({"confirmation_id=", confirm_id_,
++                               " reason=", confirm_reason_, "\n",
++                               JoinFields(confirm_fields_), "\n",
++                               confirm_expected_effect_}));
++        SetStatus("定时任务挂起等待你确认：" + confirm_summary_);
++        if (base::DictValue* schedule = FindSchedule(active_schedule_id_)) {
++          const std::string name = DictString(*schedule, "name");
++          AddAlert(active_schedule_id_, name, "task",
++                   base::StrCat({"定时任务挂起等待确认：", name}),
++                   base::StrCat({confirm_summary_,
++                                 "（请在面板的确认卡片中允许或拒绝，任务会继续）"}),
++                   DictString(*schedule, "url"), true);
++          SaveSchedules();
++        }
++        confirm_timer_.Start(
++            FROM_HERE, base::Minutes(30),
++            base::BindOnce(&AgentService::ResolveConfirmation,
++                           weak_factory_.GetWeakPtr(), false));
++        RefreshAudit();
++        NotifyState();
++        return;
++      }
+       // Scheduled (unattended) run: nobody can approve a confirmation card.
+       // Auto-reject through agentd so the refusal is in the authoritative audit
+       // chain and the model is told to continue with read-only steps.
+@@ -4851,6 +4894,12 @@ void AgentService::OnAuthorized(const AgentToolCall& tool_call,
+       ResolveConfirmation(false);
+       return;
+     }
++    // Local safety net: resolve shortly after agentd's confirmation TTL so
++    // the task cannot hang forever if the user ignores the card.
++    confirm_timer_.Start(
++        FROM_HERE, base::Milliseconds(confirm_expires_ms_ + 1500),
++        base::BindOnce(&AgentService::ResolveConfirmation,
++                       weak_factory_.GetWeakPtr(), false));
+     AddTrace("confirm", "等待人工确认：" + confirm_summary_,
+              base::StrCat({"confirmation_id=", confirm_id_,
+                            " reason=", confirm_reason_, "\n",
+@@ -4910,10 +4959,36 @@ void AgentService::OnConfirmationResolved(const AgentToolCall& tool_call,
+   if (!running_) {
+     return;
+   }
++  // A held scheduled confirmation just got an answer: account the paused time
++  // and restart the task's wall-clock budget timer with what remains.
++  const bool was_held = hold_confirm_active_;
++  if (hold_confirm_active_) {
++    hold_confirm_active_ = false;
++    const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
++    if (confirm_hold_started_ms_ > 0 && now_ms > confirm_hold_started_ms_) {
++      confirm_hold_paused_ms_ += now_ms - confirm_hold_started_ms_;
++    }
++    confirm_hold_started_ms_ = 0;
++  }
+   if (!result.ok) {
+     Fail("人工确认处理失败: " + result.error);
+     return;
+   }
++  if (was_held && running_ && !awaiting_takeover_) {
++    const int64_t elapsed = EffectiveElapsedMs(
++        base::Time::Now().InMillisecondsSinceUnixEpoch());
++    const int64_t remaining =
++        static_cast<int64_t>(max_seconds_) * 1000 - elapsed;
++    if (remaining <= 0) {
++      Fail(base::StrCat({"任务已超过最长运行时间（",
++                         base::NumberToString(max_seconds_),
++                         " 秒），任务已中止。可在 chrome://agent 设置页调整执行预算"}));
++      return;
++    }
++    task_timer_.Start(FROM_HERE, base::Milliseconds(remaining),
++                      base::BindOnce(&AgentService::OnTaskTimeout,
++                                     weak_factory_.GetWeakPtr()));
++  }
+   const std::string decision =
+       result.result.FindString("decision") ? *result.result.FindString("decision")
+                                            : "";
+@@ -4948,8 +5023,9 @@ void AgentService::OnConfirmationResolved(const AgentToolCall& tool_call,
+   RefreshAudit();
+   OnToolDone(tool_call, false,
+              base::StrCat({"操作未执行：人工确认未通过（reason=", reason,
+-                           unattended_ ? "；无人值守任务不能进行人工确认，已自动拒绝"
+-                                       : (approved ? "" : "；用户拒绝或确认已过期"),
++                           (unattended_ && !was_held)
++                               ? "；无人值守任务不能进行人工确认，已自动拒绝"
++                               : (approved ? "" : "；用户拒绝或确认已过期"),
+                            "）"}),
+              base::DictValue());
+ }
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index e90f703860cf0..b0abb34d9ac9f 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -547,6 +547,15 @@ class AgentService : public base::SupportsUserData::Data,
+   // True while a scheduled (unattended) task runs: confirmations are rejected
+   // automatically and human takeover requests fail the task instead of pausing.
+   bool unattended_ = false;
++  // Scheduled-task "挂起等我处理" (0.12.0): when the schedule enables
++  // hold_confirm, a confirmation pauses the run (budget timer paused, alert +
++  // pending card raised) and waits for the user's allow/deny instead of
++  // auto-rejecting. confirm_hold_paused_ms_ keeps the hold time out of the
++  // task's elapsed budget.
++  bool hold_confirm_for_scheduled_ = false;
++  bool hold_confirm_active_ = false;
++  int64_t confirm_hold_started_ms_ = 0;
++  int64_t confirm_hold_paused_ms_ = 0;
+   base::WeakPtr<content::WebContents> scheduled_tab_;
+   // Background tab of a scheduled task that is still loading (not yet started).
+   base::WeakPtr<content::WebContents> pending_schedule_tab_;
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index bc216a05e0502..49650e30860d9 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.11.0";
++inline constexpr char kZsuberaVersion[] = "0.12.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index c9cd5aa6ab9ac..02a3b6f31ac22 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -165,6 +165,7 @@
+           <div class="row">
+             <button id="bg-approve" type="button" class="primary">允许执行</button>
+             <button id="bg-reject" type="button">拒绝</button>
++            <span id="bg-confirm-countdown" class="muted"></span>
+           </div>
+         </div>
+         <div id="bg-takeover" hidden>
+@@ -472,6 +473,13 @@
+           </label>
+         </div>
+ 
++        <div class="field" id="sched-hold-confirm-field">
++          <label class="check option-chip"
++              title="默认：无人值守时需人工确认的写操作会被自动拒绝。勾选后：遇到需要你确认的操作时任务会挂起等待（暂停步数/时长计时并提醒你），你在面板确认卡片中允许或拒绝后任务继续；30 分钟无人处理才会自动拒绝">
++            <input id="sched-hold-confirm" type="checkbox"> 遇需确认的操作时挂起等我处理（默认自动拒绝，定时任务）
++          </label>
++        </div>
++
+         <div class="row wrap">
+           <button id="sched-add" type="button" class="primary">添加</button>
+         </div>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 960737d63029b..bed8405101704 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -107,6 +107,7 @@ interface ScheduleItem {
+   schedule_mode?: string;
+   daily_time?: string;
+   only_on_change?: boolean;
++  hold_confirm?: boolean;
+   enabled: boolean;
+   next_run_ms: number;
+   last_run_ms: number;
+@@ -384,6 +385,8 @@ function main() {
+       getRequiredElement<HTMLParagraphElement>('bg-confirm-summary');
+   const bgApproveEl = getRequiredElement<HTMLButtonElement>('bg-approve');
+   const bgRejectEl = getRequiredElement<HTMLButtonElement>('bg-reject');
++  const bgConfirmCountdownEl =
++      getRequiredElement<HTMLSpanElement>('bg-confirm-countdown');
+   const bgTakeoverEl = getRequiredElement<HTMLElement>('bg-takeover');
+   const bgTakeoverReasonEl =
+       getRequiredElement<HTMLParagraphElement>('bg-takeover-reason');
+@@ -419,6 +422,10 @@ function main() {
+       getRequiredElement<HTMLElement>('sched-only-change-field');
+   const schedOnlyChangeEl =
+       getRequiredElement<HTMLInputElement>('sched-only-change');
++  const schedHoldConfirmField =
++      getRequiredElement<HTMLElement>('sched-hold-confirm-field');
++  const schedHoldConfirmEl =
++      getRequiredElement<HTMLInputElement>('sched-hold-confirm');
+   const schedAddEl = getRequiredElement<HTMLButtonElement>('sched-add');
+   const schedStatusEl = getRequiredElement<HTMLParagraphElement>('sched-status');
+   const schedEmptyEl = getRequiredElement<HTMLParagraphElement>('sched-empty');
+@@ -743,6 +750,19 @@ function main() {
+     }
+   }
+ 
++  let bgCountdownTimer: number|null = null;
++  let bgCountdownDeadline = 0;
++  let bgCountdownPendingId = '';
++
++  function stopBgCountdown() {
++    if (bgCountdownTimer !== null) {
++      window.clearInterval(bgCountdownTimer);
++      bgCountdownTimer = null;
++    }
++    bgCountdownPendingId = '';
++    bgConfirmCountdownEl.textContent = '';
++  }
++
+   const BG_RUN_TITLE =
+       '不占用前台任务的受控标签页：在独立的新后台标签页里运行这个任务。你可以继续用当前页面，也可以在前台任务运行时同时开一个后台任务（同一时间只运行一个后台任务；两个任务不会操作同一个页面）';
+ 
+@@ -783,6 +803,27 @@ function main() {
+     bgConfirmEl.hidden = !(pending && pending.id);
+     bgConfirmSummaryEl.textContent =
+         pending ? (pending.summary || '后台任务请求执行需要确认的操作') : '';
++    const pendingId = pending && pending.id ? pending.id : '';
++    if (!pendingId) {
++      stopBgCountdown();
++    } else if (pendingId !== bgCountdownPendingId) {
++      stopBgCountdown();
++      bgCountdownPendingId = pendingId;
++      const totalMs = Math.max(1000, (pending && pending.expires_in_ms) || 120000);
++      bgCountdownDeadline = Date.now() + totalMs;
++      const tick = () => {
++        const left =
++            Math.max(0, Math.ceil((bgCountdownDeadline - Date.now()) / 1000));
++        bgConfirmCountdownEl.textContent = left > 0 ?
++            `确认有效期剩余 ${left} 秒（超时自动拒绝）` : '已过期';
++        if (left <= 0 && bgCountdownTimer !== null) {
++          window.clearInterval(bgCountdownTimer);
++          bgCountdownTimer = null;
++        }
++      };
++      tick();
++      bgCountdownTimer = window.setInterval(tick, 1000);
++    }
+     const takeover = bg.pending_takeover || null;
+     bgTakeoverEl.hidden = !(takeover && takeover.reason);
+     bgTakeoverReasonEl.textContent = takeover ? (takeover.reason || '') : '';
+@@ -1626,6 +1667,9 @@ function main() {
+       if (s.only_on_change) {
+         parts.push('仅变化时提醒');
+       }
++      if (s.hold_confirm) {
++        parts.push('需确认时挂起');
++      }
+       if (s.last_run_ms) {
+         parts.push(`上次 ${formatClock(s.last_run_ms)} · ${
+             s.last_status || '已运行'}`);
+@@ -1769,6 +1813,7 @@ function main() {
+     schedIntentField.hidden = watch;
+     schedWatchFields.hidden = !watch;
+     schedOnlyChangeField.hidden = watch;
++    schedHoldConfirmField.hidden = watch;
+   }
+ 
+   function syncSchedMode() {
+@@ -1805,6 +1850,7 @@ function main() {
+     } else {
+       payload['intent'] = schedIntentEl.value.trim();
+       payload['only_on_change'] = schedOnlyChangeEl.checked;
++      payload['hold_confirm'] = schedHoldConfirmEl.checked;
+     }
+     schedStatusEl.classList.remove('error');
+     schedStatusEl.textContent = '正在添加…';

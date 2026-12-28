@@ -18,7 +18,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - 模型可接任意 **OpenAI 兼容 API**（DeepSeek、OpenAI 等）；API Key 存入 **Windows 凭据管理器**，不写入配置文件。
 - 数据与策略留在本机，不依赖云端浏览器服务。
 
-> 当前版本：**0.11.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**0.12.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -33,6 +33,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - **任务模板（0.10.0）**：输入框下方「任务模板」行可把当前意图「保存为模板」（去重、最多 20 个，保存到 profile 的 `zsubera-agent-templates.json`）；点模板 chip 一键填入完整意图，`×` 删除。
 - **历史续跑（0.10.0）**：历史任务横幅新增「继续这个任务（带上次结论）」：把原任务意图与上次结论（标明来自本机历史、不是新用户指令）组合成新任务提交，预算重置、不继承任何旧授权；没有结论的历史任务该按钮禁用。
 - **定时任务增强（0.10.0）**：可设「每天固定时刻（HH:MM）」而不只是固定间隔；任务型计划可勾选「仅当结果与上次不同时才提醒」（结论相同只记录不提醒）；已完成任务的卡片提供「就结果追问」，把结论带入任务输入框继续追问。
+- **定时任务「挂起等我处理」（0.12.0）**：任务型定时计划可勾选「遇需确认的操作时挂起等我处理」（默认仍为自动拒绝）。挂起模式下，定时运行遇到需要人工确认的写操作不会自动拒绝：任务暂停（预算计时暂停、挂起时长不计入执行时长），状态显示挂起、提醒列表生成「定时任务挂起等待确认」，面板出现确认卡片；你在卡片中允许或拒绝后任务继续，30 分钟无人处理才会自动拒绝。后台任务的确认卡片也带有「确认有效期剩余 N 秒」实时倒计时。
 - **前后台并行任务（0.11.0）**：输入框下方新增「后台运行」按钮——后台任务在独立的新后台标签页中由私有 worker 运行（独立状态机、CDP、agentd、LLM 客户端与页内 HUD），与前台任务互不干扰，可同时进行；后台任务结束时自动关闭其标签页，结果与轨迹并入历史会话。面板新增「后台任务」卡片：独立状态/步数与耗时/实时文本、独立「取消后台任务」、后台确认卡片（允许/拒绝）与后台人工接管继续入口、结论与折叠轨迹。同一时间只运行一个后台任务，且后台任务永远使用自己的新标签页（不会与前台任务操作同一个页面）。
 - **定时任务与页面盯梢（0.8.0）**：由浏览器进程内的调度器执行（不需要保持 chrome://agent 标签页打开，也不依赖扩展）。「定时任务」按计划在后台标签页中运行一次完整 Agent 任务，结束后自动关闭该标签页；无人值守时需人工确认的写操作会被自动拒绝，需要人工接管（验证码/登录墙）时直接中止并记录。「页面盯梢」不调用模型，本地比对页面内容变化或关键词出现/消失，满足条件时写入提醒。设定、运行历史与提醒保存在 profile 的 `zsubera-agent-schedules.json`，浏览器重启后继续生效；错过的计划在下次启动后立即补跑一次。
 - **多标签任务**：支持跨标签页操作；任务归档后可在历史里一键「恢复此任务的页面」。
@@ -80,7 +81,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 | 本地真实模型 `scripts/eval-real.mjs` | **7/7 PASS** | 多标签比价、表单填写、隐私脱敏+提示注入、计划审阅、HUD 停止、取消后新任务、报告自动导出 |
 | 真实站点只读 `scripts/eval-real-sites.mjs` | **44/44 PASS** | 44 个公共站点首页（R1–R44），单次全量约 292s，全程只读 `navigate/read/allow` |
 | 真实站点交互 `scripts/eval-real-sites-interactive.mjs` | **5/5 PASS** | 百度搜索/翻页、MDN 搜索、必应搜索完成；博客园搜索命中人机验证被人工接管检测自动暂停（`blocked_takeover`） |
-| Fake-LLM E2E 套件 | **60 个 E2E 套件 / 450 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问）、任务模板、历史续跑、前后台并行任务（独立取消/后台确认）、自动更新等 |
+| Fake-LLM E2E 套件 | **62 个 E2E 套件 / 458 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问、挂起等我处理）、任务模板、历史续跑、前后台并行任务（独立取消/后台确认倒计时）、右键引用此链接、自动更新等 |
 
 复跑命令（需要已配置真实模型的 Zsubera 窗口监听 `--remote-debugging-port=9333`）：
 
@@ -115,7 +116,7 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
 | `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
@@ -174,13 +175,15 @@ node scripts/m8_templates_e2e.mjs
 node scripts/m8_continue_e2e.mjs
 node scripts/m8_schedv2_e2e.mjs
 node scripts/m8_parallel_e2e.mjs
+node scripts/m8_holdconfirm_e2e.mjs
+node scripts/m8_linkcite_e2e.mjs
 ```
 
 ---
 
 ## 发布
 
-推送与 `VERSION` 一致的标签（例如 `v0.11.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
+推送与 `VERSION` 一致的标签（例如 `v0.12.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
 
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
