@@ -1,0 +1,57 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index ede5422fffeee..f4e09e44ea35b 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -4769,11 +4769,37 @@ void AgentService::StartWatchAction(const std::string& id) {
+   if (!schedule || running_ || !watch_id_.empty()) {
+     return;
+   }
+-  const std::string action_intent = DictString(*schedule, "action_intent");
+-  if (action_intent.empty()) {
++  const std::string raw_intent = DictString(*schedule, "action_intent");
++  if (raw_intent.empty()) {
+     return;
+   }
+   const std::string name = DictString(*schedule, "name");
++  const std::string url = DictString(*schedule, "url");
++  const std::string keyword = DictString(*schedule, "keyword");
++  const std::string status = DictString(*schedule, "last_status");
++  const std::string excerpt = DictString(*schedule, "last_excerpt");
++  // Watch placeholders (Unreleased): substitute hit context into action_intent
++  // before running the task. Unknown placeholders are left as-is.
++  std::string action_intent = raw_intent;
++  auto replace_all = [](std::string& text, const std::string& token,
++                        const std::string& value) {
++    if (value.empty()) {
++      return;
++    }
++    size_t pos = 0;
++    while ((pos = text.find(token, pos)) != std::string::npos) {
++      text.replace(pos, token.size(), value);
++      pos += value.size();
++    }
++  };
++  replace_all(action_intent, "{{name}}", name);
++  replace_all(action_intent, "{{url}}", url);
++  replace_all(action_intent, "{{keyword}}", keyword);
++  replace_all(action_intent, "{{status}}", status);
++  replace_all(action_intent, "{{excerpt}}", ClipUtf8(excerpt, 500));
++  if (action_intent.size() > 2000) {
++    action_intent = ClipUtf8(action_intent, 2000);
++  }
+   AddTrace("schedule", base::StrCat({"椤甸潰鐩ⅱ鍛戒腑锛岃嚜鍔ㄦ墽琛屼换鍔★細", name}),
+            base::StrCat({"schedule_id=", id, "锛沘ction_intent=",
+                          ClipUtf8(action_intent, 200)}));
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 05b22c245d16f..69fd4824a8ca7 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -589,7 +589,7 @@
+             <label for="sched-action-intent">鍛戒腑鍚庤嚜鍔ㄦ墽琛屼换鍔★紙鍙€夛紱鐣欑┖鍙彁閱掞級</label>
+             <textarea id="sched-action-intent" rows="3"
+                 placeholder="渚嬪锛氭牴鎹綋鍓嶉〉闈㈡€荤粨鍒拌揣淇℃伅骞剁粰鍑烘槸鍚﹀€煎緱涔扮殑涓夊彞璇濆缓璁?></textarea>
+-            <span class="muted">鐩ⅱ鏉′欢鍛戒腑锛堝鍑虹幇鍏抽敭璇嶆垨鍐呭鍙樺寲锛屼笖鐘舵€佷粠涓婃鏈懡涓彉涓哄懡涓級鏃讹紝鑷姩鍦ㄥ悗鍙版爣绛鹃〉浠ヨ鐩ⅱ缃戝潃涓鸿捣鐐硅繍琛屼竴娆″甫姝ゆ剰鍥剧殑浠诲姟锛涙棤浜哄€煎畧锛岄渶瑕佷汉宸ョ‘璁ょ殑鍐欐搷浣滀細琚嚜鍔ㄦ嫆缁濓紱鑷姩浠诲姟缁撴灉鍗曠嫭璁板綍锛屼笉瑕嗙洊鐩ⅱ鏈韩鐨勭姸鎬併€?/span>
++            <span class="muted">鐩ⅱ鏉′欢鍛戒腑锛堝鍑虹幇鍏抽敭璇嶆垨鍐呭鍙樺寲锛屼笖鐘舵€佷粠涓婃鏈懡涓彉涓哄懡涓級鏃讹紝鑷姩鍦ㄥ悗鍙版爣绛鹃〉浠ヨ鐩ⅱ缃戝潃涓鸿捣鐐硅繍琛屼竴娆″甫姝ゆ剰鍥剧殑浠诲姟锛涙棤浜哄€煎畧锛岄渶瑕佷汉宸ョ‘璁ょ殑鍐欐搷浣滀細琚嚜鍔ㄦ嫆缁濓紱鑷姩浠诲姟缁撴灉鍗曠嫭璁板綍锛屼笉瑕嗙洊鐩ⅱ鏈韩鐨勭姸鎬併€傚彲鍦ㄦ剰鍥句腑浣跨敤鍗犱綅绗︼細{{name}}锛堢洴姊㈠悕绉帮級銆亄{url}}锛堢洴姊㈢綉鍧€锛夈€亄{keyword}}锛堝叧閿瘝锛夈€亄{status}}锛堝懡涓姸鎬侊級銆亄{excerpt}}锛堝懡涓椂鐨勯〉闈㈡憳褰曪紝鎴?500 瀛楄妭锛夛紱鏈煡鍗犱綅绗︿繚鎸佸師鏍凤紝鏇挎崲鍚庢€婚暱搴︽埅鍒?2000 瀛楄妭銆?/span>
+           </div>
+         </div>
+ 
