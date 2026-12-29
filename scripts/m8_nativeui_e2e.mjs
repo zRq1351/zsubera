@@ -149,10 +149,14 @@ async function main() {
     stdio: 'ignore',
   });
   let c = null;
+  let ctrlCdp = null;
+  let settingsCdp = null;
   let exitCode = 1;
   try {
     await waitDebug();
     await sleep(600);
+    const blankTab = (await (await fetch(`${D}/json/list`)).json())
+        .find((t) => t.type === 'page' && t.url === 'about:blank');
     const tab = await (await fetch(`${D}/json/new?` + encodeURIComponent('chrome://agent/'), {method: 'PUT'})).json();
     await sleep(700);
     c = new Cdp(tab.webSocketDebuggerUrl);
@@ -175,6 +179,41 @@ async function main() {
       checks.push({name, ok: Boolean(ok)});
       log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' - ' + extra : ''}`);
     };
+
+    // 0) Ctrl+, opens the native Chrome settings page (restored entry).
+    let settingsUrl = '';
+    let settingsLoaded = false;
+    if (blankTab) {
+      ctrlCdp = new Cdp(blankTab.webSocketDebuggerUrl);
+      await ctrlCdp.open();
+      await ctrlCdp.send('Page.bringToFront');
+      const key = {modifiers: 2, key: ',', code: 'Comma', windowsVirtualKeyCode: 188, nativeVirtualKeyCode: 188};
+      await ctrlCdp.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', ...key});
+      await ctrlCdp.send('Input.dispatchKeyEvent', {type: 'keyUp', ...key});
+      for (let i = 0; i < 50; i++) {
+        const list = await (await fetch(`${D}/json/list`)).json();
+        const target = list.find((t) => t.type === 'page' && t.url.startsWith('chrome://settings'));
+        if (target) {
+          settingsUrl = target.url;
+          settingsCdp = new Cdp(target.webSocketDebuggerUrl);
+          await settingsCdp.open();
+          for (let j = 0; j < 25; j++) {
+            try {
+              settingsLoaded = await settingsCdp.ev(`Boolean(document.querySelector('settings-ui'))`);
+            } catch (e) { settingsLoaded = false; }
+            if (settingsLoaded) break;
+            await sleep(200);
+          }
+          break;
+        }
+        await sleep(150);
+      }
+    }
+    check('Ctrl+, opens the native Chrome settings page chrome://settings/ (app-menu Settings entry restored)',
+          settingsUrl.startsWith('chrome://settings') && settingsLoaded,
+          JSON.stringify({url: settingsUrl, settingsLoaded}));
+    await c.send('Page.bringToFront');
+    await sleep(300);
 
     // 1) Wide task view follows native Chrome toolbar/control metrics.
     let snap = await waitUi(c, (s) => s.headerH === 56);
@@ -257,6 +296,8 @@ async function main() {
     if (failed.length) throw new Error('failed checks: ' + failed.map((x) => x.name).join(' | '));
     exitCode = 0;
   } finally {
+    try { if (settingsCdp) settingsCdp.close(); } catch (e) {}
+    try { if (ctrlCdp) ctrlCdp.close(); } catch (e) {}
     try { if (c) c.close(); } catch (e) {}
     try { spawnSync('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], {stdio: 'ignore'}); } catch (e) {}
     await sleep(500);

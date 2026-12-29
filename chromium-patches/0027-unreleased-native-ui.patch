@@ -1102,8 +1102,23 @@ index 6c8b440fb2753..8ef341722293f 100644
      }
      if (showSchedules) {
        chrome.send('getState');
+diff --git a/chrome/browser/ui/accelerator_table.cc b/chrome/browser/ui/accelerator_table.cc
+index f780f7b17fd46..04f799a12ca7b 100644
+--- a/chrome/browser/ui/accelerator_table.cc
++++ b/chrome/browser/ui/accelerator_table.cc
+@@ -109,6 +109,10 @@ constexpr AcceleratorMapping kAcceleratorMap[] = {
+     {ui::VKEY_OEM_PLUS, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_PLUS},
+     {ui::VKEY_ADD, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_PLUS},
+ 
++#if BUILDFLAG(IS_WIN)
++    // Zsubera: Ctrl+, opens the native Chrome settings page (restored entry).
++    {ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN, IDC_OPTIONS},
++#endif
+     {ui::VKEY_F1, ui::EF_NONE, IDC_HELP_PAGE_VIA_KEYBOARD},
+     {ui::VKEY_F3, ui::EF_NONE, IDC_FIND_NEXT},
+     {ui::VKEY_F3, ui::EF_SHIFT_DOWN, IDC_FIND_PREVIOUS},
 diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
-index 899fbd1c93f44..550f1cbee2385 100644
+index 899fbd1c93f44..d8bf266178c61 100644
 --- a/chrome/browser/ui/browser_actions.cc
 +++ b/chrome/browser/ui/browser_actions.cc
 @@ -4256,11 +4256,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
@@ -1123,6 +1138,19 @@ index 899fbd1c93f44..550f1cbee2385 100644
                },
                bwi))
            .SetActionId(kActionOptions)
+@@ -4271,7 +4271,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+               features::IsRoundedIconsEnabled() ? kSettingsIcon
+                                                 : kSettingsMenuOldIcon,
+               ui::kColorIcon))
+-          .SetAccelerator(GetAcceleratorForCommandId(IDC_OPTIONS))
++          // Zsubera: Chromium's Windows accelerator table has no shortcut for
++          // IDC_OPTIONS, so bind Ctrl+, explicitly for the native Chrome
++          // settings entry restored above.
++          .SetAccelerator(
++              ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN))
+           .AddSynonyms(GetSynonymsForAction(IDS_ACTION_SYNONYMS_OPTIONS))
+           .Build());
+ 
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
 index 697af4bd1d2b4..36f09b96b75ea 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
