@@ -1,0 +1,152 @@
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 68f884c6b944f..a274630ee8603 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -321,6 +321,20 @@
+         <h2>AI 妯″瀷璁剧疆</h2>
+         <p class="muted">閰嶇疆淇濆瓨鍦ㄥ綋鍓嶆祻瑙堝櫒閰嶇疆鏂囦欢涓紝閲嶅惎鍚庝粛鐒剁敓鏁堛€侫PI Key 淇濆瓨鍦?Windows 鍑嵁绠＄悊鍣紙绯荤粺鍑嵁閲戝簱锛変腑锛屼笉浼氫互鏄庢枃鍐欏叆閰嶇疆鏂囦欢锛涙棫鐗堢粡 DPAPI 鍔犲瘑淇濆瓨鐨?Key 浼氬湪棣栨浣跨敤鏃惰嚜鍔ㄨ縼绉诲埌鍑嵁閲戝簱銆傛鍦ㄨ繍琛岀殑浠诲姟涓嶅彈璁剧疆淇敼褰卞搷銆?/p>
+ 
++        <div class="field">
++          <label for="llm-provider-preset">渚涘簲鍟嗛璁撅紙鑷姩濉叆 API 鍦板潃涓庢ā鍨嬶紝鍙户缁墜鍔ㄤ慨鏀癸級</label>
++          <select id="llm-provider-preset">
++            <option value="custom">鑷畾涔?/ 鎵嬪姩濉啓</option>
++            <option value="deepseek">DeepSeek锛坉eepseek-chat锛?/option>
++            <option value="qwen">閫氫箟鍗冮棶 DashScope锛坬wen-plus / qwen-vl-max锛?/option>
++            <option value="kimi">Kimi 鏈堜箣鏆楅潰锛坘imi-latest锛?/option>
++            <option value="zhipu">鏅鸿氨 GLM锛坓lm-4-plus / glm-4v-plus锛?/option>
++            <option value="openai">OpenAI锛坓pt-4o-mini / gpt-4o锛?/option>
++            <option value="ollama">鏈湴 Ollama锛圤penAI 鍏煎绔偣锛?/option>
++          </select>
++          <span id="llm-provider-hint" class="muted" aria-live="polite"></span>
++        </div>
++
+         <div class="field">
+           <label for="llm-base-url">API 鍦板潃锛圤penAI 鍏煎 Base URL锛?/label>
+           <input id="llm-base-url" type="url" autocomplete="off"
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index ddad356982daf..25d2a2cb7b281 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -525,6 +525,10 @@ function main() {
+   const schedAlertsPanel = getRequiredElement<HTMLElement>('sched-alerts-panel');
+   const schedAlertsEl = getRequiredElement<HTMLUListElement>('sched-alerts');
+   const alertsClearEl = getRequiredElement<HTMLButtonElement>('alerts-clear');
++  const providerPresetEl =
++      getRequiredElement<HTMLSelectElement>('llm-provider-preset');
++  const providerHintEl =
++      getRequiredElement<HTMLSpanElement>('llm-provider-hint');
+   const baseUrlEl = getRequiredElement<HTMLInputElement>('llm-base-url');
+   const modelEl = getRequiredElement<HTMLInputElement>('llm-model');
+   const apiKeyEl = getRequiredElement<HTMLInputElement>('llm-api-key');
+@@ -2873,6 +2877,79 @@ let bgQueueClearedNotice = false;
+     readOnlySaveEl.disabled = busy;
+   }
+ 
++  // Provider presets (Unreleased): fill the OpenAI-compatible Base URL and
++  // model name from known providers; fields remain freely editable afterwards.
++  const LLM_PROVIDER_PRESETS: Record<
++      string, {label: string, baseUrl: string, model: string, hint: string}> = {
++    custom: {
++      label: '鑷畾涔?,
++      baseUrl: '',
++      model: '',
++      hint: '鑷畾涔夛細鎵嬪姩濉啓浠绘剰 OpenAI 鍏煎 Base URL 涓庢ā鍨嬪悕绉帮紙鐣欑┖鏃朵娇鐢ㄩ粯璁ょ鐐癸級銆?,
++    },
++    deepseek: {
++      label: 'DeepSeek',
++      baseUrl: 'https://api.deepseek.com/v1',
++      model: 'deepseek-chat',
++      hint: 'DeepSeek锛欰PI Key 鍦?platform.deepseek.com 鑾峰彇锛沝eepseek-chat 涓烘枃鏈ā鍨嬶紝鍙娇鐢?deepseek-reasoner锛涙埅鍥惧伐鍏烽渶妯″瀷鏀寔鍥剧墖杈撳叆銆?,
++    },
++    qwen: {
++      label: '閫氫箟鍗冮棶锛圖ashScope锛?,
++      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
++      model: 'qwen-plus',
++      hint: '閫氫箟鍗冮棶锛堥樋閲屼簯鐧剧偧 DashScope OpenAI 鍏煎妯″紡锛夛細鏂囨湰鍙敤 qwen-plus / qwen-max锛岄渶瑕佹埅鍥剧悊瑙ｅ彲鎶婃ā鍨嬫敼涓?qwen-vl-max锛汚PI Key 鍦ㄧ櫨鐐兼帶鍒跺彴鑾峰彇銆?,
++    },
++    kimi: {
++      label: 'Kimi锛堟湀涔嬫殫闈級',
++      baseUrl: 'https://api.moonshot.cn/v1',
++      model: 'kimi-latest',
++      hint: 'Kimi锛堟湀涔嬫殫闈級锛氬父鐢?kimi-latest / moonshot-v1-8k锛汚PI Key 鍦?platform.moonshot.cn 鑾峰彇锛涙埅鍥惧伐鍏烽渶妯″瀷鏀寔鍥剧墖杈撳叆銆?,
++    },
++    zhipu: {
++      label: '鏅鸿氨 GLM',
++      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
++      model: 'glm-4-plus',
++      hint: '鏅鸿氨 GLM锛氭枃鏈彲鐢?glm-4-plus / glm-4-air锛岃瑙夊彲鎶婃ā鍨嬫敼涓?glm-4v-plus锛汚PI Key 鍦?open.bigmodel.cn 鑾峰彇銆?,
++    },
++    openai: {
++      label: 'OpenAI',
++      baseUrl: 'https://api.openai.com/v1',
++      model: 'gpt-4o-mini',
++      hint: 'OpenAI锛歡pt-4o-mini / gpt-4o 鍧囨敮鎸佸浘鐗囪緭鍏ワ紱涔熷彲浠ュ～鍐欏吋瀹圭綉鍏崇殑 Base URL銆?,
++    },
++    ollama: {
++      label: '鏈湴 Ollama',
++      baseUrl: 'http://127.0.0.1:11434/v1',
++      model: 'qwen2.5:7b',
++      hint: '鏈湴 Ollama锛氬厛杩愯 ollama pull qwen2.5:7b锛堝彲鎹㈡垚鍏朵綑妯″瀷锛夊苟淇濇寔 ollama serve 杩愯锛汚PI Key 鍙暀绌猴紱妯″瀷闇€鏀寔 OpenAI 鍏煎 tools锛堝嚱鏁拌皟鐢級銆?,
++    },
++  };
++
++  function detectLlmPreset(baseUrl: string, model: string): string {
++    const normalize = (value: string) =>
++        value.trim().replace(/\/+$/, '').toLowerCase();
++    const target = normalize(baseUrl);
++    if (target !== '') {
++      for (const key of Object.keys(LLM_PROVIDER_PRESETS)) {
++        if (key === 'custom') {
++          continue;
++        }
++        if (normalize(LLM_PROVIDER_PRESETS[key]!.baseUrl) === target) {
++          return key;
++        }
++      }
++    }
++    // Empty fields (defaults) are treated as custom rather than guessing.
++    void model;
++    return 'custom';
++  }
++
++  function syncProviderPresetFromFields() {
++    const detected = detectLlmPreset(baseUrlEl.value, modelEl.value);
++    providerPresetEl.value = detected;
++    providerHintEl.textContent = LLM_PROVIDER_PRESETS[detected]!.hint;
++  }
++
+   function renderSettings(settings: AgentSettings) {
+     baseUrlEl.value = settings.base_url || '';
+     modelEl.value = settings.model || '';
+@@ -2940,9 +3017,31 @@ let bgQueueClearedNotice = false;
+     reportExportHintEl.textContent = settings.report_effective_dir ?
+         '褰撳墠鐢熸晥鐨勮嚜鍔ㄥ鍑虹洰褰曪細' + settings.report_effective_dir :
+         '';
++    syncProviderPresetFromFields();
+     setSettingsBusy(settingsBusy);
+   }
+ 
++  providerPresetEl.addEventListener('change', () => {
++    const key = providerPresetEl.value in LLM_PROVIDER_PRESETS ?
++        providerPresetEl.value : 'custom';
++    const preset = LLM_PROVIDER_PRESETS[key]!;
++    if (key !== 'custom') {
++      baseUrlEl.value = preset.baseUrl;
++      modelEl.value = preset.model;
++    }
++    providerHintEl.textContent = preset.hint;
++    if (key !== 'custom') {
++      providerPresetEl.value = key;
++    }
++  });
++
++  baseUrlEl.addEventListener('input', () => {
++    syncProviderPresetFromFields();
++  });
++  modelEl.addEventListener('input', () => {
++    syncProviderPresetFromFields();
++  });
++
+   tabTask.addEventListener('click', () => {
+     showTab('task');
+   });
