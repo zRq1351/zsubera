@@ -1,0 +1,196 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index e840d76e3de09..df892523deeb7 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -2532,6 +2532,16 @@ bool AgentService::StartBackgroundTaskNow(const std::string& intent_value,
+   pending_background_intent_ = intent_value;
+   pending_background_url_ = start_url.spec();
+   background_load_polls_ = 0;
++  // Background crash recovery (0.18.0): persist this pending task as the
++  // `running` record right away so a crash during tab load or execution is
++  // resumed (first) on the next start.
++  running_background_intent_ = intent_value;
++  running_background_start_url_ = start_url.SchemeIsHTTPOrHTTPS()
++                                      ? start_url.spec()
++                                      : std::string();
++  running_background_started_ms_ =
++      base::Time::Now().InMillisecondsSinceUnixEpoch();
++  SaveBackgroundQueue();
+   background_start_timer_.Start(
+       FROM_HERE, base::Milliseconds(200),
+       base::BindOnce(&AgentService::WaitForBackgroundTabLoad,
+@@ -2636,18 +2646,54 @@ void AgentService::OnBackgroundQueueLoaded(std::string content) {
+     return;
+   }
+   const base::ListValue* queue = parsed->FindList("queue");
+-  if (!queue || queue->empty()) {
+-    return;
+-  }
+-  for (const base::Value& value : *queue) {
+-    if (!value.is_dict() || bg_queue_.size() >= 3) {
+-      continue;
+-    }
+-    if (NoteDictString(value.GetDict(), "intent").empty()) {
+-      continue;
++  if (queue) {
++    for (const base::Value& value : *queue) {
++      if (!value.is_dict() || bg_queue_.size() >= 3) {
++        continue;
++      }
++      if (NoteDictString(value.GetDict(), "intent").empty()) {
++        continue;
++      }
++      bg_queue_.Append(value.Clone());
++    }
++  }
++  // Background crash recovery (0.18.0): a persisted `running` record means
++  // the browser died while that background task was pending/running. Put it
++  // at the front of the queue with a recovery prefix so it resumes first.
++  const base::DictValue* running = parsed->FindDict("running");
++  bool recovered = false;
++  if (running) {
++    const std::string rec_intent = NoteDictString(*running, "intent");
++    if (!rec_intent.empty()) {
++      const std::string prefix = "銆愭仮澶嶄笂娆′腑鏂殑鍚庡彴浠诲姟銆戠户缁畬鎴愶細";
++      std::string composed = base::StartsWith(rec_intent, "銆愭仮澶嶄笂娆′腑鏂殑鍚庡彴浠诲姟銆?)
++                                 ? rec_intent
++                                 : prefix + ClipUtf8(rec_intent, 1900);
++      base::DictValue entry;
++      entry.Set("intent", ClipUtf8(composed, 2000));
++      entry.Set("start_url", NoteDictString(*running, "start_url"));
++      entry.Set("added_at", static_cast<double>(
++                                base::Time::Now().InMillisecondsSinceUnixEpoch()));
++      entry.Set("recovered", true);
++      base::ListValue prepended;
++      prepended.Append(std::move(entry));
++      for (base::Value& value : bg_queue_) {
++        prepended.Append(std::move(value));
++      }
++      bg_queue_ = std::move(prepended);
++      recovered = true;
+     }
+-    bg_queue_.Append(value.Clone());
+   }
++  // After a restart there is no live background task; reset the live record
++  // and persist the normalized state (recovered item now lives in `queue`).
++  const bool had_running = running_background_intent_.empty() == false;
++  running_background_intent_.clear();
++  running_background_start_url_.clear();
++  running_background_started_ms_ = 0;
++  if (bg_queue_.empty() && !recovered && !had_running && !running) {
++    return;
++  }
++  SaveBackgroundQueue();
+   if (bg_queue_.empty()) {
+     return;
+   }
+@@ -2666,6 +2712,16 @@ void AgentService::SaveBackgroundQueue() const {
+   base::DictValue root;
+   root.Set("version", 1);
+   root.Set("queue", bg_queue_.Clone());
++  if (!running_background_intent_.empty()) {
++    base::DictValue running;
++    running.Set("intent", ClipUtf8(running_background_intent_, 2000));
++    running.Set("start_url", running_background_start_url_);
++    running.Set("started_at",
++                static_cast<double>(running_background_started_ms_));
++    root.Set("running", std::move(running));
++  } else {
++    root.Set("running", base::Value());
++  }
+   std::optional<std::string> json = base::WriteJson(root);
+   if (!json) {
+     return;
+@@ -2684,6 +2740,10 @@ void AgentService::WaitForBackgroundTabLoad() {
+   if (!tab || tab->IsBeingDestroyed()) {
+     background_tab_.reset();
+     pending_background_intent_.clear();
++    running_background_intent_.clear();
++    running_background_start_url_.clear();
++    running_background_started_ms_ = 0;
++    SaveBackgroundQueue();
+     NotifyState();
+     MaybeStartNextQueuedBackground();
+     return;
+@@ -2716,7 +2776,12 @@ void AgentService::BeginBackgroundTask() {
+   }
+   if (!tab || tab->IsBeingDestroyed()) {
+     background_tab_.reset();
++    running_background_intent_.clear();
++    running_background_start_url_.clear();
++    running_background_started_ms_ = 0;
++    SaveBackgroundQueue();
+     NotifyState();
++    MaybeStartNextQueuedBackground();
+     return;
+   }
+   if (!background_worker_) {
+@@ -2728,7 +2793,12 @@ void AgentService::BeginBackgroundTask() {
+   }
+   if (background_worker_->IsRunning()) {
+     CloseBackgroundTab();
++    running_background_intent_.clear();
++    running_background_start_url_.clear();
++    running_background_started_ms_ = 0;
++    SaveBackgroundQueue();
+     NotifyState();
++    MaybeStartNextQueuedBackground();
+     return;
+   }
+   background_worker_->StartTask(intent, tab, /*plan_first=*/false);
+@@ -2749,6 +2819,12 @@ void AgentService::OnBackgroundStateChanged(
+     last_ingested_background_session_ = *session_id;
+     IngestBackgroundSession(*session_id, worker_state);
+     CloseBackgroundTab();
++    // Clean end (finished / failed / cancelled): this task must not be
++    // recovered on the next start (0.18.0).
++    running_background_intent_.clear();
++    running_background_start_url_.clear();
++    running_background_started_ms_ = 0;
++    SaveBackgroundQueue();
+     // The worker stays alive (its agentd stays warm) for the next background
+     // task; its finished state keeps showing until then.
+     // Native queue (0.16.0): start the next queued intent, if any.
+@@ -2823,6 +2899,10 @@ void AgentService::CancelBackgroundTask() {
+     background_start_timer_.Stop();
+     pending_background_intent_.clear();
+     CloseBackgroundTab();
++    running_background_intent_.clear();
++    running_background_start_url_.clear();
++    running_background_started_ms_ = 0;
++    SaveBackgroundQueue();
+     NotifyState();
+     MaybeStartNextQueuedBackground();
+     return;
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 29fb3e74ac1c1..60496c859a134 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -379,6 +379,14 @@ class AgentService : public base::SupportsUserData::Data,
+   void SaveBackgroundQueue() const;
+   base::ListValue bg_queue_;
+   base::OneShotTimer bg_queue_retry_timer_;
++  // Background task crash recovery (0.18.0): the pending/running background
++  // task is persisted as `running` in zsubera-agent-bgqueue.json; if the
++  // browser dies while it is active, the next start prepends it (with a
++  // 銆愭仮澶嶄笂娆′腑鏂殑鍚庡彴浠诲姟銆憄refix) to the queue so it runs first. Cleared on
++  // clean finish/cancel/tab loss.
++  std::string running_background_intent_;
++  std::string running_background_start_url_;
++  int64_t running_background_started_ms_ = 0;
+ 
+   raw_ptr<Profile> profile_;
+   std::unique_ptr<AgentCdpSession> cdp_;
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index f54d283a58fbe..bbf43f0f5a614 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.17.0";
++inline constexpr char kZsuberaVersion[] = "0.18.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;

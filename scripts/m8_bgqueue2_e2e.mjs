@@ -6,11 +6,13 @@
 //     <profile>/zsubera-agent-bgqueue.json in order and shown from state;
 //   - a fresh chrome://agent tab shows the same queue (proves it is not held
 //     by the panel page);
+//   - the running background task is persisted as `running` in the queue file;
 //   - after killing the browser with a slow background task running and two
-//     intents queued, relaunching on the same profile auto-drains the queue in
-//     order (甲 then 乙) without opening the panel; the interrupted running
-//     task is NOT re-run; both results are ingested into archived sessions and
-//     appear as chips when the panel opens; the queue file ends empty;
+//     intents queued, relaunching on the same profile auto-runs the recovered
+//     task first (【恢复上次中断的后台任务】+ original intent), then drains the
+//     queue in order (甲 then 乙) without opening the panel; all three results
+//     are ingested into archived sessions and appear as chips when the panel
+//     opens; the queue file ends with queue [] and running null;
 //   - 「清空排队」 persists an empty queue and the cleared intent never runs
 //     (no model call) even after the running background task finishes.
 //
@@ -76,6 +78,7 @@ function startLlm(calls) {
                                   choices: [{index: 0, finish_reason: 'stop',
                                              message: {role: 'assistant', content}}]}));
         };
+        if (allUser.includes('恢复上次中断的后台任务')) { await sleep(150); reply('持久慢任务恢复完成。'); return; }
         if (allUser.includes('持久慢任务')) { await sleep(6000); reply('持久慢任务完成。'); return; }
         if (allUser.includes('持久队列甲')) { await sleep(200); reply('持久甲完成。'); return; }
         if (allUser.includes('持久队列乙')) { await sleep(200); reply('持久乙完成。'); return; }
@@ -260,12 +263,15 @@ async function main() {
         (j) => Array.isArray(j.queue) && j.queue.length === 2, 6000);
     const q1 = jq1 && Array.isArray(jq1.queue) ? jq1.queue.map((x) => String(x.intent || '')) : [];
     const u1 = jq1 && Array.isArray(jq1.queue) ? jq1.queue.map((x) => String(x.start_url || '')) : [];
-    check('queuing is handled by the service: zsubera-agent-bgqueue.json holds [甲, 乙] in order with start_url = the page tab (not about:blank), while the panel shows 后台排队（2）',
+    const jrun1 = jq1 && jq1.running;
+    check('queuing is handled by the service: zsubera-agent-bgqueue.json holds queue [甲, 乙] (start_url = the page tab) plus the running background task record, while the panel shows 后台排队（2）',
           slowRunning && q1.length === 2 && q1[0].includes('持久队列甲') && q1[1].includes('持久队列乙') &&
           u1.length === 2 && u1[0] === PAGE_URL && u1[1] === PAGE_URL &&
+          Boolean(jrun1 && String(jrun1.intent || '').includes('持久慢任务') && jrun1.start_url === PAGE_URL) &&
           !snap.bgQueueHidden && snap.bgQueueText.includes('后台排队（2）') &&
           snap.bgQueueText.includes('持久队列甲') && snap.bgQueueText.includes('持久队列乙'),
-          JSON.stringify({slowRunning, q: q1.map((x) => x.slice(0, 8)), urls: u1, ui: snap.bgQueueText.slice(0, 40)}));
+          JSON.stringify({slowRunning, q: q1.map((x) => x.slice(0, 8)), urls: u1,
+                          running: jrun1 && String(jrun1.intent || '').slice(0, 8), ui: snap.bgQueueText.slice(0, 40)}));
 
     // 2) A brand-new chrome://agent tab (fresh panel) still shows the queue.
     ac2 = await openAgent(first.D);
@@ -289,38 +295,50 @@ async function main() {
       const list = (j && Array.isArray(j.sessions)) ? j.sessions : [];
       const a = list.find((s) => String(s.intent || '').includes('持久队列甲'));
       const b = list.find((s) => String(s.intent || '').includes('持久队列乙'));
-      return Boolean(a && b && String(a.conclusion || '').includes('持久甲完成') &&
+      const r = list.find((s) => String(s.conclusion || '').includes('持久慢任务恢复完成'));
+      return Boolean(a && b && r && String(a.conclusion || '').includes('持久甲完成') &&
                      String(b.conclusion || '').includes('持久乙完成'));
     }, 45000);
     const sessList = (sessions && Array.isArray(sessions.sessions)) ? sessions.sessions : [];
     const entryA = sessList.find((s) => String(s.intent || '').includes('持久队列甲'));
     const entryB = sessList.find((s) => String(s.intent || '').includes('持久队列乙'));
+    const entryR = sessList.find((s) => String(s.conclusion || '').includes('持久慢任务恢复完成'));
     const afterRestartCalls = calls.slice(callsBeforeRestart);
+    const idxR = afterRestartCalls.findIndex((c) => callsText(c).includes('恢复上次中断的后台任务'));
     const idxA = afterRestartCalls.findIndex((c) => callsText(c).includes('持久队列甲'));
     const idxB = afterRestartCalls.findIndex((c) => callsText(c).includes('持久队列乙'));
-    const slowAfterRestart = afterRestartCalls.some((c) => callsText(c).includes('持久慢任务'));
+    const recoveredCallText = idxR >= 0 ? callsText(afterRestartCalls[idxR]) : '';
     const jqAfterRestart = await waitFile(queuePath(userDataDir),
-        (j) => Array.isArray(j.queue) && j.queue.length === 0, 8000);
-    check('after a browser restart the persisted queue auto-drains in order (甲 then 乙) without any panel interaction; the interrupted running task is not re-run',
-          Boolean(jqAfterKill && jqAfterKill.queue && jqAfterKill.queue.length === 2) &&
-          Boolean(entryA && entryB) && idxA >= 0 && idxB > idxA && !slowAfterRestart &&
-          Boolean(jqAfterRestart && jqAfterRestart.queue && jqAfterRestart.queue.length === 0),
+        (j) => Array.isArray(j.queue) && j.queue.length === 0 && !j.running, 8000);
+    check('after a browser restart the running task is recovered first (【恢复上次中断的后台任务】+ original intent, original page), then the queue drains in order (甲 then 乙) with no panel interaction',
+          Boolean(jqAfterKill && jqAfterKill.queue && jqAfterKill.queue.length === 2 &&
+                  jqAfterKill.running && String(jqAfterKill.running.intent || '').includes('持久慢任务')) &&
+          Boolean(entryR && entryA && entryB) &&
+          String(entryR.intent || '').includes('【恢复上次中断的后台任务】') &&
+          String(entryR.intent || '').includes('持久慢任务') &&
+          recoveredCallText.includes('【恢复上次中断的后台任务】') &&
+          recoveredCallText.includes('持久慢任务') &&
+          idxR >= 0 && idxA > idxR && idxB > idxA &&
+          Boolean(jqAfterRestart && jqAfterRestart.queue && jqAfterRestart.queue.length === 0 && !jqAfterRestart.running),
           JSON.stringify({leftAfterKill: jqAfterKill && jqAfterKill.queue && jqAfterKill.queue.length,
-                          idxA, idxB, slowAfterRestart}));
+                          runAfterKill: jqAfterKill && jqAfterKill.running && String(jqAfterKill.running.intent || '').slice(0, 8),
+                          idxR, idxA, idxB}));
 
     // 4) Open the panel on browser 2: both results are chips, queue row hidden.
     const D2 = second.D;
     ac2 = await openAgent(D2);
     snap = await waitUi(ac2, (s) => {
       const joined = s.chips.join('\n');
-      return joined.includes('持久队列甲') && joined.includes('持久队列乙');
+      return joined.includes('持久队列甲') && joined.includes('持久队列乙') &&
+             joined.includes('恢复上次中断的后台任务');
     }, 10000);
     const chipJoined = snap.chips.join('\n');
-    check('both restarted queue results were ingested into sessions and appear as chips in the panel; the queue row is hidden',
-          (chipJoined.includes('持久队列甲') && chipJoined.includes('持久队列乙')) &&
+    check('the recovered task and both queued results were ingested into sessions and appear as chips in the panel; the queue row is hidden',
+          (chipJoined.includes('持久队列甲') && chipJoined.includes('持久队列乙') &&
+           chipJoined.includes('恢复上次中断的后台任务')) &&
           snap.bgQueueHidden && snap.bgCancelHidden &&
           (String(snap.bgConclusion || '').includes('持久乙完成') || String(snap.bgStatus || '').includes('已完成')),
-          JSON.stringify({chips: snap.chips.map((c) => c.slice(0, 10)), queueHidden: snap.bgQueueHidden}));
+          JSON.stringify({chips: snap.chips.map((c) => c.slice(0, 12)), queueHidden: snap.bgQueueHidden}));
 
     // 5) Clear persists: enqueue 丙 behind another slow task, clear it, let the
     //    slow task finish, and confirm 丙 never runs.
@@ -334,7 +352,7 @@ async function main() {
     await ac2.ev(`(() => { document.getElementById('bg-queue-clear').click(); return true; })()`);
     snap = await waitUi(ac2, (s) => s.bgQueueHidden && s.status.includes('已清空后台排队'), 8000);
     const jqCleared = await waitFile(queuePath(userDataDir),
-        (j) => Array.isArray(j.queue) && j.queue.length === 0, 6000);
+        (j) => Array.isArray(j.queue) && j.queue.length === 0 && !j.running, 15000);
     // Wait for the running slow task to finish on its own.
     let doneSnap = snap;
     const endWait = Date.now() + 20000;
