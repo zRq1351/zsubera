@@ -138,6 +138,7 @@ const READ = `(() => {
     status: txt('#update-status').trim(),
     installVisible: el('#update-install') ? !el('#update-install').hidden : false,
     checkDisabled: el('#update-check') ? !!el('#update-check').disabled : true,
+    feedUrl: el('#update-feed-url') ? el('#update-feed-url').value : '',
     settingsShown: el('#view-settings') && !el('#view-settings').hidden,
   };
 })()`;
@@ -215,6 +216,9 @@ async function main() {
     let snap = await cdp.ev(READ);
     check('settings view shows current version', snap.settingsShown && snap.version === '0.25.0',
           JSON.stringify({shown: snap.settingsShown, version: snap.version}));
+    check('update feed URL defaults to the built-in GitHub Releases latest update.json',
+          snap.feedUrl === 'https://github.com/zRq1351/zsubera/releases/latest/download/update.json',
+          JSON.stringify({feedUrl: snap.feedUrl}));
 
     // 1) New version available -> download & verify -> dry-run install.
     await setFeed(`${BASE}/update.json`);

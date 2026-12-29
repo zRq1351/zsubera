@@ -75,7 +75,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - **隔离模式（OTR）**：临时独立 profile，任务结束即清理，不写历史/记忆/报告。
 - **凭据金库**：API Key 使用 Windows Credential Manager（`Zsubera/LLM API Key`），支持从旧版 OSCrypt/DPAPI 密文自动迁移。
 - **扩展治理**：设置页「禁用所有扩展」开关，重启后阻止所有非组件扩展加载与安装。
-- **自动更新**：设置页填入 HTTPS `update.json` 地址，应用下载并校验大小与 SHA-256 后静默安装并重启；发布脚本可自动生成清单。
+- **自动更新**：内置更新源为 GitHub Releases 最新 `update.json`（`https://github.com/zRq1351/zsubera/releases/latest/download/update.json`），无需填写即可检查更新；也可在设置页自定义 HTTPS 地址。下载后校验大小与 SHA-256 再静默安装并重启；`make-update-feed.mjs` 自动生成清单，`release-notes.mjs` 从 CHANGELOG 提取本版本功能标题生成简洁更新说明（update.json notes 与 GitHub Release 说明共用）。
 
 ---
 
@@ -101,7 +101,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 | 本地真实模型 `scripts/eval-real.mjs` | **7/7 PASS** | 多标签比价、表单填写、隐私脱敏+提示注入、计划审阅、HUD 停止、取消后新任务、报告自动导出 |
 | 真实站点只读 `scripts/eval-real-sites.mjs` | **44/44 PASS** | 44 个公共站点首页（R1–R44），单次全量约 292s，全程只读 `navigate/read/allow` |
 | 真实站点交互 `scripts/eval-real-sites-interactive.mjs` | **5/5 PASS** | 百度搜索/翻页、MDN 搜索、必应搜索完成；博客园搜索命中人机验证被人工接管检测自动暂停（`blocked_takeover`） |
-| Fake-LLM E2E 套件 | **91 个 E2E 套件 / 586 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问、挂起等我处理）、任务模板、历史续跑、前后台并行任务（独立取消/后台确认倒计时/后台排队）、右键引用此链接、站点记忆（记住/同源注入/异源不注入/导航后补充注入/任务内新增增量注入/编辑/筛选/结论记住/删除）、崩溃/退出恢复（未完成任务日志/继续/忽略）、原生持久后台队列（服务端排队/清空/跨刷新/重启自动续跑/记住入队页/后台任务崩溃恢复）、历史任务检索（search_history/关键词 AND/隔离拒绝）、只读模式（设置开关/策略前拦截写工具/页面不变/关闭恢复）、每周定时（weekdays 1–7/排序校验/下次运行计算/立即运行重排）、计划编辑（回填/就地更新/保留运行历史/取消与校验错误）、自动更新等 |
+| Fake-LLM E2E 套件 | **91 个 E2E 套件 / 587 处断言 PASS** | 覆盖 M1–M8：只读/写入护栏、策略、预算、计划、HUD、隐私、隔离、Shadow DOM/iframe、凭据金库、上传/下载、人工接管、扩展治理、慢加载导航、右键引用/选中文字与追问、流式输出、wait_for 超时诊断、定时任务/页面盯梢（仅变化提醒、每日固定时刻、结果追问、挂起等我处理）、任务模板、历史续跑、前后台并行任务（独立取消/后台确认倒计时/后台排队）、右键引用此链接、站点记忆（记住/同源注入/异源不注入/导航后补充注入/任务内新增增量注入/编辑/筛选/结论记住/删除）、崩溃/退出恢复（未完成任务日志/继续/忽略）、原生持久后台队列（服务端排队/清空/跨刷新/重启自动续跑/记住入队页/后台任务崩溃恢复）、历史任务检索（search_history/关键词 AND/隔离拒绝）、只读模式（设置开关/策略前拦截写工具/页面不变/关闭恢复）、每周定时（weekdays 1–7/排序校验/下次运行计算/立即运行重排）、计划编辑（回填/就地更新/保留运行历史/取消与校验错误）、自动更新等 |
 
 复跑命令（需要已配置真实模型的 Zsubera 窗口监听 `--remote-debugging-port=9333`）：
 
@@ -136,9 +136,9 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量、0013 0.13.0 增量、0014 0.14.0 增量、0015 0.15.0 增量、0016 0.16.0 增量、0017 0.17.0 增量、0018 0.18.0 增量、0019 0.19.0 增量、0020 0.20.0 增量、0021 0.21.0 增量、0022 0.22.0 增量、0023 0.23.0 增量、0024 0.24.0 增量、025 0.25.0 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量、0013 0.13.0 增量、0014 0.14.0 增量、0015 0.15.0 增量、0016 0.16.0 增量、0017 0.17.0 增量、0018 0.18.0 增量、0019 0.19.0 增量、0020 0.20.0 增量、0021 0.21.0 增量、0022 0.22.0 增量、0023 0.23.0 增量、0024 0.24.0 增量、0025 0.25.0 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
-| `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
+| `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、简洁发布说明（`release-notes.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
 | `policy.toml` | 策略文件（协议 0.1，默认拒绝） |
 | `VERSION` / `CHANGELOG.md` | 当前版本号与变更记录 |
@@ -211,7 +211,7 @@ node scripts/m8_bgqueue_e2e.mjs
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
 3. 生成指向该 Release 下载地址的 `update.json`；
-4. 自动创建 GitHub Release 并上传 `Setup.exe`、便携 `zip` 与 `update.json`，Release 说明取自 `CHANGELOG.md`。
+4. 自动创建 GitHub Release 并上传 `Setup.exe`、便携 `zip` 与 `update.json`，Release 说明与 update.json notes 由 `scripts/release-notes.mjs` 仅提取本版本的功能标题（简洁功能列表，不展开详细日志）。
 
 完整步骤与 runner 要求见 [`RELEASING.md`](RELEASING.md)（2.9 节）。也可在 Actions 页面手动 `Run workflow` 重跑/补发。
 

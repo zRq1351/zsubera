@@ -24,6 +24,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {featureHeadingsForVersion} from './release-notes.mjs';
 
 const REPO = path.resolve(import.meta.dirname, '..');
 
@@ -67,7 +68,17 @@ const sha256 = crypto.createHash('sha256').update(fs.readFileSync(setupPath)).di
 const url = new URL(path.basename(setupPath),
     (baseUrl.endsWith('/') ? baseUrl : baseUrl + '/')).toString();
 const notes = argValue('--notes') ||
-    `Zsubera ${version} Windows x64 安装包（应用内下载并校验 SHA-256 大小后静默安装）`;
+    (() => {
+      try {
+        const changelog = fs.readFileSync(path.join(REPO, 'CHANGELOG.md'), 'utf8');
+        const features = featureHeadingsForVersion(changelog, version);
+        if (features.length > 0) {
+          return `Zsubera ${version} 更新内容：\n` +
+              features.map((f) => '- ' + f).join('\n');
+        }
+      } catch (e) {}
+      return `Zsubera ${version} Windows x64 安装包（应用内下载并校验 SHA-256 大小后静默安装）`;
+    })();
 const outPath = path.resolve(REPO, argValue('--out') || path.join('release', 'update.json'));
 const feed = {
   version,

@@ -111,7 +111,7 @@ jobs:
         shell: pwsh
         run: |
           $base = "https://github.com/${{ github.repository }}/releases/download/$env:ZSUBERA_TAG"
-          node scripts/make-update-feed.mjs --base-url $base --notes "Zsubera $env:ZSUBERA_VERSION Windows x64 安装包，应用内下载并校验 SHA-256 后安装。"
+          node scripts/make-update-feed.mjs --base-url $base
           if ($LASTEXITCODE -ne 0) { throw 'make-update-feed failed' }
 
       - name: Publish GitHub Release
@@ -127,18 +127,8 @@ jobs:
           $zip = "release\Zsubera-$ver-win64.zip"
           $feed = "release\update.json"
           $notes = "release\RELEASE_NOTES.md"
-          $lines = Get-Content CHANGELOG.md -Encoding utf8
-          $hit = $lines | Select-String -Pattern "^## $([regex]::Escape($ver))(\s|$)" | Select-Object -First 1
-          if ($hit) {
-            $section = @()
-            for ($i = $hit.LineNumber - 1; $i -lt $lines.Count; $i++) {
-              if ($i -gt ($hit.LineNumber - 1) -and $lines[$i] -match '^## ') { break }
-              $section += $lines[$i]
-            }
-            $section | Set-Content -Path $notes -Encoding utf8
-          } else {
-            "Zsubera $ver Windows x64 release." | Set-Content -Path $notes -Encoding utf8
-          }
+          node scripts/release-notes.mjs --version $ver --out $notes
+          if ($LASTEXITCODE -ne 0) { throw 'release-notes failed' }
           $title = "Zsubera $ver"
           & $gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName *> $null
           if ($LASTEXITCODE -eq 0) {
