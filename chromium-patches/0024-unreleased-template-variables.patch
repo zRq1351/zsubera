@@ -1,0 +1,164 @@
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index b35c12115abb3..2eeb3b5ece8b9 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -131,6 +131,13 @@
+             title="鎶婅緭鍏ユ閲屽綋鍓嶇殑鎰忓浘淇濆瓨涓烘ā鏉匡紝涓嬫鐐逛竴涓嬪嵆鍙～鍏ワ紙淇濆瓨鍦ㄥ綋鍓嶆祻瑙堝櫒閰嶇疆鏂囦欢涓紝閲嶅惎鍚庝粛鍙敤锛?>淇濆瓨褰撳墠鎰忓浘涓烘ā鏉?/button>
+         <span id="template-status" class="muted" aria-live="polite"></span>
+       </div>
++      <div id="template-fill" class="template-row" hidden>
++        <span class="muted" id="template-fill-title">濉啓妯℃澘鍙傛暟锛?/span>
++        <div id="template-fill-fields" class="template-list"></div>
++        <button id="template-fill-apply" type="button" class="primary">濉叆浠诲姟</button>
++        <button id="template-fill-cancel" type="button">鍙栨秷</button>
++        <span id="template-fill-status" class="muted" aria-live="polite"></span>
++      </div>
+ 
+       <div id="site-notes-row" class="template-row">
+         <span class="muted">绔欑偣璁板繂锛?/span>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 889573b595793..6fe7f7817eaad 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -405,6 +405,17 @@ function main() {
+   const templateSaveEl = getRequiredElement<HTMLButtonElement>('template-save');
+   const templateStatusEl =
+       getRequiredElement<HTMLSpanElement>('template-status');
++  const templateFillEl = getRequiredElement<HTMLElement>('template-fill');
++  const templateFillTitleEl =
++      getRequiredElement<HTMLSpanElement>('template-fill-title');
++  const templateFillFieldsEl =
++      getRequiredElement<HTMLElement>('template-fill-fields');
++  const templateFillApplyEl =
++      getRequiredElement<HTMLButtonElement>('template-fill-apply');
++  const templateFillCancelEl =
++      getRequiredElement<HTMLButtonElement>('template-fill-cancel');
++  const templateFillStatusEl =
++      getRequiredElement<HTMLSpanElement>('template-fill-status');
+   const siteNotesListEl = getRequiredElement<HTMLElement>('site-notes-list');
+   const siteNotesFilterEl =
+       getRequiredElement<HTMLSelectElement>('site-notes-filter');
+@@ -1908,6 +1919,107 @@ let bgQueueClearedNotice = false;
+ 
+   let lastTemplatesKey = '';
+ 
++  // Template variables (unreleased): a template may contain {{鍚嶇О}} placeholders.
++  // Clicking such a template opens the inline fill row (one input per unique
++  // name, max 8); 濉叆浠诲姟 substitutes every occurrence (trimmed values, all
++  // required) into the intent; 鍙栨秷 closes the row without touching the intent.
++  // Templates without placeholders keep the old one-click fill behavior.
++  const TEMPLATE_VAR_RE = /\{\{\s*([^{}\s][^{}]*?)\s*\}\}/g;
++  let pendingTemplateText = '';
++  let pendingTemplateVars: string[] = [];
++  function parseTemplateVars(text: string): string[] {
++    const vars: string[] = [];
++    TEMPLATE_VAR_RE.lastIndex = 0;
++    let match: RegExpExecArray|null;
++    while ((match = TEMPLATE_VAR_RE.exec(text)) !== null) {
++      const name = (match[1] || '').trim();
++      if (name && !vars.includes(name) && vars.length < 8) {
++        vars.push(name);
++      }
++    }
++    return vars;
++  }
++  function fillTemplateText(text: string, values: {[key: string]: string}): string {
++    return text.replace(TEMPLATE_VAR_RE, (whole: string, ...args: unknown[]) => {
++      const name = String(args[0] || '').trim();
++      if (Object.prototype.hasOwnProperty.call(values, name)) {
++        return values[name] ?? whole;
++      }
++      return whole;
++    });
++  }
++  function closeTemplateFill() {
++    templateFillEl.hidden = true;
++    templateFillStatusEl.textContent = '';
++    templateFillStatusEl.classList.remove('error');
++    pendingTemplateText = '';
++    pendingTemplateVars = [];
++  }
++  function openTemplateFill(text: string, vars: string[]) {
++    pendingTemplateText = text;
++    pendingTemplateVars = vars.slice();
++    templateFillTitleEl.textContent = `濉啓妯℃澘鍙傛暟锛?{vars.length} 涓級锛歚;
++    templateFillFieldsEl.replaceChildren();
++    for (const name of vars) {
++      const wrap = document.createElement('label');
++      wrap.className = 'template-var';
++      const label = document.createElement('span');
++      label.className = 'muted';
++      label.textContent = name;
++      const input = document.createElement('input');
++      input.type = 'text';
++      input.className = 'template-var-input';
++      input.dataset['var'] = name;
++      input.placeholder = `杈撳叆${name}`;
++      input.autocomplete = 'off';
++      wrap.append(label, input);
++      templateFillFieldsEl.appendChild(wrap);
++    }
++    templateFillStatusEl.textContent = '';
++    templateFillStatusEl.classList.remove('error');
++    templateFillEl.hidden = false;
++    const first = templateFillFieldsEl.querySelector<HTMLInputElement>(
++        '.template-var-input');
++    if (first) {
++      first.focus();
++    }
++  }
++
++  templateFillApplyEl.addEventListener('click', () => {
++    if (!pendingTemplateText) {
++      closeTemplateFill();
++      return;
++    }
++    const values: {[key: string]: string} = {};
++    let missing = false;
++    for (const input of Array.from(
++             templateFillFieldsEl.querySelectorAll<HTMLInputElement>(
++                 '.template-var-input'))) {
++      const name = input.dataset['var'] || '';
++      const value = input.value.trim();
++      if (!value) {
++        missing = true;
++      }
++      values[name] = value;
++    }
++    if (missing || pendingTemplateVars.some((name) => !values[name])) {
++      templateFillStatusEl.textContent = '璇峰～鍐欐墍鏈夋ā鏉垮弬鏁?;
++      templateFillStatusEl.classList.add('error');
++      return;
++    }
++    intentEl.value = fillTemplateText(pendingTemplateText, values);
++    intentEl.focus();
++    closeTemplateFill();
++    templateStatusEl.textContent = '宸插～鍏ユā鏉匡紙宸叉浛鎹㈡ā鏉垮弬鏁帮級';
++    templateStatusEl.classList.remove('error');
++  });
++
++  templateFillCancelEl.addEventListener('click', () => {
++    closeTemplateFill();
++    templateStatusEl.textContent = '宸插彇娑堝～鍐欐ā鏉垮弬鏁?;
++    templateStatusEl.classList.remove('error');
++  });
++
+   function renderTemplates(state: AgentState) {
+     const templates = state.templates || [];
+     const key = JSON.stringify(templates);
+@@ -1933,6 +2045,15 @@ let bgQueueClearedNotice = false;
+       chip.textContent = text.length > 22 ? text.slice(0, 22) + '鈥? : text;
+       chip.title = text;
+       chip.addEventListener('click', () => {
++        const vars = parseTemplateVars(text);
++        if (vars.length > 0) {
++          templateStatusEl.classList.remove('error');
++          templateStatusEl.textContent =
++              `妯℃澘鍖呭惈 ${vars.length} 涓弬鏁帮紝璇峰厛濉啓鍙傛暟`;
++          openTemplateFill(text, vars);
++          return;
++        }
++        closeTemplateFill();
+         intentEl.value = text;
+         intentEl.focus();
+         templateStatusEl.textContent = '宸插～鍏ユā鏉?;
