@@ -1,0 +1,375 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 3e500b96352bf..2d126c6002dc9 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -55,7 +55,11 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
++#include "net/base/load_flags.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "ui/base/base_window.h"
+ #include "ui/gfx/codec/png_codec.h"
+@@ -1307,6 +1311,20 @@ void AgentService::NotifyState() {
+ }
+ 
+ void AgentService::CleanupAfterTask() {
++  // External webhook (Unreleased): capture task outcome before state is reset;
++  // scheduled tasks and watch actions notify through their AddAlert alerts
++  // instead, isolated/OTR and background-worker tasks never notify.
++  const bool notify_webhook =
++      !isolated_ && !is_background_worker_ && active_schedule_id_.empty() &&
++      profile_ && !profile_->IsOffTheRecord();
++  const std::string notify_intent = intent_;
++  const std::string notify_status = status_;
++  const std::string notify_detail =
++      status_ == "宸插畬鎴? ? conclusion_
++                          : (error_.empty() ? status_ : error_);
++  const std::string notify_url =
++      target_contents_ ? target_contents_->GetLastCommittedURL().spec()
++                       : std::string();
+   if (task_started_ms_ > 0) {
+     task_duration_ms_ = EffectiveElapsedMs(
+         base::Time::Now().InMillisecondsSinceUnixEpoch());
+@@ -1396,6 +1414,19 @@ void AgentService::CleanupAfterTask() {
+   // A cleanly finished task (or a scheduled/isolated one that never had a
+   // journal) leaves `active: null` so the next start does not offer recovery.
+   SaveActiveTask(true);
++  if (notify_webhook && !notify_status.empty()) {
++    const bool ok = notify_status == "宸插畬鎴?;
++    const std::string event = ok ? "task_completed"
++                                 : (notify_status == "澶辫触" ? "task_failed"
++                                                            : "task_finished");
++    const std::string notify_title =
++        ok ? base::StrCat({"浠诲姟宸插畬鎴愶細", ClipUtf8(notify_intent, 40)})
++           : base::StrCat({"浠诲姟缁撴潫锛?, notify_status, "锛夛細",
++                           ClipUtf8(notify_intent, 40)});
++    SendWebhookNotification(
++        event, notify_title,
++        notify_detail.empty() ? notify_intent : notify_detail, notify_url, ok);
++  }
+ }
+ 
+ void AgentService::LoadActiveTask() {
+@@ -3964,6 +3995,71 @@ void AgentService::AddAlert(const std::string& schedule_id,
+     updated.Append(value.Clone());
+   }
+   alerts_ = std::move(updated);
++  SendWebhookNotification("schedule_alert", title, detail, url, ok);
++}
++
++void AgentService::SendWebhookNotification(const std::string& event,
++                                           const std::string& title,
++                                           const std::string& detail,
++                                           const std::string& url,
++                                           bool ok) {
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const std::string webhook_url(std::string(base::TrimWhitespaceASCII(
++      GetNotifyWebhookUrl(profile_), base::TRIM_ALL)));
++  if (webhook_url.empty()) {
++    return;
++  }
++  GURL target(webhook_url);
++  if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
++    return;
++  }
++  base::DictValue payload;
++  payload.Set("source", "zsubera");
++  payload.Set("event", event);
++  payload.Set("title", ClipUtf8(title, 160));
++  payload.Set("detail", ClipUtf8(detail, 1200));
++  payload.Set("url", ClipUtf8(url, 500));
++  payload.Set("ok", ok);
++  payload.Set("at", static_cast<double>(ScheduleNowMs()));
++  std::optional<std::string> body = base::WriteJson(payload);
++  if (!body) {
++    return;
++  }
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = target;
++  request->method = "POST";
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  request->load_flags = net::LOAD_DISABLE_CACHE;
++  std::unique_ptr<network::SimpleURLLoader> loader =
++      network::SimpleURLLoader::Create(
++          std::move(request),
++          net::DefineNetworkTrafficAnnotation("zsubera_notify_webhook", R"(
++        semantics {
++          sender: "Zsubera Agent"
++          description: "Sends task completion/failure and schedule/watch alert
++                        notifications to the user-configured webhook URL."
++          trigger: "A task ends or a scheduled task / page watch alert fires."
++          data: "Task or schedule title, status, outcome summary and page URL;
++                 sent only to the URL configured in settings."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Controlled by the optional notify webhook URL in settings."
++        })"));
++  loader->AttachStringForUpload(std::move(*body), "application/json");
++  loader->SetTimeoutDuration(base::Seconds(10));
++  loader->DownloadToString(
++      profile_->GetURLLoaderFactory().get(),
++      base::BindOnce([](std::unique_ptr<network::SimpleURLLoader> owned,
++                        std::optional<std::string> response) {
++        // Fire-and-forget: notification failures never affect tasks; keep the
++        // loader alive until the request completes by binding it here.
++        (void)owned;
++        (void)response;
++      }, std::move(loader)), 4096);
+ }
+ 
+ void AgentService::SaveSchedules() const {
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 0954893ab3a89..98eeef5ef7b0d 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -662,6 +662,13 @@ class AgentService : public base::SupportsUserData::Data,
+   void RecordScheduledTaskFinished(const std::string& id);
+   base::DictValue* FindSchedule(const std::string& id);
+   BrowserWindowInterface* FindBrowserForSchedules() const;
++  // External notification webhook (Unreleased): fire-and-forget JSON POST to
++  // the user-configured URL; failures never affect tasks or schedules.
++  void SendWebhookNotification(const std::string& event,
++                               const std::string& title,
++                               const std::string& detail,
++                               const std::string& url,
++                               bool ok);
+   void AddAlert(const std::string& schedule_id,
+                 const std::string& name,
+                 const std::string& kind,
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index c43f212dc6c5f..9182c37884158 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -84,6 +84,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+   registry->RegisterBooleanPref(kOnboardingDonePref, false);
+   registry->RegisterStringPref(kUpdateFeedUrlPref, std::string());
++  registry->RegisterStringPref(kNotifyWebhookUrlPref, std::string());
+ }
+ 
+ int GetMaxSteps(Profile* profile) {
+@@ -154,6 +155,17 @@ void SaveUpdateFeedUrl(Profile* profile, const std::string& url) {
+   profile->GetPrefs()->SetString(kUpdateFeedUrlPref, url);
+ }
+ 
++std::string GetNotifyWebhookUrl(Profile* profile) {
++  if (!profile) {
++    return std::string();
++  }
++  return profile->GetPrefs()->GetString(kNotifyWebhookUrlPref);
++}
++
++void SaveNotifyWebhookUrl(Profile* profile, const std::string& url) {
++  profile->GetPrefs()->SetString(kNotifyWebhookUrlPref, url);
++}
++
+ AgentPolicySettings GetPolicySettings(Profile* profile) {
+   AgentPolicySettings settings;
+   const PrefService* prefs = profile->GetPrefs();
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index fbb57a3479154..17a125131f4c8 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -82,6 +82,14 @@ inline constexpr char kReportExportDirPref[] =
+ inline constexpr char kOnboardingDonePref[] = "zsubera.agent.onboarding_done";
+ inline constexpr char kUpdateFeedUrlPref[] = "zsubera.updater.feed_url";
+ 
++// Optional external notification webhook (Unreleased): when non-empty, task
++// completion/failure and scheduled/watch alerts send a JSON POST to this URL.
++// Empty disables notifications. Not used by OTR/isolated sessions.
++inline constexpr char kNotifyWebhookUrlPref[] =
++    "zsubera.agent.notify_webhook_url";
++std::string GetNotifyWebhookUrl(Profile* profile);
++void SaveNotifyWebhookUrl(Profile* profile, const std::string& url);
++
+ // Effective settings as shown on the settings view: the saved pref wins, then
+ // the legacy environment variable (development / CI), then the built-in
+ // default. `*_from_env` reports when an environment variable is in effect.
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 8494dc6d60951..a16fac30e89a2 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -97,6 +97,7 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+            zsubera::GetDisableExtensions(profile));
+   dict.Set("read_only", zsubera::GetReadOnlyMode(profile));
+   dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
++  dict.Set("notify_webhook_url", zsubera::GetNotifyWebhookUrl(profile));
+   dict.Set("app_version", zsubera::AgentUpdater::CurrentVersion());
+   return dict;
+ }
+@@ -304,6 +305,10 @@ void AgentUIHandler::RegisterMessages() {
+       "removeGlobalNote",
+       base::BindRepeating(&AgentUIHandler::HandleRemoveGlobalNote,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "saveNotifyWebhook",
++      base::BindRepeating(&AgentUIHandler::HandleSaveNotifyWebhook,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "rememberConclusion",
+       base::BindRepeating(&AgentUIHandler::HandleRememberConclusion,
+@@ -882,6 +887,38 @@ void AgentUIHandler::HandleRemoveGlobalNote(const base::ListValue& args) {
+       args[0].GetString());
+ }
+ 
++void AgentUIHandler::HandleSaveNotifyWebhook(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (args.empty() || !args[0].is_string()) {
++    error = "鏃犳晥鐨勯€氱煡璁剧疆鍙傛暟";
++  } else {
++    const std::string url(base::TrimWhitespaceASCII(args[0].GetString(),
++                                                    base::TRIM_ALL));
++    if (url.empty()) {
++      ok = true;
++    } else if (url.size() > 1000) {
++      error = "閫氱煡鍦板潃杩囬暱锛堟渶澶?1000 涓瓧绗︼級";
++    } else {
++      GURL gurl(url);
++      if (!gurl.is_valid() || !gurl.SchemeIsHTTPOrHTTPS()) {
++        error = "閫氱煡鍦板潃蹇呴』鏄湁鏁堢殑 http/https 鍦板潃";
++      } else {
++        ok = true;
++      }
++    }
++    if (ok) {
++      Profile* profile = Profile::FromWebUI(web_ui());
++      zsubera::SaveNotifyWebhookUrl(profile, url);
++    }
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("notify-webhook-saved", result);
++}
++
+ void AgentUIHandler::HandleUpdateSiteNote(const base::ListValue& args) {
+   AllowJavascript();
+   base::DictValue result;
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 39e0fe6071cfc..8a511b6157a97 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -107,6 +107,7 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleRemoveSiteNote(const base::ListValue& args);
+   void HandleUpdateSiteNote(const base::ListValue& args);
+   void HandleRemoveGlobalNote(const base::ListValue& args);
++  void HandleSaveNotifyWebhook(const base::ListValue& args);
+   void HandleRememberConclusion(const base::ListValue& args);
+   void HandleContinueInterruptedTask(const base::ListValue& args);
+   void HandleDismissInterruptedTask(const base::ListValue& args);
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 480918e1df873..a2f01d3899972 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -431,7 +431,7 @@
+ 
+       <section class="panel" id="backup-panel">
+         <h2>鏁版嵁澶囦唤涓庢仮澶?/h2>
+-        <p class="muted">瀵煎嚭浼氭妸鏈満 Agent 鐨勪换鍔℃ā鏉裤€佺珯鐐硅蹇嗕笌鍘嗗彶浠诲姟璁板綍淇濆瓨涓?JSON 澶囦唤鏂囦欢锛堝啓鍏ユ姤鍛婂鍑虹洰褰曪紱鏈缃椂鐢?profile 涓嬬殑 zsubera-exports锛涗笉鍖呭惈 API Key銆佸畾鏃朵换鍔°€侀檮浠舵垨椤甸潰鍐呭锛夈€傚鍏ユ椂鎸夋潯鐩幓閲嶅悎骞讹細妯℃澘鏈€澶?20 鏉°€佺珯鐐硅蹇嗘渶澶?50 鏉°€佸巻鍙蹭换鍔℃渶澶?12 鏉★紝閫傚悎鎹㈡満杩佺Щ鎴栨仮澶嶈鍒狅紱瀵煎叆涓嶄細瑕嗙洊鎴栧垹闄ょ幇鏈夋暟鎹€?/p>
++        <p class="muted">瀵煎嚭浼氭妸鏈満 Agent 鐨勪换鍔℃ā鏉裤€佺珯鐐硅蹇嗐€佸叏灞€璁板繂涓庡巻鍙蹭换鍔¤褰曚繚瀛樹负 JSON 澶囦唤鏂囦欢锛堝啓鍏ユ姤鍛婂鍑虹洰褰曪紱鏈缃椂鐢?profile 涓嬬殑 zsubera-exports锛涗笉鍖呭惈 API Key銆佸畾鏃朵换鍔°€侀檮浠舵垨椤甸潰鍐呭锛夈€傚鍏ユ椂鎸夋潯鐩幓閲嶅悎骞讹細妯℃澘鏈€澶?20 鏉°€佺珯鐐硅蹇嗘渶澶?50 鏉°€佸叏灞€璁板繂鏈€澶?10 鏉°€佸巻鍙蹭换鍔℃渶澶?12 鏉★紝閫傚悎鎹㈡満杩佺Щ鎴栨仮澶嶈鍒狅紱瀵煎叆涓嶄細瑕嗙洊鎴栧垹闄ょ幇鏈夋暟鎹€?/p>
+         <div class="row wrap">
+           <button id="backup-export" type="button" class="primary">瀵煎嚭澶囦唤</button>
+           <label class="option-chip option-button" for="backup-import-file"
+@@ -441,6 +441,20 @@
+         <p id="backup-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section class="panel" id="notify-panel">
++        <h2>浠诲姟閫氱煡锛圵ebhook锛?/h2>
++        <p class="muted">鍙€夛細浠诲姟瀹屾垚/澶辫触/鍙栨秷锛屾垨瀹氭椂浠诲姟銆侀〉闈㈢洴姊€佺洴姊㈣嚜鍔ㄤ换鍔′骇鐢熸彁閱掓椂锛屽悜姝ゅ湴鍧€鍙戦€佷竴鏉?JSON POST 閫氱煡锛堝惈浜嬩欢绫诲瀷銆佹爣棰樸€佺粨鏋滄憳瑕佷笌椤甸潰缃戝潃锛涗笉鍙戦€?API Key锛涙棤鐥?闅旂浼氳瘽涓嶅彂閫侊紱璇锋眰瓒呮椂 10 绉掍笖澶辫触涓嶅奖鍝嶄换鍔★紱寤鸿浣跨敤 HTTPS锛屾湰鍦拌仈璋冨彲鐢?http://127.0.0.1锛夈€傜暀绌哄叧闂€?/p>
++        <div class="field">
++          <label for="notify-webhook-url">Webhook 鍦板潃锛坔ttp/https锛岀暀绌哄叧闂級</label>
++          <input id="notify-webhook-url" type="url" spellcheck="false" autocomplete="off"
++              placeholder="https://example.com/webhook">
++        </div>
++        <div class="row wrap">
++          <button id="notify-save" type="button" class="primary">淇濆瓨閫氱煡璁剧疆</button>
++        </div>
++        <p id="notify-status" class="muted" aria-live="polite"></p>
++      </section>
++
+       <section class="panel" id="update-panel">
+         <h2>杞欢鏇存柊</h2>
+         <p class="muted">Zsubera AI 娴忚鍣?路 鍩轰簬 Chromium 寮€婧愰」鐩瀯寤恒€傚綋鍓嶇増鏈細<span id="update-current">鈥?/span>銆傛洿鏂板寘涓嬭浇鍚庝細鏍￠獙澶у皬涓?SHA-256锛涘綋鍓嶆瀯寤哄皻鏈仛浠ｇ爜绛惧悕锛岃鍙～鍐欏彲淇＄殑 HTTPS 鏇存柊婧愩€?/p>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 90c0f536d5299..c7968591a67d5 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -253,6 +253,7 @@ interface AgentSettings {
+   max_seconds?: number;
+   onboarding_done?: boolean;
+   update_feed_url?: string;
++  notify_webhook_url?: string;
+   app_version?: string;
+   report_auto_export?: boolean;
+   report_export_dir?: string;
+@@ -592,6 +593,11 @@ function main() {
+       getRequiredElement<HTMLInputElement>('backup-import-file');
+   const backupStatusEl =
+       getRequiredElement<HTMLParagraphElement>('backup-status');
++  const notifyWebhookEl =
++      getRequiredElement<HTMLInputElement>('notify-webhook-url');
++  const notifySaveEl = getRequiredElement<HTMLButtonElement>('notify-save');
++  const notifyStatusEl =
++      getRequiredElement<HTMLParagraphElement>('notify-status');
+   const updateCurrentEl = getRequiredElement<HTMLSpanElement>('update-current');
+   const updateFeedUrlEl =
+       getRequiredElement<HTMLInputElement>('update-feed-url');
+@@ -2908,6 +2914,7 @@ let bgQueueClearedNotice = false;
+     autoExportSaveEl.disabled = busy;
+     extSaveEl.disabled = busy;
+     readOnlySaveEl.disabled = busy;
++    notifySaveEl.disabled = busy;
+   }
+ 
+   // Provider presets (Unreleased): fill the OpenAI-compatible Base URL and
+@@ -2993,6 +3000,9 @@ let bgQueueClearedNotice = false;
+   if (document.activeElement !== updateFeedUrlEl) {
+     updateFeedUrlEl.value = settings.update_feed_url || '';
+   }
++  if (document.activeElement !== notifyWebhookEl) {
++    notifyWebhookEl.value = settings.notify_webhook_url || '';
++  }
+   setupBanner.hidden = settings.has_api_key;
+     if (obBaseUrl.value === '') {
+       obBaseUrl.value = settings.base_url || '';
+@@ -3484,6 +3494,28 @@ let bgQueueClearedNotice = false;
+     intentEl.focus();
+   });
+ 
++  notifySaveEl.addEventListener('click', () => {
++    if (settingsBusy) {
++      return;
++    }
++    setSettingsBusy(true);
++    notifyStatusEl.textContent = '姝ｅ湪淇濆瓨鈥?;
++    notifyStatusEl.classList.remove('error');
++    chrome.send('saveNotifyWebhook', [notifyWebhookEl.value.trim()]);
++  });
++
++  addWebUiListener('notify-webhook-saved', (result: SettingsSavedResult) => {
++    setSettingsBusy(false);
++    if (result.ok) {
++      notifyStatusEl.textContent = '閫氱煡 Webhook 宸蹭繚瀛?;
++      notifyStatusEl.classList.remove('error');
++    } else {
++      notifyStatusEl.textContent = result.error || '閫氱煡璁剧疆淇濆瓨澶辫触';
++      notifyStatusEl.classList.add('error');
++    }
++    chrome.send('getSettings');
++  });
++
+   updateCheckEl.addEventListener('click', () => {
+     if (updaterBusy) {
+       return;
