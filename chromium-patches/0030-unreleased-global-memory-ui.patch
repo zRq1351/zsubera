@@ -1,0 +1,293 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index f4e09e44ea35b..7f979cb775f56 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -2008,6 +2008,70 @@ bool AgentService::AddGlobalNote(const std::string& note,
+   return true;
+ }
+ 
++bool AgentService::UpdateGlobalNote(const std::string& id,
++                                    const std::string& note,
++                                    std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不保存全局记忆");
++  }
++  const std::string trimmed(
++      base::TrimWhitespaceASCII(note, base::TRIM_ALL));
++  if (trimmed.empty()) {
++    return fail("全局记忆内容不能为空");
++  }
++  if (trimmed.size() > 300) {
++    return fail("全局记忆过长（最多 300 字节，约 100 个汉字）");
++  }
++  bool found = false;
++  for (const base::Value& value : global_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& entry = value.GetDict();
++    const std::string entry_id = NoteDictString(entry, "id");
++    if (entry_id == id) {
++      found = true;
++      continue;
++    }
++    if (NoteDictString(entry, "note") == trimmed) {
++      return fail("已存在相同的全局记忆");
++    }
++  }
++  if (!found) {
++    return fail("未找到要修改的全局记忆");
++  }
++  for (base::Value& value : global_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    base::DictValue& entry = value.GetDict();
++    if (NoteDictString(entry, "id") != id) {
++      continue;
++    }
++    if (NoteDictString(entry, "note") == trimmed) {
++      if (error_out) {
++        error_out->clear();
++      }
++      return true;
++    }
++    entry.Set("note", trimmed);
++    entry.Set("updated_at", static_cast<double>(ScheduleNowMs()));
++    break;
++  }
++  SaveGlobalNotes();
++  NotifyState();
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
+ void AgentService::RemoveGlobalNote(const std::string& id) {
+   bool removed = false;
+   for (auto it = global_notes_.begin(); it != global_notes_.end(); ++it) {
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 5bf787b0e2a0d..0810fcf12ce4a 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -160,6 +160,9 @@ class AgentService : public base::SupportsUserData::Data,
+   // <profile>/zsubera-agent-global-notes.json (max 10 notes, 300 bytes each).
+   // Injected into the system prompt of every non-isolated task.
+   bool AddGlobalNote(const std::string& note, std::string* error_out);
++  bool UpdateGlobalNote(const std::string& id,
++                        const std::string& note,
++                        std::string* error_out);
+   void RemoveGlobalNote(const std::string& id);
+   // Crash/exit recovery (0.15.0): a manual task interrupted by a browser crash
+   // or exit is journaled to <profile>/zsubera-agent-active-task.json and
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index fce66caf73588..3d9746318980d 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -319,6 +319,13 @@ void AgentUIHandler::RegisterMessages() {
+       "removeGlobalNote",
+       base::BindRepeating(&AgentUIHandler::HandleRemoveGlobalNote,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "addGlobalNote", base::BindRepeating(&AgentUIHandler::HandleAddGlobalNote,
++                                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "updateGlobalNote",
++      base::BindRepeating(&AgentUIHandler::HandleUpdateGlobalNote,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "saveNotifyWebhook",
+       base::BindRepeating(&AgentUIHandler::HandleSaveNotifyWebhook,
+@@ -901,6 +908,40 @@ void AgentUIHandler::HandleRemoveGlobalNote(const base::ListValue& args) {
+       args[0].GetString());
+ }
+ 
++void AgentUIHandler::HandleAddGlobalNote(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (args.empty() || !args[0].is_string()) {
++    error = "无效的全局记忆参数";
++  } else {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->AddGlobalNote(
++        args[0].GetString(), &error);
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("global-note-saved", result);
++}
++
++void AgentUIHandler::HandleUpdateGlobalNote(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (args.size() < 2 || !args[0].is_string() || !args[1].is_string()) {
++    error = "无效的全局记忆参数";
++  } else {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->UpdateGlobalNote(
++        args[0].GetString(), args[1].GetString(), &error);
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("global-note-saved", result);
++}
++
+ void AgentUIHandler::HandleSaveNotifyWebhook(const base::ListValue& args) {
+   AllowJavascript();
+   base::DictValue result;
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 0215981abe4e2..0d49f8ef3419a 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -107,6 +107,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleRemoveSiteNote(const base::ListValue& args);
+   void HandleUpdateSiteNote(const base::ListValue& args);
+   void HandleRemoveGlobalNote(const base::ListValue& args);
++  void HandleAddGlobalNote(const base::ListValue& args);
++  void HandleUpdateGlobalNote(const base::ListValue& args);
+   void HandleSaveNotifyWebhook(const base::ListValue& args);
+   void HandleRememberConclusion(const base::ListValue& args);
+   void HandleContinueInterruptedTask(const base::ListValue& args);
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 69fd4824a8ca7..5581b6ec1e00e 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -158,6 +158,18 @@
+         <div id="global-notes-list" class="template-list" aria-live="polite"></div>
+         <span id="global-note-status" class="muted" aria-live="polite"></span>
+       </div>
++      <div id="global-note-add-row" class="template-row">
++        <span class="muted">手动添加全局记忆：</span>
++        <input id="global-note-input" type="text" maxlength="120" autocomplete="off"
++            placeholder="例如：回答先给一句话结论，预算控制在 500 元以内（最长约 100 个汉字）">
++        <button id="global-note-add" type="button" class="primary">添加全局记忆</button>
++      </div>
++      <div id="global-note-editor" class="template-row" hidden>
++        <input id="global-note-edit-input" type="text" maxlength="120" autocomplete="off"
++            placeholder="修改这条全局记忆（最长约 100 个汉字）">
++        <button id="global-note-save" type="button" class="primary">保存</button>
++        <button id="global-note-cancel" type="button">取消</button>
++      </div>
+ 
+       <div id="budget-row" hidden>
+         <span id="budget-text" class="muted" aria-live="off"></span>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index e0e9e75cd6476..6c8b440fb2753 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -465,6 +465,18 @@ function main() {
+       getRequiredElement<HTMLElement>('global-notes-list');
+   const globalNoteStatusEl =
+       getRequiredElement<HTMLSpanElement>('global-note-status');
++  const globalNoteInputEl =
++      getRequiredElement<HTMLInputElement>('global-note-input');
++  const globalNoteAddEl =
++      getRequiredElement<HTMLButtonElement>('global-note-add');
++  const globalNoteEditorEl =
++      getRequiredElement<HTMLElement>('global-note-editor');
++  const globalNoteEditInputEl =
++      getRequiredElement<HTMLInputElement>('global-note-edit-input');
++  const globalNoteSaveEl =
++      getRequiredElement<HTMLButtonElement>('global-note-save');
++  const globalNoteCancelEl =
++      getRequiredElement<HTMLButtonElement>('global-note-cancel');
+   const siteNoteEditorEl = getRequiredElement<HTMLElement>('site-note-editor');
+   const siteNoteEditInputEl =
+       getRequiredElement<HTMLInputElement>('site-note-edit-input');
+@@ -2308,6 +2320,7 @@ let bgQueueClearedNotice = false;
+   // ---- Global memory notes (Unreleased, cross-site) ------------------------
+ 
+   let lastGlobalNotesKey = '';
++  let editingGlobalNoteId = '';
+ 
+   function renderGlobalNotes(state: AgentState) {
+     const notes = state.global_notes || [];
+@@ -2325,7 +2338,20 @@ let bgQueueClearedNotice = false;
+       chip.className = 'template-chip site-note-chip';
+       const label = n.note || '';
+       chip.textContent = label.length > 28 ? label.slice(0, 28) + '…' : label;
+-      chip.title = `${label}\n（跨站点全局记忆；在任务里说「记住我的偏好…」可新增）`;
++      chip.title = `${label}\n（跨站点全局记忆；可在任务里说「记住我的偏好…」或手动新增/编辑）`;
++      const edit = document.createElement('button');
++      edit.type = 'button';
++      edit.className = 'chip-edit';
++      edit.textContent = '改';
++      edit.title = '编辑这条全局记忆';
++      edit.setAttribute('aria-label', '编辑全局记忆');
++      edit.addEventListener('click', (ev) => {
++        ev.stopPropagation();
++        editingGlobalNoteId = n.id;
++        globalNoteEditInputEl.value = label;
++        globalNoteEditorEl.hidden = false;
++        globalNoteEditInputEl.focus();
++      });
+       const del = document.createElement('button');
+       del.type = 'button';
+       del.className = 'template-del site-note-del';
+@@ -2337,11 +2363,54 @@ let bgQueueClearedNotice = false;
+         chrome.send('removeGlobalNote', [n.id]);
+         globalNoteStatusEl.textContent = '已删除全局记忆';
+       });
+-      wrap.append(chip, del);
++      wrap.append(chip, edit, del);
+       globalNotesListEl.appendChild(wrap);
+     }
++    if (editingGlobalNoteId && !notes.some((n) => n.id === editingGlobalNoteId)) {
++      editingGlobalNoteId = '';
++      globalNoteEditorEl.hidden = true;
++    }
+   }
+ 
++  globalNoteAddEl.addEventListener('click', () => {
++    const text = globalNoteInputEl.value.trim();
++    if (!text) {
++      globalNoteStatusEl.textContent = '全局记忆内容不能为空';
++      return;
++    }
++    globalNoteStatusEl.textContent = '正在添加…';
++    chrome.send('addGlobalNote', [text]);
++  });
++
++  globalNoteSaveEl.addEventListener('click', () => {
++    if (!editingGlobalNoteId) {
++      return;
++    }
++    const text = globalNoteEditInputEl.value.trim();
++    if (!text) {
++      globalNoteStatusEl.textContent = '全局记忆内容不能为空';
++      return;
++    }
++    globalNoteStatusEl.textContent = '正在保存…';
++    chrome.send('updateGlobalNote', [editingGlobalNoteId, text]);
++  });
++
++  globalNoteCancelEl.addEventListener('click', () => {
++    editingGlobalNoteId = '';
++    globalNoteEditorEl.hidden = true;
++  });
++
++  addWebUiListener('global-note-saved', (result: SettingsSavedResult) => {
++    if (result.ok) {
++      editingGlobalNoteId = '';
++      globalNoteEditorEl.hidden = true;
++      globalNoteInputEl.value = '';
++      globalNoteStatusEl.textContent = '已保存全局记忆';
++    } else {
++      globalNoteStatusEl.textContent = result.error || '保存全局记忆失败';
++    }
++  });
++
+   siteNoteSaveEl.addEventListener('click', () => {
+     if (!editingSiteNoteId) {
+       return;
