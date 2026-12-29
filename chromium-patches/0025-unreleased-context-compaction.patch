@@ -1,0 +1,147 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 3188153d57e4d..f545d2ee62a85 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -14,6 +14,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/environment.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -1999,6 +2000,99 @@ std::string AgentService::BuildSiteNotesContext(
+ // OnAgentdStarted; when the task later navigates/switches to another origin
+ // that has notes, append its block to the system message once before the next
+ // model request (never for isolated/OTR tasks, never twice per origin).
++void AgentService::CompactContextIfNeeded() {
++  if (messages_.size() <= 4) {
++    return;
++  }
++  int64_t limit = 160000;
++  if (std::unique_ptr<base::Environment> env = base::Environment::Create()) {
++    const std::optional<std::string> value =
++        env->GetVar("ZSUBERA_CONTEXT_CHAR_LIMIT");
++    if (value && !value->empty()) {
++      int64_t parsed = 0;
++      if (base::StringToInt64(*value, &parsed)) {
++        limit = parsed;
++      }
++    }
++  }
++  if (limit <= 0) {
++    return;
++  }
++  auto total_chars = [this]() {
++    int64_t total = 0;
++    for (const base::Value& value : messages_) {
++      if (!value.is_dict()) {
++        continue;
++      }
++      const std::string* content = value.GetDict().FindString("content");
++      if (content) {
++        total += static_cast<int64_t>(content->size());
++      }
++    }
++    return total;
++  };
++  int64_t total = total_chars();
++  if (total <= limit) {
++    return;
++  }
++  constexpr size_t kMinCompressible = 400;
++  constexpr size_t kHeadBytes = 240;
++  // Protect the last two messages (the latest assistant tool_call + its tool
++  // result) so the model always sees the most recent evidence in full.
++  const size_t compact_until =
++      messages_.size() > 2 ? messages_.size() - 2 : 0;
++  int compacted = 0;
++  int64_t saved = 0;
++  for (size_t i = 1; i < compact_until && total > limit; ++i) {
++    base::Value& value = *(messages_.begin() + i);
++    if (!value.is_dict()) {
++      continue;
++    }
++    base::DictValue& dict = value.GetDict();
++    if (NoteDictString(dict, "role") != "tool") {
++      continue;
++    }
++    std::string* content = dict.FindString("content");
++    if (!content || content->size() <= kMinCompressible) {
++      continue;
++    }
++    const int64_t before = static_cast<int64_t>(content->size());
++    const std::string summary = base::StrCat(
++        {ClipUtf8(*content, kHeadBytes), "\n鈥︼紙杈冩棭鐨勫伐鍏风粨鏋滃凡鍘嬬缉鐪佺暐锛屽師濮嬬害 ",
++         base::NumberToString(before), " 瀛楄妭锛涘闇€绮剧‘鍐呭璇烽噸鏂拌鍙栭〉闈級"});
++    *content = summary;
++    const int64_t removed = before - static_cast<int64_t>(content->size());
++    if (removed > 0) {
++      ++compacted;
++      saved += removed;
++      total -= removed;
++    }
++  }
++  if (compacted == 0) {
++    return;
++  }
++  if (!context_compacted_ && messages_.size() > 0 &&
++      (*(messages_.begin())).is_dict()) {
++    context_compacted_ = true;
++    base::DictValue& system = (*(messages_.begin())).GetDict();
++    const std::string* content = system.FindString("content");
++    if (content) {
++      std::string updated = *content;
++      updated +=
++          "\n\n锛堜笂涓嬫枃绠＄悊锛氫负鑺傜渷涓婁笅鏂囷紝杈冩棭鐨勫伐鍏风粨鏋滃凡琚帇缂╀负鎽樿锛?
++          "濡傞渶绮剧‘鍐呭璇烽噸鏂拌鍙栭〉闈€傛渶杩戠殑娑堟伅淇濇寔瀹屾暣銆傦級";
++      system.Set("content", std::move(updated));
++    }
++  }
++  AddTrace("context", "涓婁笅鏂囧凡鍘嬬缉",
++           base::StrCat({"杈冩棭鐨?", base::NumberToString(compacted),
++                         " 鏉″伐鍏风粨鏋滃凡鍘嬬缉涓烘憳瑕侊紙鑺傜渷绾?",
++                         base::NumberToString(saved),
++                         " 瀛楄妭锛岃秴杩囦笂涓嬫枃闃堝€?", base::NumberToString(limit),
++                         " 瀛楄妭锛夛紝绯荤粺鎻愮ず涓庢渶杩戞秷鎭繚鎸佷笉鍙?}));
++  NotifyState();
++}
++
+ void AgentService::RefreshSiteNotesForCurrentPage() {
+   if (!running_ || isolated_ || !target_contents_ || messages_.size() == 0) {
+     return;
+@@ -4072,6 +4166,7 @@ void AgentService::StartTask(const std::string& intent,
+   error_.clear();
+   trace_.clear();
+   messages_.clear();
++  context_compacted_ = false;
+   injected_site_notes_.clear();
+   site_note_origins_seen_.clear();
+   memory_sessions_ = 0;
+@@ -4711,6 +4806,9 @@ void AgentService::RunModelTurn() {
+   llm_stream_active_ = true;
+   stream_notify_timer_.Stop();
+   llm_stream_last_notify_ = base::TimeTicks();
++  // Context budget (Unreleased): compact old tool results first (they are the
++  // largest part of a long task's history), then inject newly saved notes.
++  CompactContextIfNeeded();
+   // Per-site memory (0.17.0): inject notes for the page the task is on now if
+   // it navigated/switched to a new origin since the previous model request.
+   RefreshSiteNotesForCurrentPage();
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index a415312748414..35fdf2975c163 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -374,6 +374,12 @@ class AgentService : public base::SupportsUserData::Data,
+   // the system message before the next model request; isolated/OTR tasks
+   // never inject).
+   void RefreshSiteNotesForCurrentPage();
++  // Context budget (Unreleased): when the conversation exceeds
++  // ZSUBERA_CONTEXT_CHAR_LIMIT bytes (default 160000), earlier tool results
++  // are replaced with short summaries before the next model request, keeping
++  // the system prompt, the intent and the latest messages intact.
++  void CompactContextIfNeeded();
++  bool context_compacted_ = false;
+   // (origin, note id) pairs already injected into this task's system prompt;
+   // lets RefreshSiteNotesForCurrentPage append only newly saved notes (0.20.0).
+   // site_note_origins_seen_ also records the start origin even when it had no

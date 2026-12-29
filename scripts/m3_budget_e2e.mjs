@@ -373,10 +373,15 @@ async function main() {
           t1.snap.traceItems.some(
               (t) => t.kind === 'budget' &&
                   /已达最后一步预算/.test(t.title)),
-          JSON.stringify(firstFour.map(
-              (c) => (c.messages || []).some(
-                  (m) => m.role === 'user' &&
-                      /最后一步/.test(String(m.content || ''))))));
+          JSON.stringify({
+            len: firstFour.length,
+            seen: firstFour.map((c) => warningSeen(c.messages || [])),
+            lastUser: firstFour[3] ? (firstFour[3].messages || [])
+                .filter((m) => m.role === 'user')
+                .map((m) => String(m.content || '')).join(' | ').slice(-160) : '',
+            budgetTraces: t1.snap.traceItems.filter((t) => t.kind === 'budget')
+                .map((t) => t.title),
+          }));
 
     // ---- 4) Progress pill shows the final counters ----
     check('progress pill shows 4/4 steps, 4 tool calls and elapsed time',
