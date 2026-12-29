@@ -1,0 +1,557 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 77475984adbd2..c8f193fce6f89 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -1123,10 +1123,30 @@ void AgentLlmClient::ChatWithModel(const base::ListValue& messages,
+                                    const std::string& model_override,
+                                    Callback callback,
+                                    DeltaCallback on_delta) {
+-  const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
++  ChatWithEndpoint(messages, model_override, std::string(),
++                   /*use_fallback_key=*/false, std::move(callback),
++                   std::move(on_delta));
++}
++
++void AgentLlmClient::ChatWithEndpoint(const base::ListValue& messages,
++                                      const std::string& model_override,
++                                      const std::string& base_url_override,
++                                      bool use_fallback_key,
++                                      Callback callback,
++                                      DeltaCallback on_delta) {
++  const std::string base_url = base_url_override.empty()
++                                   ? GetEffectiveLlmBaseUrl(profile_)
++                                   : base_url_override;
+   const std::string model =
+       model_override.empty() ? GetEffectiveLlmModel(profile_) : model_override;
+   std::string vault_key;
++  if (use_fallback_key && ReadVaultFallbackLlmApiKey(&vault_key) &&
++      !vault_key.empty()) {
++    SendRequest(messages, base_url, model, vault_key,
++                /*include_tools=*/true, /*stream=*/true, std::move(on_delta),
++                std::move(callback));
++    return;
++  }
+   if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
+     SendRequest(messages, base_url, model, vault_key,
+                 /*include_tools=*/true, /*stream=*/true, std::move(on_delta),
+@@ -1165,10 +1185,28 @@ void AgentLlmClient::Plan(const base::ListValue& messages,
+ void AgentLlmClient::PlanWithModel(const base::ListValue& messages,
+                                    const std::string& model_override,
+                                    Callback callback) {
+-  const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
++  PlanWithEndpoint(messages, model_override, std::string(),
++                   /*use_fallback_key=*/false, std::move(callback));
++}
++
++void AgentLlmClient::PlanWithEndpoint(const base::ListValue& messages,
++                                      const std::string& model_override,
++                                      const std::string& base_url_override,
++                                      bool use_fallback_key,
++                                      Callback callback) {
++  const std::string base_url = base_url_override.empty()
++                                   ? GetEffectiveLlmBaseUrl(profile_)
++                                   : base_url_override;
+   const std::string model =
+       model_override.empty() ? GetEffectiveLlmModel(profile_) : model_override;
+   std::string vault_key;
++  if (use_fallback_key && ReadVaultFallbackLlmApiKey(&vault_key) &&
++      !vault_key.empty()) {
++    SendRequest(messages, base_url, model, vault_key,
++                /*include_tools=*/false, /*stream=*/false, DeltaCallback(),
++                std::move(callback));
++    return;
++  }
+   if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
+     SendRequest(messages, base_url, model, vault_key,
+                 /*include_tools=*/false, /*stream=*/false, DeltaCallback(),
+diff --git a/chrome/browser/agent/agent_llm_client.h b/chrome/browser/agent/agent_llm_client.h
+index 669e3e346b5cc..8fac6045b4a30 100644
+--- a/chrome/browser/agent/agent_llm_client.h
++++ b/chrome/browser/agent/agent_llm_client.h
+@@ -75,6 +75,16 @@ class AgentLlmClient {
+                      const std::string& model,
+                      Callback callback,
+                      DeltaCallback on_delta);
++  // Fallback endpoint support: explicit model + optional base URL override
++  // (empty -> primary base URL) + use_fallback_key (true -> prefer the
++  // independent fallback vault key, falling back to the primary key when
++  // absent).
++  void ChatWithEndpoint(const base::ListValue& messages,
++                        const std::string& model,
++                        const std::string& base_url_override,
++                        bool use_fallback_key,
++                        Callback callback,
++                        DeltaCallback on_delta);
+ 
+   // Planning turn: asks for a step plan as plain text. Tools are NOT exposed
+   // so the model cannot act before the user reviews the plan.
+@@ -82,6 +92,11 @@ class AgentLlmClient {
+   void PlanWithModel(const base::ListValue& messages,
+                      const std::string& model,
+                      Callback callback);
++  void PlanWithEndpoint(const base::ListValue& messages,
++                        const std::string& model,
++                        const std::string& base_url_override,
++                        bool use_fallback_key,
++                        Callback callback);
+ 
+   // Checks that the configured endpoint is reachable and accepts the key by
+   // requesting GET <base_url>/models. Reports the outcome via `callback`.
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 7f979cb775f56..b14e3df1337b4 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -5578,8 +5578,11 @@ void AgentService::SendPlanRequest() {
+   const std::string fallback_model =
+       profile_ ? GetFallbackLlmModel(profile_) : std::string();
+   if (llm_using_fallback_ && !fallback_model.empty()) {
+-    llm_->PlanWithModel(
+-        plan_messages, fallback_model,
++    const std::string fallback_base =
++        profile_ ? GetFallbackLlmBaseUrl(profile_) : std::string();
++    llm_->PlanWithEndpoint(
++        plan_messages, fallback_model, fallback_base,
++        /*use_fallback_key=*/true,
+         base::BindOnce(&AgentService::OnPlanResponse,
+                        weak_factory_.GetWeakPtr()));
+     return;
+@@ -5925,8 +5928,11 @@ void AgentService::SendLlmRequest() {
+   const std::string fallback_model =
+       profile_ ? GetFallbackLlmModel(profile_) : std::string();
+   if (llm_using_fallback_ && !fallback_model.empty()) {
+-    llm_->ChatWithModel(
+-        messages_, fallback_model,
++    const std::string fallback_base =
++        profile_ ? GetFallbackLlmBaseUrl(profile_) : std::string();
++    llm_->ChatWithEndpoint(
++        messages_, fallback_model, fallback_base,
++        /*use_fallback_key=*/true,
+         base::BindOnce(&AgentService::OnLlmResponse,
+                        weak_factory_.GetWeakPtr(), turn_seq),
+         base::BindRepeating(&AgentService::OnLlmDelta,
+@@ -6036,16 +6042,28 @@ bool AgentService::TryFallbackModel(const std::string& error, bool is_plan) {
+     return false;
+   }
+   const std::string primary = GetEffectiveLlmModel(profile_);
+-  if (fallback == primary) {
++  const std::string fallback_base = GetFallbackLlmBaseUrl(profile_);
++  const bool has_fallback_key = HasSavedFallbackLlmApiKey(profile_);
++  // Same model name is only useful as a fallback when it has its own endpoint
++  // or independent API key (for example a backup provider/region).
++  if (fallback == primary && fallback_base.empty() && !has_fallback_key) {
+     return false;
+   }
+   llm_using_fallback_ = true;
+   llm_retry_count_ = 0;
+   llm_retry_is_plan_ = is_plan;
++  std::string independent;
++  if (!fallback_base.empty() && has_fallback_key) {
++    independent = "（独立备用 API 地址与 API Key）";
++  } else if (!fallback_base.empty()) {
++    independent = "（独立备用 API 地址）";
++  } else if (has_fallback_key) {
++    independent = "（独立备用 API Key）";
++  }
+   AddTrace(
+       "model", "主模型调用失败，切换备用模型",
+       base::StrCat({"主模型 ", primary, " 失败：", ClipUtf8(error, 200),
+-                    "；改用备用模型 ", fallback, " 重新请求",
++                    "；改用备用模型 ", fallback, independent, " 重新请求",
+                     is_plan ? "同一计划请求" : "同一轮",
+                     "（成功后本次任务余下回合保持备用模型，下个任务恢复主模型）"}));
+   SetStatus(base::StrCat({"备用模型 ", fallback, " 思考中"}));
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index d47ece45dbdef..02ed473a12698 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -73,6 +73,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kLlmBaseUrlPref, std::string());
+   registry->RegisterStringPref(kLlmModelPref, std::string());
+   registry->RegisterStringPref(kLlmFallbackModelPref, std::string());
++  registry->RegisterStringPref(kLlmFallbackBaseUrlPref, std::string());
+   registry->RegisterStringPref(kLlmApiKeyPref, std::string());
+   registry->RegisterListPref(kPolicyConfirmHostsPref);
+   registry->RegisterListPref(kPolicyDenyHostsPref);
+@@ -374,6 +375,69 @@ void DeleteVaultLlmApiKey() {
+ #endif
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++constexpr wchar_t kVaultFallbackTarget[] = L"Zsubera/LLM Fallback API Key";
++std::wstring FallbackVaultTarget() {
++  const std::string override_name = GetEnvVar("ZSUBERA_VAULT_TARGET");
++  if (!override_name.empty()) {
++    return base::UTF8ToWide(override_name + "/Fallback API Key");
++  }
++  return kVaultFallbackTarget;
++}
++#endif
++
++bool ReadVaultFallbackLlmApiKey(std::string* plaintext) {
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = FallbackVaultTarget();
++  PCREDENTIALW cred = nullptr;
++  if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred) || !cred) {
++    return false;
++  }
++  bool ok = false;
++  if (cred->CredentialBlob && cred->CredentialBlobSize > 0) {
++    plaintext->assign(reinterpret_cast<const char*>(cred->CredentialBlob),
++                      cred->CredentialBlobSize);
++    ok = !plaintext->empty();
++  }
++  CredFree(cred);
++  return ok;
++#else
++  return false;
++#endif
++}
++
++bool WriteVaultFallbackLlmApiKey(const std::string& api_key) {
++  if (api_key.empty()) {
++    return false;
++  }
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = FallbackVaultTarget();
++  CREDENTIALW cred = {};
++  cred.Type = CRED_TYPE_GENERIC;
++  cred.TargetName = const_cast<LPWSTR>(target.c_str());
++  cred.UserName = const_cast<LPWSTR>(kVaultUser);
++  cred.CredentialBlobSize = static_cast<DWORD>(api_key.size());
++  cred.CredentialBlob =
++      reinterpret_cast<LPBYTE>(const_cast<char*>(api_key.data()));
++  cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
++  return CredWriteW(&cred, 0) != FALSE;
++#else
++  return false;
++#endif
++}
++
++void DeleteVaultFallbackLlmApiKey() {
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = FallbackVaultTarget();
++  CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
++#endif
++}
++
++bool HasSavedFallbackLlmApiKey(Profile* profile) {
++  std::string key;
++  return ReadVaultFallbackLlmApiKey(&key) && !key.empty();
++}
++
+ bool HasSavedLlmApiKey(Profile* profile) {
+   std::string vaulted;
+   if (ReadVaultLlmApiKey(&vaulted)) {
+@@ -435,6 +499,64 @@ void SaveFallbackLlmModel(Profile* profile, const std::string& model) {
+       trimmed.size() > 200 ? trimmed.substr(0, 200) : trimmed);
+ }
+ 
++std::string GetFallbackLlmBaseUrl(Profile* profile) {
++  if (!profile) {
++    return std::string();
++  }
++  return NormalizeBaseUrl(
++      profile->GetPrefs()->GetString(kLlmFallbackBaseUrlPref));
++}
++
++bool SaveFallbackLlmEndpoint(Profile* profile,
++                             const std::string& base_url,
++                             const std::string& api_key,
++                             bool clear_key,
++                             std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile) {
++    return fail("Agent 服务不可用");
++  }
++  const std::string normalized_url = NormalizeBaseUrl(base_url);
++  if (!normalized_url.empty()) {
++    const GURL parsed(normalized_url);
++    if (!parsed.is_valid() || !parsed.SchemeIsHTTPOrHTTPS() ||
++        parsed.host().empty()) {
++      return fail("备用模型 API 地址必须是合法的 http/https 网址");
++    }
++  }
++  const std::string trimmed_key = TrimAscii(api_key);
++  if (!trimmed_key.empty() && trimmed_key.size() > 1000) {
++    return fail("备用模型 API Key 过长（最多 1000 字节）");
++  }
++  PrefService* prefs = profile->GetPrefs();
++  prefs->SetString(kLlmFallbackBaseUrlPref, normalized_url);
++  if (clear_key) {
++    DeleteVaultFallbackLlmApiKey();
++    if (error_out) {
++      error_out->clear();
++    }
++    return true;
++  }
++  if (trimmed_key.empty()) {
++    if (error_out) {
++      error_out->clear();
++    }
++    return true;
++  }
++  if (!WriteVaultFallbackLlmApiKey(trimmed_key)) {
++    return fail("备用模型 API Key 保存失败（Windows 凭据管理器不可用）");
++  }
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
+ std::string GetEffectiveLlmModel(Profile* profile) {
+   const std::string saved =
+       TrimAscii(profile->GetPrefs()->GetString(kLlmModelPref));
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 5921527c07f59..536b1e675557e 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -25,9 +25,13 @@ namespace zsubera {
+ // as plain text.
+ inline constexpr char kLlmBaseUrlPref[] = "zsubera.agent.llm.base_url";
+ inline constexpr char kLlmModelPref[] = "zsubera.agent.llm.model";
+-// Optional fallback model (same base URL / API key). Empty disables fallback.
++// Optional fallback model. Empty disables fallback. By default it shares the
++// primary base URL / API key; kLlmFallbackBaseUrlPref and the separate vault
++// entry "Zsubera/LLM Fallback API Key" can override them independently.
+ inline constexpr char kLlmFallbackModelPref[] =
+     "zsubera.agent.llm.fallback_model";
++inline constexpr char kLlmFallbackBaseUrlPref[] =
++    "zsubera.agent.llm.fallback_base_url";
+ inline constexpr char kLlmApiKeyPref[] = "zsubera.agent.llm.api_key";
+ 
+ // Site policy settings (chrome://agent -> 设置 -> 安全策略). These can only
+@@ -126,9 +130,26 @@ AgentLlmSettingsSnapshot GetLlmSettingsSnapshot(Profile* profile);
+ std::string GetEffectiveLlmBaseUrl(Profile* profile);
+ std::string GetEffectiveLlmModel(Profile* profile);
+ // Optional fallback model name used by the service when the primary model
+-// fails (same base URL / key). Trimmed and capped at 200 bytes; empty = off.
++// fails. Trimmed and capped at 200 bytes; empty = off.
+ std::string GetFallbackLlmModel(Profile* profile);
+ void SaveFallbackLlmModel(Profile* profile, const std::string& model);
++// Optional fallback base URL override; empty means reuse the primary base URL.
++std::string GetFallbackLlmBaseUrl(Profile* profile);
++// Saves the optional fallback base URL and independent fallback API key.
++// Empty base_url clears the override; empty api_key keeps an existing key;
++// clear_key removes the independent fallback key (falls back to primary key).
++bool SaveFallbackLlmEndpoint(Profile* profile,
++                             const std::string& base_url,
++                             const std::string& api_key,
++                             bool clear_key,
++                             std::string* error_out);
++// Windows Credential Manager vault for the optional independent fallback key
++// ("Zsubera/LLM Fallback API Key"). Tests isolate it with ZSUBERA_VAULT_TARGET
++// (the fallback target is then <override>/Fallback API Key).
++bool HasSavedFallbackLlmApiKey(Profile* profile);
++bool ReadVaultFallbackLlmApiKey(std::string* plaintext);
++bool WriteVaultFallbackLlmApiKey(const std::string& api_key);
++void DeleteVaultFallbackLlmApiKey();
+ 
+ // base64(OSCrypt ciphertext) saved in prefs, or empty when no key is saved.
+ // New keys are stored in the Windows Credential Manager vault; this legacy
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 3d9746318980d..806e4afc3d956 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -69,6 +69,9 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("base_url_from_env", settings.base_url_from_env);
+   dict.Set("model_from_env", settings.model_from_env);
+   dict.Set("fallback_model", zsubera::GetFallbackLlmModel(profile));
++  dict.Set("fallback_base_url", zsubera::GetFallbackLlmBaseUrl(profile));
++  dict.Set("has_saved_fallback_key",
++           zsubera::HasSavedFallbackLlmApiKey(profile));
+   dict.Set("has_saved_key", settings.has_saved_key);
+   dict.Set("api_key_from_env", settings.api_key_from_env);
+   dict.Set("has_api_key", settings.has_api_key);
+@@ -279,6 +282,10 @@ void AgentUIHandler::RegisterMessages() {
+   web_ui()->RegisterMessageCallback(
+       "clearApiKey", base::BindRepeating(&AgentUIHandler::HandleClearApiKey,
+                                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "clearFallbackApiKey",
++      base::BindRepeating(&AgentUIHandler::HandleClearFallbackApiKey,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "testLlm", base::BindRepeating(&AgentUIHandler::HandleTestLlm,
+                                      base::Unretained(this)));
+@@ -1624,6 +1631,17 @@ void AgentUIHandler::HandleSaveSettings(const base::ListValue& args) {
+   if (const std::string* fallback = dict->FindString("fallback_model")) {
+     zsubera::SaveFallbackLlmModel(profile, *fallback);
+   }
++  std::string fallback_error;
++  if (!zsubera::SaveFallbackLlmEndpoint(
++          profile, get_string("fallback_base_url"),
++          get_string("fallback_api_key"), /*clear_key=*/false,
++          &fallback_error)) {
++    FireWebUIListener(
++        "settings-saved",
++        BuildSettingsResult(false, "备用模型设置：" + fallback_error));
++    PushSettings();
++    return;
++  }
+   zsubera::SaveLlmSettings(
+       profile, get_string("base_url"), get_string("model"),
+       get_string("api_key"), clear_key,
+@@ -1647,6 +1665,13 @@ void AgentUIHandler::OnSettingsSaved(bool ok, const std::string& error) {
+   PushSettings();
+ }
+ 
++void AgentUIHandler::HandleClearFallbackApiKey(const base::ListValue& args) {
++  AllowJavascript();
++  zsubera::DeleteVaultFallbackLlmApiKey();
++  FireWebUIListener("settings-saved", BuildSettingsResult(true, ""));
++  PushSettings();
++}
++
+ void AgentUIHandler::HandleTestLlm(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 0d49f8ef3419a..f9dc98dcb5fd2 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -135,6 +135,7 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleGetSettings(const base::ListValue& args);
+   void HandleSaveSettings(const base::ListValue& args);
+   void HandleClearApiKey(const base::ListValue& args);
++  void HandleClearFallbackApiKey(const base::ListValue& args);
+   void HandleTestLlm(const base::ListValue& args);
+   void OnSettingsSaved(bool ok, const std::string& error);
+   void OnTestResult(zsubera::AgentLlmResult result);
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 930b788a5dcb4..b15c2090ee0ed 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -382,7 +382,21 @@
+           <label for="llm-fallback-model">备用模型（可选，留空关闭）</label>
+           <input id="llm-fallback-model" type="text" autocomplete="off"
+               spellcheck="false" placeholder="例如 deepseek-reasoner / qwen-vl-max">
+-          <span class="muted">使用同一 API 地址与 Key。主模型请求失败（重试耗尽或不可重试错误，如模型不存在、不支持图片输入等）时，本轮自动改用备用模型重新请求；成功后本次任务余下回合保持备用模型，下个任务恢复主模型。适合主模型与视觉模型/备用模型搭配使用。</span>
++          <span class="muted">默认沿用主模型 API 地址与 Key；需要时可继续在下方单独填写备用 API 地址与备用 API Key。主模型请求失败（重试耗尽或不可重试错误，如模型不存在、不支持图片输入等）时，本轮自动改用备用模型重新请求；成功后本次任务余下回合保持备用模型，下个任务恢复主模型。适合主模型与视觉模型/备用供应商搭配使用。</span>
++        </div>
++
++        <div class="field">
++          <label for="llm-fallback-base-url">备用模型 API 地址（可选，留空沿用上方 API 地址）</label>
++          <input id="llm-fallback-base-url" type="url" autocomplete="off"
++              spellcheck="false" placeholder="例如 https://api.deepseek.com/v1">
++          <span class="muted">需要把备用模型指向其他供应商或本地端点时填写 http/https 地址；留空沿用主模型 API 地址。</span>
++        </div>
++
++        <div class="field">
++          <label for="llm-fallback-api-key">备用模型 API Key（可选，留空沿用主 API Key）</label>
++          <input id="llm-fallback-api-key" type="password" autocomplete="new-password"
++              spellcheck="false" placeholder="输入备用 API Key（可选）">
++          <span id="llm-fallback-api-key-source" class="muted"></span>
+         </div>
+ 
+         <div class="field">
+@@ -396,6 +410,7 @@
+           <button id="settings-save" type="button" class="primary">保存设置</button>
+           <button id="settings-test" type="button">测试连接</button>
+           <button id="settings-clear-key" type="button">清除已保存的 Key</button>
++          <button id="settings-clear-fallback-key" type="button">清除备用 Key</button>
+           <button id="reopen-onboarding" type="button"
+               title="重新显示首次使用引导（配置模型与隐私说明）">重新打开新手引导</button>
+         </div>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 8ef341722293f..d6963280445ab 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -245,6 +245,8 @@ interface AgentSettings {
+   base_url_from_env: boolean;
+   model_from_env: boolean;
+   fallback_model?: string;
++  fallback_base_url?: string;
++  has_saved_fallback_key?: boolean;
+   has_saved_key: boolean;
+   api_key_from_env: boolean;
+   has_api_key: boolean;
+@@ -571,6 +573,12 @@ function main() {
+   const modelEl = getRequiredElement<HTMLInputElement>('llm-model');
+   const fallbackModelEl =
+       getRequiredElement<HTMLInputElement>('llm-fallback-model');
++  const fallbackBaseUrlEl =
++      getRequiredElement<HTMLInputElement>('llm-fallback-base-url');
++  const fallbackApiKeyEl =
++      getRequiredElement<HTMLInputElement>('llm-fallback-api-key');
++  const fallbackApiKeySourceEl =
++      getRequiredElement<HTMLSpanElement>('llm-fallback-api-key-source');
+   const apiKeyEl = getRequiredElement<HTMLInputElement>('llm-api-key');
+   const baseUrlSourceEl =
+       getRequiredElement<HTMLSpanElement>('llm-base-url-source');
+@@ -580,6 +588,8 @@ function main() {
+   const saveSettingsEl = getRequiredElement<HTMLButtonElement>('settings-save');
+   const testLlmEl = getRequiredElement<HTMLButtonElement>('settings-test');
+   const clearKeyEl = getRequiredElement<HTMLButtonElement>('settings-clear-key');
++  const clearFallbackKeyEl =
++      getRequiredElement<HTMLButtonElement>('settings-clear-fallback-key');
+   const settingsStatusEl =
+       getRequiredElement<HTMLParagraphElement>('settings-status');
+   const policyStrictEl = getRequiredElement<HTMLInputElement>('policy-strict');
+@@ -666,6 +676,7 @@ function main() {
+   let countdownDeadline = 0;
+   let settingsBusy = false;
+   let hasSavedKey = false;
++  let hasSavedFallbackKey = false;
+   // Onboarding wizard state.
+   let onboardingDone = true;
+   let onboardingAutoPrompted = false;
+@@ -3098,6 +3109,7 @@ let bgQueueClearedNotice = false;
+     saveSettingsEl.disabled = busy;
+     testLlmEl.disabled = busy;
+     clearKeyEl.disabled = busy || !hasSavedKey;
++    clearFallbackKeyEl.disabled = busy || !hasSavedFallbackKey;
+     policySaveEl.disabled = busy;
+     budgetSaveEl.disabled = busy;
+     autoExportSaveEl.disabled = busy;
+@@ -3186,6 +3198,20 @@ let bgQueueClearedNotice = false;
+     if (document.activeElement !== fallbackModelEl) {
+       fallbackModelEl.value = settings.fallback_model || '';
+     }
++    if (document.activeElement !== fallbackBaseUrlEl) {
++      fallbackBaseUrlEl.value = settings.fallback_base_url || '';
++    }
++    fallbackApiKeyEl.value = '';
++    hasSavedFallbackKey = settings.has_saved_fallback_key === true;
++    if (hasSavedFallbackKey) {
++      fallbackApiKeyEl.placeholder = '已保存（留空保持不变）';
++      fallbackApiKeySourceEl.textContent =
++          '已保存独立备用 API Key（系统凭据金库存储）。留空表示不修改；点「清除备用 Key」可移除并回退为主 API Key。';
++    } else {
++      fallbackApiKeyEl.placeholder = '输入备用 API Key（可选）';
++      fallbackApiKeySourceEl.textContent =
++          '未单独保存备用 Key，将沿用主 API Key。';
++    }
+     apiKeyEl.value = '';
+     hasSavedKey = settings.has_saved_key;
+   onboardingDone = settings.onboarding_done === true;
+@@ -3309,6 +3335,8 @@ let bgQueueClearedNotice = false;
+       base_url: baseUrlEl.value.trim(),
+       model: modelEl.value.trim(),
+       fallback_model: fallbackModelEl.value.trim(),
++      fallback_base_url: fallbackBaseUrlEl.value.trim(),
++      fallback_api_key: fallbackApiKeyEl.value,
+       api_key: apiKeyEl.value,
+       clear_key: false,
+     }]);
+@@ -3332,6 +3360,15 @@ let bgQueueClearedNotice = false;
+     chrome.send('clearApiKey');
+   });
+ 
++  clearFallbackKeyEl.addEventListener('click', () => {
++    if (settingsBusy || !hasSavedFallbackKey) {
++      return;
++    }
++    setSettingsBusy(true);
++    setSettingsStatus('正在清除已保存的备用 Key…');
++    chrome.send('clearFallbackApiKey');
++  });
++
+   addWebUiListener('agent-state', (state: AgentState) => {
+     latestState = state;
+     if (viewedSessionId !== null &&
