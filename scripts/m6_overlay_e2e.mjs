@@ -278,7 +278,7 @@ async function main() {
     await tabCdp.evaluate(
         `(() => { document.querySelector('#open-panel').click(); return true; })()`);
 
-    // The overlay is a second chrome://agent WebContents (~440px wide).
+    // The overlay is a second chrome://agent WebContents docked on the right (up to 400px wide).
     const overlayTarget = await waitFor(async () => {
       const l = await listTargets();
       const agents = l.filter((t) => t.url.startsWith('chrome://agent'));
@@ -318,7 +318,7 @@ async function main() {
       hasTrace: Boolean(document.querySelector('#trace-section')),
       hasAudit: Boolean(document.querySelector('#audit-section')),
     })`));
-    check('opening the agent panel shows a floating overlay WebContents (~440px wide)',
+    check('opening the agent panel shows a right-docked overlay WebContents (380-460px wide)',
           overlayInfo.w >= 380 && overlayInfo.w <= 460 && overlayInfo.hasTrace &&
           overlayInfo.hasAudit,
           JSON.stringify(overlayInfo));
