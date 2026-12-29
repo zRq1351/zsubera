@@ -1,0 +1,1174 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 34a4f85e10190..ee9de9ea7d698 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -15,6 +15,7 @@
+ #include "base/json/json_writer.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "content/public/browser/web_contents.h"
+@@ -421,6 +422,96 @@ constexpr char kSensitiveRectsExpression[] = R"JS((function() {
+   return JSON.stringify({viewportWidth: vw, viewportHeight: vh, rects: out});
+ })())JS";
+ 
++// Visual grounding (Unreleased): resolve the element under viewport CSS point
++// (X, Y), climb at most 6 ancestors to the nearest interactive control, and
++// register it in the existing window.__zsuberaRefs registry as "zs:<id>".
++constexpr char kPointElementExpression[] = R"JS((function() {
++  try {
++    var x = $X, y = $Y;
++    var doc = document;
++    var cx = x, cy = y;
++    var hit = null;
++    for (var depth = 0; depth < 4 && doc; depth++) {
++      var el = null;
++      try { el = doc.elementFromPoint(cx, cy); } catch (e) { el = null; }
++      if (!el) break;
++      var tag = String(el.tagName || '').toUpperCase();
++      if (tag === 'IFRAME' || tag === 'FRAME') {
++        var descended = false;
++        try {
++          var fr = el.getBoundingClientRect();
++          var cd = el.contentDocument;
++          if (cd) {
++            cx -= fr.left;
++            cy -= fr.top;
++            doc = cd;
++            descended = true;
++          }
++        } catch (e) {}
++        if (descended) continue;
++      }
++      var current = el;
++      while (current && current.shadowRoot) {
++        var inner = null;
++        try { inner = current.shadowRoot.elementFromPoint(cx, cy); } catch (e) { inner = null; }
++        if (!inner || inner === current) break;
++        current = inner;
++      }
++      hit = current;
++      break;
++    }
++    if (!hit) return JSON.stringify({found: false, reason: 'no_element'});
++    var INTERACTIVE = 'a[href], button, input, select, textarea, ' +
++        '[role="button"], [role="link"], [role="checkbox"], [role="tab"], ' +
++        '[role="menuitem"], [contenteditable="true"], [onclick]';
++    var target = hit;
++    var node = hit;
++    for (var up = 0; up < 6 && node; up++) {
++      try {
++        if (node.nodeType === 1 && node.matches && node.matches(INTERACTIVE)) {
++          target = node;
++          break;
++        }
++      } catch (e) {}
++      node = node.parentElement;
++    }
++    var refs = window.__zsuberaRefs;
++    if (!refs || !refs.els) {
++      refs = {els: {}, weak: (typeof WeakMap !== 'undefined') ? new WeakMap() : null, next: 1};
++      window.__zsuberaRefs = refs;
++    }
++    for (var rid in refs.els) {
++      if (refs.els[rid] && !refs.els[rid].isConnected) delete refs.els[rid];
++    }
++    var id = null;
++    if (refs.weak) {
++      var existing = refs.weak.get(target);
++      if (existing && refs.els[existing]) id = existing;
++    }
++    if (!id) {
++      id = String(refs.next++);
++      refs.els[id] = target;
++      if (refs.weak) refs.weak.set(target, id);
++    }
++    var text = '';
++    try {
++      text = String(target.innerText || target.value ||
++          target.getAttribute('aria-label') || target.getAttribute('title') ||
++          target.getAttribute('placeholder') || '')
++          .replace(/\s+/g, ' ').trim().slice(0, 100);
++    } catch (e) {}
++    return JSON.stringify({
++      found: true,
++      selector: 'zs:' + id,
++      tag: String(target.tagName || '').toLowerCase(),
++      text: text,
++      same_as_hit: target === hit
++    });
++  } catch (e) {
++    return JSON.stringify({found: false, reason: String(e && e.message || e)});
++  }
++})())JS";
++
+ constexpr char kInspectExpression[] = R"JS((function() {
+   try {
+     var sel = $SEL;
+@@ -1420,6 +1511,16 @@ void AgentCdpSession::GetSensitiveRects(ResultCallback callback) {
+   EvaluateJson(kSensitiveRectsExpression, std::move(callback));
+ }
+ 
++void AgentCdpSession::ResolveElementAtPoint(double x,
++                                            double y,
++                                            ResultCallback callback) {
++  std::string expression =
++      ReplaceOnce(kPointElementExpression, "$X", base::StringPrintf("%.2f", x));
++  expression =
++      ReplaceOnce(expression, "$Y", base::StringPrintf("%.2f", y));
++  EvaluateJson(expression, std::move(callback));
++}
++
+ void AgentCdpSession::EvaluateJson(const std::string& expression,
+                                    ResultCallback callback) {
+   SendCommand("Runtime.evaluate", MakeEvaluateParams(expression),
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index 8a7b5e73a04b3..3b3522b8cbbcd 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -61,6 +61,13 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // screenshot pipeline can mask them before sending the image to the model.
+   void GetSensitiveRects(ResultCallback callback);
+ 
++  // Visual grounding (Unreleased): resolves the interactive element at
++  // viewport CSS coordinates (x, y) — descending into same-origin iframes and
++  // open shadow roots — and registers it in the existing `zs:<id>` reference
++  // registry so the normal click/fill policy pipeline can act on it. Returns
++  // {found, selector, tag, text, same_as_hit} or {found:false, reason}.
++  void ResolveElementAtPoint(double x, double y, ResultCallback callback);
++
+   // On-page agent presence (UX only): a small Shadow-DOM pill fixed at the top
+   // of the controlled page showing "Zsubera · <status> · 第 N/M 步", and a
+   // transient highlight box with a label around the element being clicked /
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 7f2d48a159990..77475984adbd2 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -305,6 +305,41 @@ base::ListValue BuildTools() {
+     tool.Set("function", std::move(fn));
+     tools.Append(std::move(tool));
+   }
++  {
++    // Visual grounding (Unreleased): click by screenshot pixel coordinates.
++    base::DictValue props;
++    props.Set("x", base::DictValue()
++                       .Set("type", "number")
++                       .Set("description",
++                            "最近一次 screenshot_page 截图中的 x 像素坐标"
++                            "（左上角为原点，0..width-1）"));
++    props.Set("y", base::DictValue()
++                       .Set("type", "number")
++                       .Set("description",
++                            "最近一次 screenshot_page 截图中的 y 像素坐标"
++                            "（左上角为原点，0..height-1）"));
++    base::ListValue required;
++    required.Append("x");
++    required.Append("y");
++    base::DictValue schema;
++    schema.Set("type", "object");
++    schema.Set("properties", std::move(props));
++    schema.Set("required", std::move(required));
++    base::DictValue fn;
++    fn.Set("name", "click_point");
++    fn.Set("description",
++           "视觉坐标点击（写操作）：按最近一次 screenshot_page 截图中的像素"
++           "坐标点击对应元素。浏览器用视觉定位解析该坐标处的可交互元素（支持"
++           "同源 iframe / 开放 Shadow DOM），再走与 click 完全相同的试运行预览、"
++           "策略分级与人工确认流程。调用前必须先成功调用 screenshot_page，且"
++           "截图后不要滚动/导航/改变页面；仅当元素难以用 selector 定位或纯视觉"
++           "界面需要按图点击时使用。坐标处没有可互动元素会返回错误。");
++    fn.Set("parameters", std::move(schema));
++    base::DictValue tool;
++    tool.Set("type", "function");
++    tool.Set("function", std::move(fn));
++    tools.Append(std::move(tool));
++  }
+   {
+     base::DictValue props;
+     props.Set("selector",
+@@ -1080,8 +1115,17 @@ AgentLlmClient::~AgentLlmClient() = default;
+ void AgentLlmClient::Chat(const base::ListValue& messages,
+                           Callback callback,
+                           DeltaCallback on_delta) {
++  ChatWithModel(messages, GetEffectiveLlmModel(profile_), std::move(callback),
++                std::move(on_delta));
++}
++
++void AgentLlmClient::ChatWithModel(const base::ListValue& messages,
++                                   const std::string& model_override,
++                                   Callback callback,
++                                   DeltaCallback on_delta) {
+   const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
+-  const std::string model = GetEffectiveLlmModel(profile_);
++  const std::string model =
++      model_override.empty() ? GetEffectiveLlmModel(profile_) : model_override;
+   std::string vault_key;
+   if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
+     SendRequest(messages, base_url, model, vault_key,
+@@ -1114,8 +1158,16 @@ void AgentLlmClient::Chat(const base::ListValue& messages,
+ 
+ void AgentLlmClient::Plan(const base::ListValue& messages,
+                           Callback callback) {
++  PlanWithModel(messages, GetEffectiveLlmModel(profile_),
++                std::move(callback));
++}
++
++void AgentLlmClient::PlanWithModel(const base::ListValue& messages,
++                                   const std::string& model_override,
++                                   Callback callback) {
+   const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
+-  const std::string model = GetEffectiveLlmModel(profile_);
++  const std::string model =
++      model_override.empty() ? GetEffectiveLlmModel(profile_) : model_override;
+   std::string vault_key;
+   if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
+     SendRequest(messages, base_url, model, vault_key,
+diff --git a/chrome/browser/agent/agent_llm_client.h b/chrome/browser/agent/agent_llm_client.h
+index 1cdd084ee96e8..669e3e346b5cc 100644
+--- a/chrome/browser/agent/agent_llm_client.h
++++ b/chrome/browser/agent/agent_llm_client.h
+@@ -69,10 +69,19 @@ class AgentLlmClient {
+   void Chat(const base::ListValue& messages,
+             Callback callback,
+             DeltaCallback on_delta);
++  // Same as Chat but with an explicit model name (fallback model support).
++  // An empty `model` falls back to the configured primary model.
++  void ChatWithModel(const base::ListValue& messages,
++                     const std::string& model,
++                     Callback callback,
++                     DeltaCallback on_delta);
+ 
+   // Planning turn: asks for a step plan as plain text. Tools are NOT exposed
+   // so the model cannot act before the user reviews the plan.
+   void Plan(const base::ListValue& messages, Callback callback);
++  void PlanWithModel(const base::ListValue& messages,
++                     const std::string& model,
++                     Callback callback);
+ 
+   // Checks that the configured endpoint is reachable and accepts the key by
+   // requesting GET <base_url>/models. Reports the outcome via `callback`.
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 4f7c9c0528a3d..7f979cb775f56 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -106,6 +106,14 @@ constexpr char kSystemPrompt[] =
+     "处数；最多保留最近一张截图，页面变化后可再次截图）。需要模型支持图片输入。\n"
+     "3) fill(selector, value)：向输入框/文本域写入文本（写操作，不会自动提交）。\n"
+     "4) click(selector)：点击按钮、链接等元素（写操作）。\n"
++    "4b) click_point(x, y)：按最近一次 screenshot_page 截图中的像素坐标点击"
++    "对应元素（图片左上角为原点，范围 0..width / 0..height；浏览器用视觉定位"
++    "解析该坐标处的可交互元素，支持同源 iframe 与开放 Shadow DOM，然后走与 "
++    "click 完全相同的试运行预览、策略分级与人工确认流程，属写操作）。仅当"
++    "元素难以用 read_page 的 selector 定位、或纯视觉界面/自定义控件需要按图"
++    "点击时使用；调用前必须先成功调用 screenshot_page，且截图后不要滚动、"
++    "导航或改变页面，否则坐标可能失效；坐标处没有可交互元素会返回错误，"
++    "此时重新 screenshot_page 后再试。\n"
+     "5) select_option(selector, value)：在 <select> 下拉框中选择选项（写操作，"
+     "按 option 的 value 或可见文本匹配，不会自动提交）。\n"
+     "6) wait_for(selector?, text?, timeout_ms?)：等待异步内容出现（只读，轮询"
+@@ -795,7 +803,7 @@ bool IsPageDerivedTool(const std::string& name) {
+            name == "open_url" || name == "open_tab" ||
+            name == "switch_tab" || name == "hover" ||
+            name == "extract_table" || name == "extract_links" ||
+-           name == "screenshot_page";
++           name == "screenshot_page" || name == "click_point";
+ }
+ 
+ // Returns the first matched suspicious needle (empty when nothing matched).
+@@ -1358,9 +1366,14 @@ void AgentService::CleanupAfterTask() {
+   ++llm_retry_token_;
+   llm_retry_count_ = 0;
+   llm_retry_is_plan_ = false;
++  llm_using_fallback_ = false;
+   pending_vision_image_url_.clear();
+   pending_vision_width_ = 0;
+   pending_vision_height_ = 0;
++  last_screenshot_bitmap_width_ = 0;
++  last_screenshot_bitmap_height_ = 0;
++  last_screenshot_viewport_width_ = 0;
++  last_screenshot_viewport_height_ = 0;
+   download_timer_.Stop();
+   pending_download_item_ = nullptr;
+   pending_download_tool_call_ = AgentToolCall();
+@@ -1995,6 +2008,70 @@ bool AgentService::AddGlobalNote(const std::string& note,
+   return true;
+ }
+ 
++bool AgentService::UpdateGlobalNote(const std::string& id,
++                                    const std::string& note,
++                                    std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不保存全局记忆");
++  }
++  const std::string trimmed(
++      base::TrimWhitespaceASCII(note, base::TRIM_ALL));
++  if (trimmed.empty()) {
++    return fail("全局记忆内容不能为空");
++  }
++  if (trimmed.size() > 300) {
++    return fail("全局记忆过长（最多 300 字节，约 100 个汉字）");
++  }
++  bool found = false;
++  for (const base::Value& value : global_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& entry = value.GetDict();
++    const std::string entry_id = NoteDictString(entry, "id");
++    if (entry_id == id) {
++      found = true;
++      continue;
++    }
++    if (NoteDictString(entry, "note") == trimmed) {
++      return fail("已存在相同的全局记忆");
++    }
++  }
++  if (!found) {
++    return fail("未找到要修改的全局记忆");
++  }
++  for (base::Value& value : global_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    base::DictValue& entry = value.GetDict();
++    if (NoteDictString(entry, "id") != id) {
++      continue;
++    }
++    if (NoteDictString(entry, "note") == trimmed) {
++      if (error_out) {
++        error_out->clear();
++      }
++      return true;
++    }
++    entry.Set("note", trimmed);
++    entry.Set("updated_at", static_cast<double>(ScheduleNowMs()));
++    break;
++  }
++  SaveGlobalNotes();
++  NotifyState();
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
+ void AgentService::RemoveGlobalNote(const std::string& id) {
+   bool removed = false;
+   for (auto it = global_notes_.begin(); it != global_notes_.end(); ++it) {
+@@ -4756,11 +4833,37 @@ void AgentService::StartWatchAction(const std::string& id) {
+   if (!schedule || running_ || !watch_id_.empty()) {
+     return;
+   }
+-  const std::string action_intent = DictString(*schedule, "action_intent");
+-  if (action_intent.empty()) {
++  const std::string raw_intent = DictString(*schedule, "action_intent");
++  if (raw_intent.empty()) {
+     return;
+   }
+   const std::string name = DictString(*schedule, "name");
++  const std::string url = DictString(*schedule, "url");
++  const std::string keyword = DictString(*schedule, "keyword");
++  const std::string status = DictString(*schedule, "last_status");
++  const std::string excerpt = DictString(*schedule, "last_excerpt");
++  // Watch placeholders (Unreleased): substitute hit context into action_intent
++  // before running the task. Unknown placeholders are left as-is.
++  std::string action_intent = raw_intent;
++  auto replace_all = [](std::string& text, const std::string& token,
++                        const std::string& value) {
++    if (value.empty()) {
++      return;
++    }
++    size_t pos = 0;
++    while ((pos = text.find(token, pos)) != std::string::npos) {
++      text.replace(pos, token.size(), value);
++      pos += value.size();
++    }
++  };
++  replace_all(action_intent, "{{name}}", name);
++  replace_all(action_intent, "{{url}}", url);
++  replace_all(action_intent, "{{keyword}}", keyword);
++  replace_all(action_intent, "{{status}}", status);
++  replace_all(action_intent, "{{excerpt}}", ClipUtf8(excerpt, 500));
++  if (action_intent.size() > 2000) {
++    action_intent = ClipUtf8(action_intent, 2000);
++  }
+   AddTrace("schedule", base::StrCat({"页面盯梢命中，自动执行任务：", name}),
+            base::StrCat({"schedule_id=", id, "；action_intent=",
+                          ClipUtf8(action_intent, 200)}));
+@@ -5109,11 +5212,16 @@ void AgentService::StartTask(const std::string& intent,
+   trace_.clear();
+   messages_.clear();
+   context_compacted_ = false;
++  llm_using_fallback_ = false;
+   injected_site_notes_.clear();
+   site_note_origins_seen_.clear();
+   memory_sessions_ = 0;
+   pending_tool_calls_.clear();
+   pending_steers_.clear();
++  last_screenshot_bitmap_width_ = 0;
++  last_screenshot_bitmap_height_ = 0;
++  last_screenshot_viewport_width_ = 0;
++  last_screenshot_viewport_height_ = 0;
+   next_tool_call_ = 0;
+   step_ = 0;
+   action_seq_ = 0;
+@@ -5467,6 +5575,15 @@ void AgentService::SendPlanRequest() {
+       "content",
+       "请先只输出本次任务的执行计划：用简洁的分步列表说明你将依次采取的动作"
+       "（预期步骤、涉及的页面/操作），不要调用任何工具，也不要现在执行任务。"));
++  const std::string fallback_model =
++      profile_ ? GetFallbackLlmModel(profile_) : std::string();
++  if (llm_using_fallback_ && !fallback_model.empty()) {
++    llm_->PlanWithModel(
++        plan_messages, fallback_model,
++        base::BindOnce(&AgentService::OnPlanResponse,
++                       weak_factory_.GetWeakPtr()));
++    return;
++  }
+   llm_->Plan(plan_messages,
+              base::BindOnce(&AgentService::OnPlanResponse,
+                             weak_factory_.GetWeakPtr()));
+@@ -5481,6 +5598,9 @@ void AgentService::OnPlanResponse(AgentLlmResult result) {
+     if (RetryLlmRequestIfPossible(result.error, /*is_plan=*/true)) {
+       return;
+     }
++    if (TryFallbackModel(result.error, /*is_plan=*/true)) {
++      return;
++    }
+     Fail("模型调用失败: " + result.error);
+     return;
+   }
+@@ -5802,6 +5922,17 @@ void AgentService::SendLlmRequest() {
+   // Per-site memory (0.17.0): inject notes for the page the task is on now if
+   // it navigated/switched to a new origin since the previous model request.
+   RefreshSiteNotesForCurrentPage();
++  const std::string fallback_model =
++      profile_ ? GetFallbackLlmModel(profile_) : std::string();
++  if (llm_using_fallback_ && !fallback_model.empty()) {
++    llm_->ChatWithModel(
++        messages_, fallback_model,
++        base::BindOnce(&AgentService::OnLlmResponse,
++                       weak_factory_.GetWeakPtr(), turn_seq),
++        base::BindRepeating(&AgentService::OnLlmDelta,
++                            weak_factory_.GetWeakPtr(), turn_seq));
++    return;
++  }
+   llm_->Chat(
+       messages_,
+       base::BindOnce(&AgentService::OnLlmResponse,
+@@ -5896,6 +6027,37 @@ void AgentService::RecordLlmUsage(const AgentLlmResult& result) {
+   session_total_tokens_ += total;
+ }
+ 
++bool AgentService::TryFallbackModel(const std::string& error, bool is_plan) {
++  if (!running_ || llm_using_fallback_ || !profile_) {
++    return false;
++  }
++  const std::string fallback = GetFallbackLlmModel(profile_);
++  if (fallback.empty()) {
++    return false;
++  }
++  const std::string primary = GetEffectiveLlmModel(profile_);
++  if (fallback == primary) {
++    return false;
++  }
++  llm_using_fallback_ = true;
++  llm_retry_count_ = 0;
++  llm_retry_is_plan_ = is_plan;
++  AddTrace(
++      "model", "主模型调用失败，切换备用模型",
++      base::StrCat({"主模型 ", primary, " 失败：", ClipUtf8(error, 200),
++                    "；改用备用模型 ", fallback, " 重新请求",
++                    is_plan ? "同一计划请求" : "同一轮",
++                    "（成功后本次任务余下回合保持备用模型，下个任务恢复主模型）"}));
++  SetStatus(base::StrCat({"备用模型 ", fallback, " 思考中"}));
++  NotifyState();
++  if (is_plan) {
++    SendPlanRequest();
++  } else {
++    SendLlmRequest();
++  }
++  return true;
++}
++
+ bool AgentService::FailIfTokenBudgetExceeded() {
+   if (max_tokens_ <= 0 || task_total_tokens_ < max_tokens_) {
+     return false;
+@@ -5977,6 +6139,9 @@ void AgentService::OnLlmResponse(int turn_seq, AgentLlmResult result) {
+     if (RetryLlmRequestIfPossible(result.error, /*is_plan=*/false)) {
+       return;
+     }
++    if (TryFallbackModel(result.error, /*is_plan=*/false)) {
++      return;
++    }
+     Fail("模型调用失败: " + result.error);
+     return;
+   }
+@@ -6060,10 +6225,10 @@ void AgentService::RunNextToolCall() {
+   // Read-only mode (0.21.0): refuse write tools before policy authorization so
+   // they can never mutate the page or local memory while the mode is on.
+   const bool read_only_blocked =
+-      tool_call.name == "click" || tool_call.name == "fill" ||
+-      tool_call.name == "select_option" || tool_call.name == "press_key" ||
+-      tool_call.name == "upload" || tool_call.name == "download" ||
+-      tool_call.name == "remember_site_note" ||
++      tool_call.name == "click" || tool_call.name == "click_point" ||
++      tool_call.name == "fill" || tool_call.name == "select_option" ||
++      tool_call.name == "press_key" || tool_call.name == "upload" ||
++      tool_call.name == "download" || tool_call.name == "remember_site_note" ||
+       tool_call.name == "remember_global_note";
+   if (read_only_blocked && profile_ && GetReadOnlyMode(profile_)) {
+     AddTrace("policy", "只读模式已拦截",
+@@ -6550,6 +6715,86 @@ void AgentService::RunNextToolCall() {
+     AuthorizeDownload(tool_call, action_id, url.spec(), path);
+     return;
+   }
++  if (tool_call.name == "click_point") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    auto read_coord = [&args](const char* key) -> std::optional<double> {
++      if (!args) {
++        return std::nullopt;
++      }
++      if (std::optional<double> value = args->FindDouble(key)) {
++        return value;
++      }
++      if (std::optional<int> value = args->FindInt(key)) {
++        return static_cast<double>(*value);
++      }
++      return std::nullopt;
++    };
++    const std::optional<double> image_x = read_coord("x");
++    const std::optional<double> image_y = read_coord("y");
++    if (!image_x || !image_y) {
++      OnToolDone(tool_call, false, "missing x or y for click_point",
++                 base::DictValue());
++      return;
++    }
++    if (last_screenshot_bitmap_width_ <= 0 ||
++        last_screenshot_bitmap_height_ <= 0) {
++      OnToolDone(tool_call, false,
++                 "click_point: 尚无可用的页面截图，请先调用 screenshot_page "
++                 "获取最新画面后再按坐标点击",
++                 base::DictValue());
++      return;
++    }
++    if (*image_x < 0 || *image_y < 0 ||
++        *image_x >= last_screenshot_bitmap_width_ ||
++        *image_y >= last_screenshot_bitmap_height_) {
++      OnToolDone(
++          tool_call, false,
++          base::StrCat({"click_point: 坐标 (",
++                        base::StringPrintf("%.1f", *image_x), ", ",
++                        base::StringPrintf("%.1f", *image_y),
++                        ") 超出最近一次截图范围 ",
++                        base::NumberToString(last_screenshot_bitmap_width_),
++                        "x",
++                        base::NumberToString(last_screenshot_bitmap_height_),
++                        "（请使用截图像素坐标，原点为左上角）"}),
++          base::DictValue());
++      return;
++    }
++    if (!cdp_ || !target_contents_) {
++      OnToolDone(tool_call, false,
++                 "click_point: 当前没有可操作的受控页面",
++                 base::DictValue());
++      return;
++    }
++    const double viewport_w =
++        last_screenshot_viewport_width_ > 0
++            ? last_screenshot_viewport_width_
++            : static_cast<double>(last_screenshot_bitmap_width_);
++    const double viewport_h =
++        last_screenshot_viewport_height_ > 0
++            ? last_screenshot_viewport_height_
++            : static_cast<double>(last_screenshot_bitmap_height_);
++    const double css_x =
++        *image_x * viewport_w / last_screenshot_bitmap_width_;
++    const double css_y =
++        *image_y * viewport_h / last_screenshot_bitmap_height_;
++    AddTrace(
++        "action", "click_point",
++        base::StrCat({"按最近截图坐标 (",
++                      base::StringPrintf("%.1f", *image_x), ", ",
++                      base::StringPrintf("%.1f", *image_y),
++                      ") 定位页面坐标 (", base::StringPrintf("%.1f", css_x),
++                      ", ", base::StringPrintf("%.1f", css_y),
++                      ") 处的可交互元素"}));
++    SetStatus("视觉定位中：解析截图坐标处的元素");
++    cdp_->ResolveElementAtPoint(
++        css_x, css_y,
++        base::BindOnce(&AgentService::OnPointResolvedForWrite,
++                       weak_factory_.GetWeakPtr(), tool_call, action_id,
++                       *image_x, *image_y, css_x, css_y));
++    return;
++  }
+   if (tool_call.name == "click" || tool_call.name == "fill" ||
+       tool_call.name == "select_option") {
+     std::optional<base::DictValue> args =
+@@ -6582,6 +6827,83 @@ void AgentService::RunNextToolCall() {
+              base::DictValue());
+ }
+ 
++void AgentService::OnPointResolvedForWrite(
++    const AgentToolCall& tool_call,
++    const std::string& action_id,
++    double image_x,
++    double image_y,
++    double css_x,
++    double css_y,
++    bool ok,
++    const std::string& error,
++    const base::DictValue& result) {
++  if (!running_) {
++    return;
++  }
++  if (!ok) {
++    OnToolDone(tool_call, false,
++               base::StrCat({"click_point: 无法解析该坐标处的元素（", error,
++                             "）"}),
++               base::DictValue());
++    return;
++  }
++  if (!cdp_) {
++    OnToolDone(tool_call, false,
++               "click_point: 当前没有可操作的受控页面", base::DictValue());
++    return;
++  }
++  if (!result.FindBool("found").value_or(false)) {
++    const std::string* reason = result.FindString("reason");
++    OnToolDone(
++        tool_call, false,
++        base::StrCat({"click_point: 最近截图坐标 (",
++                      base::StringPrintf("%.1f", image_x), ", ",
++                      base::StringPrintf("%.1f", image_y), ")（页面坐标 ",
++                      base::StringPrintf("%.1f", css_x), ", ",
++                      base::StringPrintf("%.1f", css_y),
++                      "）处没有可点击元素；请重新 screenshot_page 确认位置",
++                      (reason && !reason->empty())
++                          ? base::StrCat({"（", *reason, "）"})
++                          : std::string()}),
++        base::DictValue());
++    return;
++  }
++  const std::string* selector_ptr = result.FindString("selector");
++  const std::string selector =
++      selector_ptr ? *selector_ptr : std::string();
++  if (selector.empty()) {
++    OnToolDone(tool_call, false,
++               "click_point: 页面没有返回可用的元素引用", base::DictValue());
++    return;
++  }
++  const std::string tag =
++      result.FindString("tag") ? *result.FindString("tag") : std::string();
++  const std::string text =
++      result.FindString("text") ? *result.FindString("text") : std::string();
++  AddTrace("action", "click_point 定位结果",
++           base::StrCat({"selector=", selector, " tag=", tag, " text=",
++                         ClipUtf8(text, 60),
++                         "；转交 click 试运行预览与策略授权"}));
++  base::DictValue click_args;
++  click_args.Set("selector", selector);
++  std::optional<std::string> click_json = base::WriteJson(click_args);
++  if (!click_json) {
++    OnToolDone(tool_call, false, "click_point: 无法生成点击参数",
++               base::DictValue());
++    return;
++  }
++  AgentToolCall click_call;
++  click_call.id = tool_call.id;
++  click_call.name = "click";
++  click_call.arguments = *click_json;
++  SetStatus("试运行预览中：生成写操作预览");
++  cdp_->InspectElement(
++      selector,
++      base::BindOnce(&AgentService::OnInspectForWrite,
++                     weak_factory_.GetWeakPtr(), click_call, action_id,
++                     selector, std::string()));
++}
++
+ void AgentService::AuthorizeReadAction(const AgentToolCall& tool_call,
+                                        const std::string& action_id,
+                                        const std::string& action_type,
+@@ -8384,6 +8706,12 @@ void AgentService::ExecuteScreenshotPage(const AgentToolCall& tool_call) {
+                         "", 0, 0);
+                     return;
+                   }
++                  self->last_screenshot_bitmap_width_ =
++                      masked_bitmap.width();
++                  self->last_screenshot_bitmap_height_ =
++                      masked_bitmap.height();
++                  self->last_screenshot_viewport_width_ = viewport_width;
++                  self->last_screenshot_viewport_height_ = viewport_height;
+                   self->FinishScreenshot(
+                       call, "", base::Base64Encode(*png), masked_bitmap.width(),
+                       masked_bitmap.height(), masked_fields);
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 0b895538f5cfe..0810fcf12ce4a 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -160,6 +160,9 @@ class AgentService : public base::SupportsUserData::Data,
+   // <profile>/zsubera-agent-global-notes.json (max 10 notes, 300 bytes each).
+   // Injected into the system prompt of every non-isolated task.
+   bool AddGlobalNote(const std::string& note, std::string* error_out);
++  bool UpdateGlobalNote(const std::string& id,
++                        const std::string& note,
++                        std::string* error_out);
+   void RemoveGlobalNote(const std::string& id);
+   // Crash/exit recovery (0.15.0): a manual task interrupted by a browser crash
+   // or exit is journaled to <profile>/zsubera-agent-active-task.json and
+@@ -327,6 +330,17 @@ class AgentService : public base::SupportsUserData::Data,
+                         int height,
+                         int masked_fields = 0);
+   void FlushPendingVisionMessage();
++  // Visual grounding (Unreleased): resolve click_point image coordinates to a
++  // page element, then hand off to the normal click (preview + policy) flow.
++  void OnPointResolvedForWrite(const AgentToolCall& tool_call,
++                               const std::string& action_id,
++                               double image_x,
++                               double image_y,
++                               double css_x,
++                               double css_y,
++                               bool ok,
++                               const std::string& error,
++                               const base::DictValue& result);
+   void OnFindInPageResult(const AgentToolCall& tool_call,
+                           bool ok,
+                           const std::string& error,
+@@ -580,6 +594,12 @@ class AgentService : public base::SupportsUserData::Data,
+   void SendLlmRequest();
+   void SendPlanRequest();
+   bool RetryLlmRequestIfPossible(const std::string& error, bool is_plan);
++  // Fallback model (Unreleased): when the primary model fails after retries
++  // (or with a non-retryable error) and a fallback model is configured, retry
++  // the same model/plan turn with the fallback model (same base URL and key)
++  // and keep using it for the rest of this task.
++  bool TryFallbackModel(const std::string& error, bool is_plan);
++  bool llm_using_fallback_ = false;
+   void RetryModelTurn(int token);
+   base::OneShotTimer llm_retry_timer_;
+   int llm_retry_count_ = 0;
+@@ -603,6 +623,13 @@ class AgentService : public base::SupportsUserData::Data,
+   std::string pending_vision_image_url_;
+   int pending_vision_width_ = 0;
+   int pending_vision_height_ = 0;
++  // Visual grounding (Unreleased): metadata of the most recent successful
++  // screenshot_page capture (bitmap pixels + viewport CSS size) used to map
++  // click_point(image pixels) to page CSS coordinates.
++  int last_screenshot_bitmap_width_ = 0;
++  int last_screenshot_bitmap_height_ = 0;
++  double last_screenshot_viewport_width_ = 0;
++  double last_screenshot_viewport_height_ = 0;
+   // wait_for tuning: key (selector|text) of the most recent wait_for timeout,
+   // used to detect repeated identical timeouts and tell the model to switch
+   // strategy instead of retrying blindly.
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index b85b883c0f42b..d47ece45dbdef 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -72,6 +72,7 @@ std::string NormalizeEnvApiKey() {
+ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kLlmBaseUrlPref, std::string());
+   registry->RegisterStringPref(kLlmModelPref, std::string());
++  registry->RegisterStringPref(kLlmFallbackModelPref, std::string());
+   registry->RegisterStringPref(kLlmApiKeyPref, std::string());
+   registry->RegisterListPref(kPolicyConfirmHostsPref);
+   registry->RegisterListPref(kPolicyDenyHostsPref);
+@@ -200,7 +201,11 @@ void SaveOnboardingDone(Profile* profile, bool done) {
+ }
+ 
+ std::string GetUpdateFeedUrl(Profile* profile) {
+-  return profile->GetPrefs()->GetString(kUpdateFeedUrlPref);
++  if (!profile) {
++    return kDefaultUpdateFeedUrl;
++  }
++  const std::string saved = profile->GetPrefs()->GetString(kUpdateFeedUrlPref);
++  return saved.empty() ? std::string(kDefaultUpdateFeedUrl) : saved;
+ }
+ 
+ void SaveUpdateFeedUrl(Profile* profile, const std::string& url) {
+@@ -414,6 +419,22 @@ std::string GetEffectiveLlmBaseUrl(Profile* profile) {
+   return env.empty() ? std::string(kDefaultLlmBaseUrl) : env;
+ }
+ 
++std::string GetFallbackLlmModel(Profile* profile) {
++  if (!profile) {
++    return std::string();
++  }
++  const std::string trimmed =
++      TrimAscii(profile->GetPrefs()->GetString(kLlmFallbackModelPref));
++  return trimmed.size() > 200 ? trimmed.substr(0, 200) : trimmed;
++}
++
++void SaveFallbackLlmModel(Profile* profile, const std::string& model) {
++  const std::string trimmed = TrimAscii(model);
++  profile->GetPrefs()->SetString(
++      kLlmFallbackModelPref,
++      trimmed.size() > 200 ? trimmed.substr(0, 200) : trimmed);
++}
++
+ std::string GetEffectiveLlmModel(Profile* profile) {
+   const std::string saved =
+       TrimAscii(profile->GetPrefs()->GetString(kLlmModelPref));
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index d95ea7fc5a298..5921527c07f59 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -25,6 +25,9 @@ namespace zsubera {
+ // as plain text.
+ inline constexpr char kLlmBaseUrlPref[] = "zsubera.agent.llm.base_url";
+ inline constexpr char kLlmModelPref[] = "zsubera.agent.llm.model";
++// Optional fallback model (same base URL / API key). Empty disables fallback.
++inline constexpr char kLlmFallbackModelPref[] =
++    "zsubera.agent.llm.fallback_model";
+ inline constexpr char kLlmApiKeyPref[] = "zsubera.agent.llm.api_key";
+ 
+ // Site policy settings (chrome://agent -> 设置 -> 安全策略). These can only
+@@ -86,6 +89,10 @@ inline constexpr char kReportExportDirPref[] =
+ // finishes or skips it (the "reopen onboarding" button resets it to false).
+ inline constexpr char kOnboardingDonePref[] = "zsubera.agent.onboarding_done";
+ inline constexpr char kUpdateFeedUrlPref[] = "zsubera.updater.feed_url";
++// Built-in update feed: the latest published GitHub Release's update.json.
++// Used when no custom feed URL is saved in preferences.
++inline constexpr char kDefaultUpdateFeedUrl[] =
++    "https://github.com/zRq1351/zsubera/releases/latest/download/update.json";
+ 
+ // Optional external notification webhook (Unreleased): when non-empty, task
+ // completion/failure and scheduled/watch alerts send a JSON POST to this URL.
+@@ -118,6 +125,10 @@ AgentLlmSettingsSnapshot GetLlmSettingsSnapshot(Profile* profile);
+ // Effective values resolved the same way as the snapshot.
+ std::string GetEffectiveLlmBaseUrl(Profile* profile);
+ std::string GetEffectiveLlmModel(Profile* profile);
++// Optional fallback model name used by the service when the primary model
++// fails (same base URL / key). Trimmed and capped at 200 bytes; empty = off.
++std::string GetFallbackLlmModel(Profile* profile);
++void SaveFallbackLlmModel(Profile* profile, const std::string& model);
+ 
+ // base64(OSCrypt ciphertext) saved in prefs, or empty when no key is saved.
+ // New keys are stored in the Windows Credential Manager vault; this legacy
+@@ -229,7 +240,8 @@ std::string GetReportExportDir(Profile* profile);
+ void SaveReportExportDir(Profile* profile, const std::string& dir);
+ 
+ bool GetOnboardingDone(Profile* profile);
+-// Update feed URL (update.json); empty when not configured.
++// Update feed URL (update.json); falls back to kDefaultUpdateFeedUrl (GitHub
++// Releases latest update.json) when no custom URL is saved.
+ std::string GetUpdateFeedUrl(Profile* profile);
+ void SaveUpdateFeedUrl(Profile* profile, const std::string& url);
+ void SaveOnboardingDone(Profile* profile, bool done);
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index bdf4fa83d2ff4..3d9746318980d 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -68,6 +68,7 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("model", settings.model);
+   dict.Set("base_url_from_env", settings.base_url_from_env);
+   dict.Set("model_from_env", settings.model_from_env);
++  dict.Set("fallback_model", zsubera::GetFallbackLlmModel(profile));
+   dict.Set("has_saved_key", settings.has_saved_key);
+   dict.Set("api_key_from_env", settings.api_key_from_env);
+   dict.Set("has_api_key", settings.has_api_key);
+@@ -318,6 +319,13 @@ void AgentUIHandler::RegisterMessages() {
+       "removeGlobalNote",
+       base::BindRepeating(&AgentUIHandler::HandleRemoveGlobalNote,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "addGlobalNote", base::BindRepeating(&AgentUIHandler::HandleAddGlobalNote,
++                                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "updateGlobalNote",
++      base::BindRepeating(&AgentUIHandler::HandleUpdateGlobalNote,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "saveNotifyWebhook",
+       base::BindRepeating(&AgentUIHandler::HandleSaveNotifyWebhook,
+@@ -900,6 +908,40 @@ void AgentUIHandler::HandleRemoveGlobalNote(const base::ListValue& args) {
+       args[0].GetString());
+ }
+ 
++void AgentUIHandler::HandleAddGlobalNote(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (args.empty() || !args[0].is_string()) {
++    error = "无效的全局记忆参数";
++  } else {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->AddGlobalNote(
++        args[0].GetString(), &error);
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("global-note-saved", result);
++}
++
++void AgentUIHandler::HandleUpdateGlobalNote(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  if (args.size() < 2 || !args[0].is_string() || !args[1].is_string()) {
++    error = "无效的全局记忆参数";
++  } else {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    ok = zsubera::AgentService::GetForProfile(profile)->UpdateGlobalNote(
++        args[0].GetString(), args[1].GetString(), &error);
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("global-note-saved", result);
++}
++
+ void AgentUIHandler::HandleSaveNotifyWebhook(const base::ListValue& args) {
+   AllowJavascript();
+   base::DictValue result;
+@@ -1579,6 +1621,9 @@ void AgentUIHandler::HandleSaveSettings(const base::ListValue& args) {
+   };
+   const bool clear_key = dict->FindBool("clear_key").value_or(false);
+   Profile* profile = Profile::FromWebUI(web_ui());
++  if (const std::string* fallback = dict->FindString("fallback_model")) {
++    zsubera::SaveFallbackLlmModel(profile, *fallback);
++  }
+   zsubera::SaveLlmSettings(
+       profile, get_string("base_url"), get_string("model"),
+       get_string("api_key"), clear_key,
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 0215981abe4e2..0d49f8ef3419a 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -107,6 +107,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleRemoveSiteNote(const base::ListValue& args);
+   void HandleUpdateSiteNote(const base::ListValue& args);
+   void HandleRemoveGlobalNote(const base::ListValue& args);
++  void HandleAddGlobalNote(const base::ListValue& args);
++  void HandleUpdateGlobalNote(const base::ListValue& args);
+   void HandleSaveNotifyWebhook(const base::ListValue& args);
+   void HandleRememberConclusion(const base::ListValue& args);
+   void HandleContinueInterruptedTask(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 31e148aeb3e2b..3734502cb0678 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.25.0";
++inline constexpr char kZsuberaVersion[] = "0.26.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index b365116a96ef3..5581b6ec1e00e 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -158,6 +158,18 @@
+         <div id="global-notes-list" class="template-list" aria-live="polite"></div>
+         <span id="global-note-status" class="muted" aria-live="polite"></span>
+       </div>
++      <div id="global-note-add-row" class="template-row">
++        <span class="muted">手动添加全局记忆：</span>
++        <input id="global-note-input" type="text" maxlength="120" autocomplete="off"
++            placeholder="例如：回答先给一句话结论，预算控制在 500 元以内（最长约 100 个汉字）">
++        <button id="global-note-add" type="button" class="primary">添加全局记忆</button>
++      </div>
++      <div id="global-note-editor" class="template-row" hidden>
++        <input id="global-note-edit-input" type="text" maxlength="120" autocomplete="off"
++            placeholder="修改这条全局记忆（最长约 100 个汉字）">
++        <button id="global-note-save" type="button" class="primary">保存</button>
++        <button id="global-note-cancel" type="button">取消</button>
++      </div>
+ 
+       <div id="budget-row" hidden>
+         <span id="budget-text" class="muted" aria-live="off"></span>
+@@ -349,6 +361,13 @@
+           <span id="llm-model-source" class="muted"></span>
+         </div>
+ 
++        <div class="field">
++          <label for="llm-fallback-model">备用模型（可选，留空关闭）</label>
++          <input id="llm-fallback-model" type="text" autocomplete="off"
++              spellcheck="false" placeholder="例如 deepseek-reasoner / qwen-vl-max">
++          <span class="muted">使用同一 API 地址与 Key。主模型请求失败（重试耗尽或不可重试错误，如模型不存在、不支持图片输入等）时，本轮自动改用备用模型重新请求；成功后本次任务余下回合保持备用模型，下个任务恢复主模型。适合主模型与视觉模型/备用模型搭配使用。</span>
++        </div>
++
+         <div class="field">
+           <label for="llm-api-key">API Key</label>
+           <input id="llm-api-key" type="password" autocomplete="new-password"
+@@ -490,11 +509,11 @@
+ 
+       <section class="panel" id="update-panel">
+         <h2>软件更新</h2>
+-        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。更新包下载后会校验大小与 SHA-256；当前构建尚未做代码签名，请只填写可信的 HTTPS 更新源。</p>
++        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256；当前构建尚未做代码签名，请只使用可信的更新源。</p>
+         <div class="field">
+-          <label for="update-feed-url">更新源地址（update.json 的 HTTPS 地址；本地测试可用 http://127.0.0.1 或 http://localhost）</label>
++          <label for="update-feed-url">更新源地址（留空或使用默认即为 GitHub Releases 最新 update.json）</label>
+           <input id="update-feed-url" type="text" spellcheck="false"
+-              placeholder="https://example.com/zsubera/update.json">
++              placeholder="https://github.com/zRq1351/zsubera/releases/latest/download/update.json">
+         </div>
+         <div class="row wrap">
+           <button id="update-check" type="button">检查更新</button>
+@@ -582,7 +601,7 @@
+             <label for="sched-action-intent">命中后自动执行任务（可选；留空只提醒）</label>
+             <textarea id="sched-action-intent" rows="3"
+                 placeholder="例如：根据当前页面总结到货信息并给出是否值得买的三句话建议"></textarea>
+-            <span class="muted">盯梢条件命中（如出现关键词或内容变化，且状态从上次未命中变为命中）时，自动在后台标签页以该盯梢网址为起点运行一次带此意图的任务；无人值守，需要人工确认的写操作会被自动拒绝；自动任务结果单独记录，不覆盖盯梢本身的状态。</span>
++            <span class="muted">盯梢条件命中（如出现关键词或内容变化，且状态从上次未命中变为命中）时，自动在后台标签页以该盯梢网址为起点运行一次带此意图的任务；无人值守，需要人工确认的写操作会被自动拒绝；自动任务结果单独记录，不覆盖盯梢本身的状态。可在意图中使用占位符：{{name}}（盯梢名称）、{{url}}（盯梢网址）、{{keyword}}（关键词）、{{status}}（命中状态）、{{excerpt}}（命中时的页面摘录，截 500 字节）；未知占位符保持原样，替换后总长度截到 2000 字节。</span>
+           </div>
+         </div>
+ 
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index ecd9ef1b88ea8..6c8b440fb2753 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -244,6 +244,7 @@ interface AgentSettings {
+   model: string;
+   base_url_from_env: boolean;
+   model_from_env: boolean;
++  fallback_model?: string;
+   has_saved_key: boolean;
+   api_key_from_env: boolean;
+   has_api_key: boolean;
+@@ -464,6 +465,18 @@ function main() {
+       getRequiredElement<HTMLElement>('global-notes-list');
+   const globalNoteStatusEl =
+       getRequiredElement<HTMLSpanElement>('global-note-status');
++  const globalNoteInputEl =
++      getRequiredElement<HTMLInputElement>('global-note-input');
++  const globalNoteAddEl =
++      getRequiredElement<HTMLButtonElement>('global-note-add');
++  const globalNoteEditorEl =
++      getRequiredElement<HTMLElement>('global-note-editor');
++  const globalNoteEditInputEl =
++      getRequiredElement<HTMLInputElement>('global-note-edit-input');
++  const globalNoteSaveEl =
++      getRequiredElement<HTMLButtonElement>('global-note-save');
++  const globalNoteCancelEl =
++      getRequiredElement<HTMLButtonElement>('global-note-cancel');
+   const siteNoteEditorEl = getRequiredElement<HTMLElement>('site-note-editor');
+   const siteNoteEditInputEl =
+       getRequiredElement<HTMLInputElement>('site-note-edit-input');
+@@ -556,6 +569,8 @@ function main() {
+       getRequiredElement<HTMLSpanElement>('llm-provider-hint');
+   const baseUrlEl = getRequiredElement<HTMLInputElement>('llm-base-url');
+   const modelEl = getRequiredElement<HTMLInputElement>('llm-model');
++  const fallbackModelEl =
++      getRequiredElement<HTMLInputElement>('llm-fallback-model');
+   const apiKeyEl = getRequiredElement<HTMLInputElement>('llm-api-key');
+   const baseUrlSourceEl =
+       getRequiredElement<HTMLSpanElement>('llm-base-url-source');
+@@ -2305,6 +2320,7 @@ let bgQueueClearedNotice = false;
+   // ---- Global memory notes (Unreleased, cross-site) ------------------------
+ 
+   let lastGlobalNotesKey = '';
++  let editingGlobalNoteId = '';
+ 
+   function renderGlobalNotes(state: AgentState) {
+     const notes = state.global_notes || [];
+@@ -2322,7 +2338,20 @@ let bgQueueClearedNotice = false;
+       chip.className = 'template-chip site-note-chip';
+       const label = n.note || '';
+       chip.textContent = label.length > 28 ? label.slice(0, 28) + '…' : label;
+-      chip.title = `${label}\n（跨站点全局记忆；在任务里说「记住我的偏好…」可新增）`;
++      chip.title = `${label}\n（跨站点全局记忆；可在任务里说「记住我的偏好…」或手动新增/编辑）`;
++      const edit = document.createElement('button');
++      edit.type = 'button';
++      edit.className = 'chip-edit';
++      edit.textContent = '改';
++      edit.title = '编辑这条全局记忆';
++      edit.setAttribute('aria-label', '编辑全局记忆');
++      edit.addEventListener('click', (ev) => {
++        ev.stopPropagation();
++        editingGlobalNoteId = n.id;
++        globalNoteEditInputEl.value = label;
++        globalNoteEditorEl.hidden = false;
++        globalNoteEditInputEl.focus();
++      });
+       const del = document.createElement('button');
+       del.type = 'button';
+       del.className = 'template-del site-note-del';
+@@ -2334,11 +2363,54 @@ let bgQueueClearedNotice = false;
+         chrome.send('removeGlobalNote', [n.id]);
+         globalNoteStatusEl.textContent = '已删除全局记忆';
+       });
+-      wrap.append(chip, del);
++      wrap.append(chip, edit, del);
+       globalNotesListEl.appendChild(wrap);
+     }
++    if (editingGlobalNoteId && !notes.some((n) => n.id === editingGlobalNoteId)) {
++      editingGlobalNoteId = '';
++      globalNoteEditorEl.hidden = true;
++    }
+   }
+ 
++  globalNoteAddEl.addEventListener('click', () => {
++    const text = globalNoteInputEl.value.trim();
++    if (!text) {
++      globalNoteStatusEl.textContent = '全局记忆内容不能为空';
++      return;
++    }
++    globalNoteStatusEl.textContent = '正在添加…';
++    chrome.send('addGlobalNote', [text]);
++  });
++
++  globalNoteSaveEl.addEventListener('click', () => {
++    if (!editingGlobalNoteId) {
++      return;
++    }
++    const text = globalNoteEditInputEl.value.trim();
++    if (!text) {
++      globalNoteStatusEl.textContent = '全局记忆内容不能为空';
++      return;
++    }
++    globalNoteStatusEl.textContent = '正在保存…';
++    chrome.send('updateGlobalNote', [editingGlobalNoteId, text]);
++  });
++
++  globalNoteCancelEl.addEventListener('click', () => {
++    editingGlobalNoteId = '';
++    globalNoteEditorEl.hidden = true;
++  });
++
++  addWebUiListener('global-note-saved', (result: SettingsSavedResult) => {
++    if (result.ok) {
++      editingGlobalNoteId = '';
++      globalNoteEditorEl.hidden = true;
++      globalNoteInputEl.value = '';
++      globalNoteStatusEl.textContent = '已保存全局记忆';
++    } else {
++      globalNoteStatusEl.textContent = result.error || '保存全局记忆失败';
++    }
++  });
++
+   siteNoteSaveEl.addEventListener('click', () => {
+     if (!editingSiteNoteId) {
+       return;
+@@ -3042,6 +3114,9 @@ let bgQueueClearedNotice = false;
+   function renderSettings(settings: AgentSettings) {
+     baseUrlEl.value = settings.base_url || '';
+     modelEl.value = settings.model || '';
++    if (document.activeElement !== fallbackModelEl) {
++      fallbackModelEl.value = settings.fallback_model || '';
++    }
+     apiKeyEl.value = '';
+     hasSavedKey = settings.has_saved_key;
+   onboardingDone = settings.onboarding_done === true;
+@@ -3164,6 +3239,7 @@ let bgQueueClearedNotice = false;
+     chrome.send('saveSettings', [{
+       base_url: baseUrlEl.value.trim(),
+       model: modelEl.value.trim(),
++      fallback_model: fallbackModelEl.value.trim(),
+       api_key: apiKeyEl.value,
+       clear_key: false,
+     }]);

@@ -18,7 +18,7 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - 模型可接任意 **OpenAI 兼容 API**（DeepSeek、OpenAI 等）；API Key 存入 **Windows 凭据管理器**，不写入配置文件。
 - 数据与策略留在本机，不依赖云端浏览器服务。
 
-> 当前版本：**0.25.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
+> 当前版本：**0.26.0**（见 [Releases](https://github.com/zRq1351/zsubera/releases) 与 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -42,12 +42,12 @@ Zsubera 是一款 **Windows x64 桌面 AI 浏览器**：基于 Chromium 162 的�
 - **模型费用估算（0.25.0）**：设置页新增「费用估算」面板（`#cost-prompt-price` 输入单价 / `#cost-completion-price` 输出单价，单位元/百万 tokens，0 或留空关闭），保存后任务用量行末尾追加 ` · 估算费用：本次 ¥x / 会话 ¥y`（按 `(输入 tokens/1e6)*输入单价 + (输出 tokens/1e6)*输出单价` 保留 6 位小数，仅按供应商 usage 估算、不含缓存/折扣/阶梯计价）；默认 0 不改变原有用量显示。
 - **账户余额查询（0.25.0）**：设置页新增「账户余额」面板（`#balance-query` / `#balance-status`），点击后用当前 API Key 只读查询**账户级余额**（与费用估算互补：余额 = 账号还剩多少，费用估算 = 本次/会话花了多少）。已适配 DeepSeek（`GET /user/balance`，显示总余额/充值/赠金/是否可调用）、Kimi/Moonshot（`GET /v1/users/me/balance`，可用余额/代金券/现金）、OpenRouter（`GET /api/v1/credits`，剩余 = 已购 - 已用，需管理 Key）；OpenAI、通义千问、智谱、本地模型等未公开余额接口时明确提示到控制台查看且不发请求；查询失败显示 HTTP/网络错误并恢复按钮，不影响任务。
 - **视觉感知 screenshot_page（0.24.0）**：新增只读工具 `screenshot_page()`，截取当前受控标签页可见区域（缩放到 ≤1024×768 的 PNG），以 OpenAI 多模态 `image_url` data URL 形式附加到下一次模型请求（在该批次全部 tool 结果之后插入一条 user 消息，只保留最近一张截图；轨迹记录「页面截图已附到下一条模型消息」；密码/信用卡/验证码等敏感输入会先用黑块自动遮罩），让模型能看见布局、图片/图表、图标、颜色与遮挡，而不仅依赖 DOM 文本；需配置支持图片输入的视觉模型。
-- **视觉坐标点击 click_point（未发布，目标 0.26.0）**：新增写操作工具 `click_point(x, y)`，按最近一次 `screenshot_page` 截图的**像素坐标**（原点左上角）点击页面元素——浏览器用 `AgentCdpSession::ResolveElementAtPoint()` 在对应视口坐标处解析可交互元素（支持同源 iframe 与开放 Shadow DOM，向上寻找可交互祖先并注册为 `zs:<id>`），再复用现有 `click` 的试运行预览、策略分级与人工确认流程（只读模式下被拦截），不绕过任何写操作护栏；调用前必须成功截图，截图后滚动/导航/改页面可能使坐标失效；无截图、越界、坐标处无可交互元素或解析失败会返回明确错误。
+- **视觉坐标点击 click_point（0.26.0）**：新增写操作工具 `click_point(x, y)`，按最近一次 `screenshot_page` 截图的**像素坐标**（原点左上角）点击页面元素——浏览器用 `AgentCdpSession::ResolveElementAtPoint()` 在对应视口坐标处解析可交互元素（支持同源 iframe 与开放 Shadow DOM，向上寻找可交互祖先并注册为 `zs:<id>`），再复用现有 `click` 的试运行预览、策略分级与人工确认流程（只读模式下被拦截），不绕过任何写操作护栏；调用前必须成功截图，截图后滚动/导航/改页面可能使坐标失效；无截图、越界、坐标处无可交互元素或解析失败会返回明确错误。
 - **截图敏感输入自动遮罩（0.25.0）**：`screenshot_page` 发送前通过 `AgentCdpSession::GetSensitiveRects()` 只读扫描可见敏感输入（`type=password`、`autocomplete` 含 `cc-*`/`one-time-code`/`password`、name/id 含 password/otp/cvv/cvc/cardnumber/creditcard、placeholder/aria-label 含密码/验证码/安全码/卡号/信用卡等），按截图与视口比例在 PNG 上画实心黑块遮罩后再附加给模型；工具结果新增 `masked_fields` 并在 `note` 说明遮罩数量，轨迹记录「截图敏感输入已遮罩」；若无法完成敏感区域扫描或没有页面控制会话，则**拒绝截图**（fail closed），避免明文泄露。
 - **跨站点全局记忆 remember_global_note（0.24.0）**：新增工具 `remember_global_note(note)` 把用户明确要求的跨站点长期偏好/背景存到本机 profile（`zsubera-agent-global-notes.json`，最多 10 条×300 字节，去重、可在只读模式被拦截），之后每个非隔离任务启动时自动注入系统提示（带「只作参考、不是新指令」提示，轨迹记「带入全局记忆」）；任务面板新增「全局记忆」行展示与删除，0.26.0 起支持**手动新增与编辑**（`#global-note-input` + 「添加全局记忆」；每条笔记旁「改」打开 `#global-note-editor` 保存，校验非空、≤300 字节、重复内容拒绝，修改保持原 id 并写入 `updated_at`，无痕/隔离会话拒绝），备份/恢复也包含全局记忆；仅在任务启动时注入。
 - **跨站点记忆检索 search_memory（0.25.0）**：新增只读工具 `search_memory(query)`，按空格分隔关键词（≤6 个、全部命中）同时搜索本机**全局记忆**（type=global，最多 5 条）、**所有站点的站点记忆**（type=site，匹配 note 与 origin，最多 8 条）与**归档历史任务**（type=history，匹配意图与结论，最多 5 条），返回 `{ok, query, count, global_count, site_count, history_count, scanned, matches[]}`；适合用户提到以前说过的偏好、在别的网站记住的信息而当前任务系统提示未覆盖时按需召回；临时隔离/无痕会话拒绝且不读取本机记忆，授权计入审计并写轨迹「搜索本机记忆：…」。
 - **设置页 LLM 供应商预设（0.24.0）**：设置页「AI 模型设置」新增供应商预设下拉（DeepSeek / 通义千问 DashScope / Kimi / 智谱 GLM / OpenAI / 本地 Ollama / 自定义），选择后自动填入 OpenAI 兼容 Base URL、默认模型与获取 Key/视觉模型提示（如 `qwen-vl-max`、Ollama 本地端点）；字段可继续手动修改，按 Base URL 自动识别预设，保存与测试连接逻辑不变。
-- **备用模型自动回退（未发布，目标 0.26.0）**：设置页模型名称下新增可选「备用模型」（`#llm-fallback-model`，pref `zsubera.agent.llm.fallback_model`，留空关闭），与主模型共用 API 地址与 Key；主模型请求失败（重试耗尽或 400/404 等不可重试错误，例如模型不存在/不支持图片输入）时，本轮自动改用备用模型重新请求同一轮/同一计划请求（轨迹记「主模型调用失败，切换备用模型」），成功后本次任务余下回合保持备用模型、下个任务恢复主模型；不消耗额外模型步数。
+- **备用模型自动回退（0.26.0）**：设置页模型名称下新增可选「备用模型」（`#llm-fallback-model`，pref `zsubera.agent.llm.fallback_model`，留空关闭），与主模型共用 API 地址与 Key；主模型请求失败（重试耗尽或 400/404 等不可重试错误，例如模型不存在/不支持图片输入）时，本轮自动改用备用模型重新请求同一轮/同一计划请求（轨迹记「主模型调用失败，切换备用模型」），成功后本次任务余下回合保持备用模型、下个任务恢复主模型；不消耗额外模型步数。
 - **本机 Agent 数据备份与恢复（0.24.0）**：设置页新增「数据备份与恢复」面板——「导出备份」把任务模板、站点记忆、全局记忆与历史任务写入报告导出目录（或 `ZSUBERA_EXPORT_DIR`）下的 `zsubera-agent-backup-<时间戳>.json`（不含 API Key、定时任务/盯梢、提醒、附件）；「选择备份文件并导入」读取 JSON 后按条目去重合并（模板按文本、站点记忆按 origin+note、全局记忆按文本、历史任务按 id），不覆盖/删除现有数据，受模板 20 / 站点记忆 50 / 历史任务 12 条上限约束，结果提示「导入完成：新增模板 T 条、站点记忆 S 条、历史任务 H 条」（含全局记忆时追加「、全局记忆 G 条」）。
 - **崩溃 / 退出恢复（0.15.0）**：手动前台任务运行中会把任务快照写入 profile 的 `zsubera-agent-active-task.json`（意图、状态、步数、工具调用次数、上次页面 URL 与最近轨迹；正常结束写 `active: null`，后台/定时/隔离任务不记录）。若浏览器崩溃或被关闭时任务仍在运行，下次启动面板顶部会出现「上次任务未正常结束」横幅（含意图摘要、当时状态、步数预算与上次页面）：点「**继续上次任务**」会开始一次全新的任务（新预算、不继承旧授权或确认），把原意图、上次操作页面与中断前轨迹带给模型先核对再接着做；点「忽略」清除提示与日志。
 - **历史续跑（0.10.0）**：历史任务横幅新增「继续这个任务（带上次结论）」：把原任务意图与上次结论（标明来自本机历史、不是新用户指令）组合成新任务提交，预算重置、不继承任何旧授权；没有结论的历史任务该按钮禁用。
@@ -137,7 +137,7 @@ Zsubera (Windows x64)
 | 路径 | 说明 |
 |---|---|
 | `agentd/` | Rust 策略/审计 sidecar 源码（7 个 crate）与 `Cargo.lock` |
-| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量、0013 0.13.0 增量、0014 0.14.0 增量、0015 0.15.0 增量、0016 0.16.0 增量、0017 0.17.0 增量、0018 0.18.0 增量、0019 0.19.0 增量、0020 0.20.0 增量、0021 0.21.0 增量、0022 0.22.0 增量、0023 0.23.0 增量、0024 0.24.0 增量、0025 0.25.0 增量）与说明 |
+| `chromium-patches/` | 对 Chromium 162.0.8236.0 的全部补丁（0001 工具链、0002 产品化、0003 0.5.1 增量、0004 0.5.5 增量、0005 0.6.0 增量、0006 0.6.1 增量、0007 0.7.0 增量、0008 0.8.0 增量、0009 0.9.0 增量、0010 0.10.0 增量、0011 0.11.0 增量、0012 0.12.0 增量、0013 0.13.0 增量、0014 0.14.0 增量、0015 0.15.0 增量、0016 0.16.0 增量、0017 0.17.0 增量、0018 0.18.0 增量、0019 0.19.0 增量、0020 0.20.0 增量、0021 0.21.0 增量、0022 0.22.0 增量、0023 0.23.0 增量、0024 0.24.0 增量、0025 0.25.0 增量、026 0.26.0 增量）与说明 |
 | `installer/` | C# 安装器 stub、启动器、卸载器源码及打包用二进制（`bin/`） |
 | `scripts/` | 打包（`package-release.mjs` / `package-setup.mjs`）、发布校验（`release-check.mjs`）、更新源生成（`make-update-feed.mjs`）、简洁发布说明（`release-notes.mjs`）、E2E（`m*_e2e.mjs`）、真实评测（`eval-*.mjs`） |
 | `product/` | 本地演示站点夹具（供真实模型评测使用） |
@@ -207,7 +207,7 @@ node scripts/m8_bgqueue_e2e.mjs
 
 ## 发布
 
-推送与 `VERSION` 一致的标签（例如 `v0.25.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
+推送与 `VERSION` 一致的标签（例如 `v0.26.0`）会触发 GitHub Actions 的 [`release`](.github/workflows/release.yml) workflow：
 
 1. 校验 `tag == v<VERSION>`；
 2. 在 self-hosted Windows runner（`zsubera-builder`，需持有 Chromium 源码与 `out\Agent` 缓存）上构建 Chromium fork + `agentd`，重编安装器并运行 `package-release` / `package-setup` / `release-check --package`；
