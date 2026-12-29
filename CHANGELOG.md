@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.19.0 — 2026-12-29
+
+### 历史任务检索工具 search_history
+- **新工具（第 22 个）**：`AgentLlmClient` 工具 schema 新增 `search_history(query)`；系统提示新增工具说明与使用护栏（仅当用户问「上次 / 以前」且已有的近期任务记录没覆盖时才搜索；历史结论只是本机记录、可能过期，必要时重新打开页面核实；引用时注明来自历史任务）。
+- **实现**：`AgentService::ExecuteSearchHistory` 解析 query 并去空白（空 → 工具错误 `missing or empty query for search_history`）；`isolated_` 临时隔离/无痕任务直接拒绝（「临时隔离/无痕会话不能搜索历史任务：本次任务不会读取本机历史记录」）且不返回任何历史数据；query 按空白切成最多 6 个小写关键词，遍历已归档 `sessions_`（新到旧）对 `intent + "\n" + conclusion` 的小写文本做 AND 子串匹配；每条命中返回 `{intent(≤200B), status(≤40B), conclusion(≤500B), created_at}`，最多 5 条；工具结果 `{ok:true, query, count, scanned, matches}`。授权走 `AuthorizeReadAction(tool_call, action_id, "read_page", "搜索本机历史任务（只读，本地记录）")` 记入 agentd 审计；轨迹写 `action/search_history`「搜索历史任务：<query>」。
+- **测试**：新增 `scripts/m8_historysearch_e2e.mjs`（**5/5 PASS**：先归档任务甲（结论含星云台灯 199）与任务乙；`search_history("台灯 199")` 只返回甲（count 1，不含乙），最终结论使用「星云台灯 Pro 售价 199 元」，轨迹含「搜索历史任务：台灯 199」；`search_history("历史结论")` 命中 2 条（甲+乙）；`search_history("不存在XYZ关键词")` count 0 且 scanned>0；临时隔离任务调用被拒且工具结果含「临时隔离」、不含任何历史内容）。过程备注：期间 `m3_memory_e2e` 旧断言因新提示词里出现「最近任务上下文」字样而误判 → 改为「已有的近期任务记录」后通过；`m3_budget_e2e` 一次偶发失败在单独复跑与最终全量均 PASS。最终 0.19.0 二进制全量 **70 个 E2E 套件 / 498 处断言 PASS（TOTAL 70/70，0 个 FAIL）**，`eval-summary.mjs` 已重新生成，0.19.0 下 `m8_update_e2e` PASS。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key，`REAL 0.19.0 SMOKE: PASS`，2/2）**：真实任务 1 读取演示商品页并归档结论（「星视 27Q（27 英寸 2K 显示器）/ ¥2,399」）；任务 2 要求先调用 `search_history`（query 27Q）再回答之前查到的价格 → 真实模型调用工具（轨迹「搜索历史任务：…27Q」），并只根据历史结论回答「¥2,399」，两轮结果都在历史 chips 中。首次冒烟因真实商品名是「星视 27Q」而测试 query 用了「星云 27Q」得到 count 0（工具行为正确、测试数据写错），改用「27Q」后通过。
+- **限制（如实说明）**：只搜索本机归档任务（最多保留的 `kMaxArchivedSessions` 条）且只匹配意图与结论的纯文本（不做分词/同义词/语义检索，空格分隔的关键词必须全部命中）；不搜索工具原始结果、网页全文或审计记录；临时隔离/无痕任务不可用；历史结论可能已过期，需模型自行核实。
+- Chromium 补丁新增 `chromium-patches/0019-zsubera-0.19.0.patch`（4 个文件，+151 / -1，相对 0.18.0 提交 `f11f3cc20cf91` 的增量；`chromium/src` 提交 `2d310abdee821`，含提示用词调整 `9a3e52caa928b`）。
+
 ## 0.18.0 — 2026-12-29
 
 ### 后台任务崩溃 / 退出恢复
