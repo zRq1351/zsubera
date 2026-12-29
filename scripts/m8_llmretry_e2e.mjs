@@ -66,11 +66,14 @@ function startLlm(calls, counts) {
         const messages = parsed.messages || [];
         const allUser = messages.filter((m) => m.role === 'user')
             .map((m) => String(m.content || '')).join('\n');
+        const isPlan = parsed.tools === undefined &&
+            allUser.includes('请先只输出本次任务的执行计划');
         let kind = 'other';
-        if (allUser.includes('重试恢复测试')) kind = 'recover';
+        if (allUser.includes('计划重试测试')) kind = 'planretry';
+        else if (allUser.includes('重试恢复测试')) kind = 'recover';
         else if (allUser.includes('重试耗尽测试')) kind = 'exhaust';
         else if (allUser.includes('不可重试错误测试')) kind = 'auth';
-        calls.push({kind, body: parsed});
+        calls.push({kind, isPlan, body: parsed});
         counts[kind] = (counts[kind] || 0) + 1;
         const fail = (code) => {
           res.writeHead(code, {'Content-Type': 'application/json'});
@@ -91,6 +94,14 @@ function startLlm(calls, counts) {
         }
         if (kind === 'exhaust') { fail(500); return; }
         if (kind === 'auth') { fail(401); return; }
+        if (kind === 'planretry') {
+          if (!isPlan) { ok('计划重试完成。'); return; }
+          counts.plan = (counts.plan || 0) + 1;
+          if (counts.plan === 1) { fail(500); return; }
+          if (counts.plan === 2) { fail(429); return; }
+          ok('- [ ] 打开测试页面\n- [ ] 总结页面\n- [ ] 输出结论');
+          return;
+        }
         ok('默认完成。');
       });
     });
@@ -144,7 +155,10 @@ async function waitDebug() {
 
 const READ = `(() => {
   const txt = (s) => (document.querySelector(s) || {}).textContent || '';
-  return {status: txt('#status'), conclusion: txt('#conclusion'), error: txt('#error'), trace: txt('#trace')};
+  const q = (s) => document.querySelector(s);
+  return {status: txt('#status'), conclusion: txt('#conclusion'), error: txt('#error'), trace: txt('#trace'),
+          planShown: q('#plan-card') ? !q('#plan-card').hidden : false,
+          planText: txt('#plan-content')};
 })()`;
 
 async function waitUi(cdp, pred, timeoutMs = 25000, stepMs = 100) {
@@ -252,6 +266,30 @@ async function main() {
           !tr2.includes('第 3/2 次重试') && countIn(tr2, '次重试（') === 2 &&
           tr2.includes('模型调用失败') && tr2.includes('HTTP 500'),
           JSON.stringify({status: snap.status, calls: ex.length, retries: countIn(tr2, '次重试（')}));
+
+    // 2b) Planning turn: plan generation retries transient errors, stays
+    // tool-free, then waits for approval and executes normally.
+    await ac.ev(`(() => { const el = document.getElementById('plan-mode'); el.checked = true; el.dispatchEvent(new Event('change', {bubbles: true})); return true; })()`);
+    await submit('计划重试测试：先生成计划再执行');
+    let planSnap = await waitUi(ac, (s) => s.status === '等待计划确认' || s.status === '失败', 25000);
+    const planCalls = calls.filter((c) => c.kind === 'planretry' && c.isPlan);
+    const planTrace = planSnap.trace || '';
+    check('plan generation retries HTTP 500 then 429 (3 tool-free plan attempts) and presents the plan for approval',
+          planSnap.status === '等待计划确认' && planSnap.planShown &&
+          (planSnap.planText || '').includes('打开测试页面') &&
+          planCalls.length === 3 && planCalls.every((c) => c.body.tools === undefined) &&
+          planTrace.includes('第 1/2 次重试') && planTrace.includes('第 2/2 次重试') &&
+          planTrace.includes('HTTP 500') && planTrace.includes('HTTP 429') &&
+          planTrace.includes('生成执行计划（等待用户审阅）'),
+          JSON.stringify({status: planSnap.status, planShown: planSnap.planShown, planCalls: planCalls.length}));
+    await ac.ev(`(() => { document.getElementById('plan-approve').click(); return true; })()`);
+    snap = await waitUi(ac, (s) => s.status === '已完成' || s.status === '失败', 25000);
+    const execCalls = calls.filter((c) => c.kind === 'planretry' && !c.isPlan);
+    check('after approving the retried plan the task completes normally without extra retries',
+          snap.status === '已完成' && (snap.conclusion || '').includes('计划重试完成。') &&
+          execCalls.length === 1,
+          JSON.stringify({status: snap.status, conclusion: (snap.conclusion || '').slice(0, 30), execCalls: execCalls.length}));
+    await ac.ev(`(() => { const el = document.getElementById('plan-mode'); el.checked = false; el.dispatchEvent(new Event('change', {bubbles: true})); return true; })()`);
 
     // 3) HTTP 401 → fail fast with a single attempt.
     await submit('不可重试错误测试：401');
