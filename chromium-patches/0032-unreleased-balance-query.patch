@@ -1,0 +1,634 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 9de647b8c1f4c..7f2d48a159990 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -11,12 +11,16 @@
+ #include <utility>
+ 
+ #include "base/containers/span.h"
++#include "base/environment.h"
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
++#include "base/strings/cstring_view.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/time/time.h"
+ #include "chrome/browser/agent/agent_settings.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "components/os_crypt/async/browser/os_crypt_async.h"
+@@ -1274,6 +1278,415 @@ void AgentLlmClient::OnResponse(
+   std::move(callback).Run(std::move(result));
+ }
+ 
++namespace {
++
++std::string BalanceEnvString(base::cstring_view name) {
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  if (!env) {
++    return std::string();
++  }
++  std::optional<std::string> value = env->GetVar(name);
++  return std::string(base::TrimWhitespaceASCII(value.value_or(std::string()),
++                                                base::TRIM_ALL));
++}
++
++double BalanceNumber(const base::DictValue& dict, const char* key) {
++  if (std::optional<double> value = dict.FindDouble(key)) {
++    return *value;
++  }
++  if (std::optional<int> value = dict.FindInt(key)) {
++    return static_cast<double>(*value);
++  }
++  if (const std::string* text = dict.FindString(key)) {
++    double parsed = 0.0;
++    if (base::StringToDouble(*text, &parsed)) {
++      return parsed;
++    }
++  }
++  return 0.0;
++}
++
++std::string BalanceCurrencySymbol(const std::string& currency) {
++  if (currency == "CNY") {
++    return "楼";
++  }
++  if (currency == "USD") {
++    return "$";
++  }
++  return currency.empty() ? std::string() : currency + " ";
++}
++
++base::DictValue MakeBalanceFailure(bool supported,
++                                   const std::string& provider,
++                                   const std::string& error) {
++  base::DictValue result;
++  result.Set("ok", false);
++  result.Set("supported", supported);
++  result.Set("provider", provider);
++  result.Set("error", error);
++  return result;
++}
++
++struct BalanceTarget {
++  std::string provider;
++  std::string endpoint;
++  std::string currency;
++  std::string unsupported_label;
++};
++
++BalanceTarget ResolveBalanceTarget(const std::string& base_url) {
++  BalanceTarget target;
++  const GURL base(base_url);
++  const std::string host =
++      base.is_valid() ? std::string(base.host()) : std::string();
++  std::string base_norm = base_url;
++  while (!base_norm.empty() && base_norm.back() == '/') {
++    base_norm.pop_back();
++  }
++  std::string forced = BalanceEnvString("ZSUBERA_BALANCE_PROVIDER");
++  for (char& c : forced) {
++    c = base::ToLowerASCII(c);
++  }
++  const std::string endpoint_override =
++      BalanceEnvString("ZSUBERA_BALANCE_ENDPOINT");
++  auto ends_with = [](const std::string& text, const std::string& suffix) {
++    return text.size() >= suffix.size() &&
++           text.compare(text.size() - suffix.size(), suffix.size(), suffix) ==
++               0;
++  };
++  if (forced == "deepseek" ||
++      host.find("deepseek.com") != std::string::npos) {
++    target.provider = "DeepSeek";
++    target.currency = "CNY";
++    std::string root = base_norm;
++    if (ends_with(root, "/v1")) {
++      root.resize(root.size() - 3);
++    }
++    target.endpoint = root + "/user/balance";
++  } else if (forced == "moonshot" ||
++             host.find("moonshot.cn") != std::string::npos ||
++             host.find("moonshot.ai") != std::string::npos) {
++    target.provider = "Kimi锛圡oonshot锛?;
++    target.currency = host.find("moonshot.ai") != std::string::npos
++                          ? "USD"
++                          : "CNY";
++    target.endpoint =
++        ends_with(base_norm, "/v1")
++            ? base_norm + "/users/me/balance"
++            : base_norm + "/v1/users/me/balance";
++  } else if (forced == "openrouter" ||
++             host.find("openrouter.ai") != std::string::npos) {
++    target.provider = "OpenRouter";
++    target.currency = "USD";
++    target.endpoint = ends_with(base_norm, "/v1")
++                          ? base_norm + "/credits"
++                          : base_norm + "/api/v1/credits";
++  } else if (host.find("openai.com") != std::string::npos) {
++    target.unsupported_label = "OpenAI";
++  } else if (host.find("dashscope.aliyuncs.com") != std::string::npos) {
++    target.unsupported_label = "閫氫箟鍗冮棶锛圖ashScope锛?;
++  } else if (host.find("bigmodel.cn") != std::string::npos) {
++    target.unsupported_label = "鏅鸿氨 GLM";
++  } else if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
++    target.unsupported_label = "鏈湴妯″瀷鎺ュ彛";
++  } else {
++    target.unsupported_label = "褰撳墠鑷畾涔変緵搴斿晢";
++  }
++  if (!target.endpoint.empty() && !endpoint_override.empty()) {
++    target.endpoint = endpoint_override;
++  }
++  return target;
++}
++
++base::DictValue ParseBalanceBody(const std::string& provider,
++                                 const std::string& currency_hint,
++                                 const std::string& body) {
++  std::optional<base::DictValue> root =
++      base::JSONReader::ReadDict(body, base::JSON_PARSE_RFC);
++  if (!root) {
++    return MakeBalanceFailure(true, provider, "鏌ヨ浣欓澶辫触锛氬搷搴斾笉鏄悎娉?JSON");
++  }
++  const int64_t now = base::Time::Now().InMillisecondsSinceUnixEpoch();
++  if (provider == "DeepSeek") {
++    const base::ListValue* infos = root->FindList("balance_infos");
++    if (!infos || infos->empty()) {
++      return MakeBalanceFailure(
++          true, provider, "鏌ヨ浣欓澶辫触锛氬搷搴旂己灏?balance_infos 瀛楁");
++    }
++    const base::DictValue* info = nullptr;
++    for (const base::Value& value : *infos) {
++      const base::DictValue* dict = value.GetIfDict();
++      if (!dict) {
++        continue;
++      }
++      if (!info) {
++        info = dict;
++      }
++      const std::string* currency = dict->FindString("currency");
++      if (currency && *currency == "CNY") {
++        info = dict;
++        break;
++      }
++    }
++    if (!info) {
++      return MakeBalanceFailure(true, provider,
++                                "鏌ヨ浣欓澶辫触锛歜alance_infos 鏃犳湁鏁堝竵绉嶄俊鎭?);
++    }
++    std::string currency =
++        info->FindString("currency") ? *info->FindString("currency")
++                                     : currency_hint;
++    const std::string* total_str = info->FindString("total_balance");
++    std::string total = total_str
++                            ? *total_str
++                            : base::StringPrintf("%.2f",
++                                                 BalanceNumber(*info, "total_balance"));
++    const std::string* granted_str = info->FindString("granted_balance");
++    std::string granted =
++        granted_str ? *granted_str
++                    : base::StringPrintf("%.2f",
++                                         BalanceNumber(*info, "granted_balance"));
++    const std::string* topped_str = info->FindString("topped_up_balance");
++    std::string topped =
++        topped_str ? *topped_str
++                   : base::StringPrintf("%.2f",
++                                        BalanceNumber(*info, "topped_up_balance"));
++    const bool available = root->FindBool("is_available").value_or(true);
++    base::DictValue result;
++    result.Set("ok", true);
++    result.Set("supported", true);
++    result.Set("provider", provider);
++    result.Set("currency", std::move(currency));
++    result.Set("balance", total);
++    result.Set("display",
++               base::StrCat({BalanceCurrencySymbol(
++                                 info->FindString("currency")
++                                     ? *info->FindString("currency")
++                                     : currency_hint),
++                             total}));
++    result.Set("is_available", available);
++    result.Set("detail",
++               base::StrCat({"鍏呭€间綑棰?", topped, " 路 璧犻噾 ", granted,
++                             available ? " 路 褰撳墠鍙皟鐢? : " 路 褰撳墠涓嶅彲璋冪敤"}));
++    result.Set("fetched_at", static_cast<double>(now));
++    return result;
++  }
++  if (provider == "Kimi锛圡oonshot锛?) {
++    const std::optional<int> code = root->FindInt("code");
++    if (code && *code != 0) {
++      return MakeBalanceFailure(
++          true, provider,
++          base::StrCat({"鏌ヨ浣欓澶辫触锛氫緵搴斿晢杩斿洖 code=",
++                        base::NumberToString(*code)}));
++    }
++    const base::DictValue* data = root->FindDict("data");
++    if (!data) {
++      return MakeBalanceFailure(true, provider,
++                                "鏌ヨ浣欓澶辫触锛氬搷搴旂己灏?data 瀛楁");
++    }
++    const double available = BalanceNumber(*data, "available_balance");
++    const double voucher = BalanceNumber(*data, "voucher_balance");
++    const double cash = BalanceNumber(*data, "cash_balance");
++    base::DictValue result;
++    result.Set("ok", true);
++    result.Set("supported", true);
++    result.Set("provider", provider);
++    result.Set("currency", currency_hint);
++    result.Set("balance", base::StringPrintf("%.4f", available));
++    result.Set("display",
++               base::StrCat({BalanceCurrencySymbol(currency_hint),
++                             base::StringPrintf("%.2f", available)}));
++    result.Set("detail",
++               base::StrCat({"浠ｉ噾鍒?", base::StringPrintf("%.2f", voucher),
++                             " 路 鐜伴噾 ", base::StringPrintf("%.2f", cash),
++                             cash < 0 ? "锛堢幇閲戜綑棰濅负璐燂級" : ""}));
++    result.Set("fetched_at", static_cast<double>(now));
++    return result;
++  }
++  if (provider == "OpenRouter") {
++    const base::DictValue* data = root->FindDict("data");
++    if (!data) {
++      return MakeBalanceFailure(true, provider,
++                                "鏌ヨ浣欓澶辫触锛氬搷搴旂己灏?data 瀛楁");
++    }
++    const double total_credits = BalanceNumber(*data, "total_credits");
++    const double total_usage = BalanceNumber(*data, "total_usage");
++    const double remaining = total_credits - total_usage;
++    base::DictValue result;
++    result.Set("ok", true);
++    result.Set("supported", true);
++    result.Set("provider", provider);
++    result.Set("currency", "USD");
++    result.Set("balance", base::StringPrintf("%.4f", remaining));
++    result.Set("display",
++               base::StrCat({BalanceCurrencySymbol("USD"),
++                             base::StringPrintf("%.2f", remaining)}));
++    result.Set("detail",
++               base::StrCat({"宸茶喘 ", base::StringPrintf("%.2f", total_credits),
++                             " - 宸茬敤 ",
++                             base::StringPrintf("%.2f", total_usage),
++                             "锛堟煡璇㈤渶绠＄悊 Key锛?}));
++    result.Set("fetched_at", static_cast<double>(now));
++    return result;
++  }
++  return MakeBalanceFailure(false, provider,
++                            "褰撳墠渚涘簲鍟嗘殏涓嶆敮鎸佷綑棰濇煡璇?);
++}
++
++}  // namespace
++
++void AgentLlmClient::QueryBalance(BalanceCallback callback) {
++  const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
++  const BalanceTarget target = ResolveBalanceTarget(base_url);
++  if (target.endpoint.empty()) {
++    std::move(callback).Run(MakeBalanceFailure(
++        /*supported=*/false, target.unsupported_label,
++        base::StrCat({target.unsupported_label,
++                      "鏈叕寮€ API 浣欓鏌ヨ鎺ュ彛锛岃鍒颁緵搴斿晢鎺у埗鍙版煡鐪嬩綑棰濓紱"
++                      "浠嶅彲浣跨敤涓嬫柟銆岃垂鐢ㄤ及绠椼€嶄簡瑙ｆ湰娆?浼氳瘽鑺辫垂銆?})));
++    return;
++  }
++  std::string vault_key;
++  if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
++    SendBalanceRequest(target.provider, target.endpoint, target.currency,
++                       vault_key, std::move(callback));
++    return;
++  }
++  const std::string saved_key = GetSavedEncryptedLlmApiKey(profile_);
++  if (saved_key.empty()) {
++    SendBalanceRequest(target.provider, target.endpoint, target.currency,
++                       GetEnvLlmApiKey(), std::move(callback));
++    return;
++  }
++  os_crypt_async::OSCryptAsync* oscrypt = GetOsCryptAsync();
++  if (!oscrypt) {
++    std::move(callback).Run(MakeBalanceFailure(
++        true, target.provider, "绯荤粺鍔犲瘑鏈嶅姟涓嶅彲鐢紝鏃犳硶璇诲彇宸蹭繚瀛樼殑 API Key"));
++    return;
++  }
++  oscrypt->GetInstance(base::BindOnce(
++      &AgentLlmClient::OnEncryptorForBalance, weak_factory_.GetWeakPtr(),
++      target.provider, target.endpoint, target.currency, saved_key,
++      std::move(callback)));
++}
++
++void AgentLlmClient::OnEncryptorForBalance(
++    const std::string& provider,
++    const std::string& endpoint,
++    const std::string& currency_hint,
++    const std::string& saved_key,
++    BalanceCallback callback,
++    scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++  std::string api_key;
++  if (!DecryptLlmApiKey(encryptor.get(), saved_key, &api_key)) {
++    std::move(callback).Run(MakeBalanceFailure(
++        true, provider, "鏃犳硶瑙ｅ瘑宸蹭繚瀛樼殑 API Key锛岃鍒拌缃〉閲嶆柊淇濆瓨"));
++    return;
++  }
++  SendBalanceRequest(provider, endpoint, currency_hint, api_key,
++                     std::move(callback));
++}
++
++void AgentLlmClient::SendBalanceRequest(const std::string& provider,
++                                        const std::string& endpoint,
++                                        const std::string& currency_hint,
++                                        const std::string& api_key,
++                                        BalanceCallback callback) {
++  const GURL url(endpoint);
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++    std::move(callback).Run(MakeBalanceFailure(
++        true, provider, "鏌ヨ浣欓澶辫触锛氫綑棰濇帴鍙ｅ湴鍧€鏃犳晥锛? + endpoint + "锛?));
++    return;
++  }
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->method = "GET";
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  if (!api_key.empty()) {
++    request->headers.SetHeader("Authorization", "Bearer " + api_key);
++  }
++  request->headers.SetHeader("Accept", "application/json");
++  std::unique_ptr<network::SimpleURLLoader> loader =
++      network::SimpleURLLoader::Create(
++          std::move(request),
++          net::DefineNetworkTrafficAnnotation("zsubera_balance_query", R"(
++        semantics {
++          sender: "Zsubera Agent"
++          description: "Queries the account balance from the configured
++                        OpenAI-compatible provider (DeepSeek / Moonshot /
++                        OpenRouter)."
++          trigger: "User clicks the query balance button in settings."
++          data: "Only the API key in the Authorization header; no user data."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Only runs when the user explicitly requests balance query."
++        })"));
++  loader->SetTimeoutDuration(base::Seconds(15));
++  loader->DownloadToString(
++      profile_->GetURLLoaderFactory().get(),
++      base::BindOnce(&AgentLlmClient::OnBalanceResponse,
++                     weak_factory_.GetWeakPtr(), provider, currency_hint,
++                     std::move(callback), std::move(loader)),
++      64 * 1024);
++}
++
++void AgentLlmClient::OnBalanceResponse(
++    const std::string& provider,
++    const std::string& currency_hint,
++    BalanceCallback callback,
++    std::unique_ptr<network::SimpleURLLoader> loader,
++    std::optional<std::string> body) {
++  const int code = (loader->ResponseInfo() && loader->ResponseInfo()->headers)
++                       ? loader->ResponseInfo()->headers->response_code()
++                       : 0;
++  if (!body && code == 0) {
++    const int net_error = loader->NetError();
++    std::move(callback).Run(MakeBalanceFailure(
++        true, provider,
++        base::StrCat({"鏌ヨ浣欓澶辫触锛?,
++                      net_error == net::OK ? std::string("empty response")
++                                           : net::ErrorToString(net_error)})));
++    return;
++  }
++  if (code != 0 && (code < 200 || code >= 300)) {
++    std::string detail;
++    if (body) {
++      if (std::optional<base::DictValue> parsed =
++              base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC)) {
++        if (const base::DictValue* error = parsed->FindDict("error")) {
++          if (const std::string* message = error->FindString("message")) {
++            detail = *message;
++          }
++        }
++      }
++      if (detail.empty()) {
++        detail = std::string(base::TrimWhitespaceASCII(
++            std::string_view(*body).substr(0, 160), base::TRIM_ALL));
++      }
++    }
++    std::string message =
++        base::StrCat({"鏌ヨ浣欓澶辫触锛欻TTP ", base::NumberToString(code)});
++    if (code == 401 || code == 403) {
++      message += "锛圓PI Key 鏃犳晥鎴栨棤鏉冩煡璇綑棰濓級";
++    }
++    if (!detail.empty()) {
++      message += "锛? + detail;
++    }
++    if (provider == "OpenRouter" && code == 403) {
++      message += "锛圤penRouter 浣欓鎺ュ彛闇€瑕佺鐞?Key锛?;
++    }
++    std::move(callback).Run(MakeBalanceFailure(true, provider, message));
++    return;
++  }
++  if (!body) {
++    std::move(callback).Run(MakeBalanceFailure(
++        true, provider, "鏌ヨ浣欓澶辫触锛歟mpty response"));
++    return;
++  }
++  std::move(callback).Run(ParseBalanceBody(provider, currency_hint, *body));
++}
++
+ void AgentLlmClient::TestConnection(Callback callback) {
+   const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
+   std::string vault_key;
+diff --git a/chrome/browser/agent/agent_llm_client.h b/chrome/browser/agent/agent_llm_client.h
+index e8c6a7254fa4a..1cdd084ee96e8 100644
+--- a/chrome/browser/agent/agent_llm_client.h
++++ b/chrome/browser/agent/agent_llm_client.h
+@@ -78,6 +78,14 @@ class AgentLlmClient {
+   // requesting GET <base_url>/models. Reports the outcome via `callback`.
+   void TestConnection(Callback callback);
+ 
++  // Account balance query (Unreleased): uses the configured provider/key to
++  // query the account-level balance. Supported providers: DeepSeek
++  // (GET /user/balance), Kimi/Moonshot (GET /v1/users/me/balance) and
++  // OpenRouter (GET /api/v1/credits, needs a management key). Other providers
++  // return {ok:false, supported:false, error:...} so the UI can explain.
++  using BalanceCallback = base::OnceCallback<void(base::DictValue)>;
++  void QueryBalance(BalanceCallback callback);
++
+  private:
+   void OnEncryptorForChat(base::ListValue messages,
+                           const std::string& base_url,
+@@ -111,6 +119,23 @@ class AgentLlmClient {
+                       std::unique_ptr<network::SimpleURLLoader> loader,
+                       std::optional<std::string> body);
+ 
++  void OnEncryptorForBalance(const std::string& provider,
++                             const std::string& endpoint,
++                             const std::string& currency_hint,
++                             const std::string& saved_key,
++                             BalanceCallback callback,
++                             scoped_refptr<os_crypt_async::Encryptor> encryptor);
++  void SendBalanceRequest(const std::string& provider,
++                          const std::string& endpoint,
++                          const std::string& currency_hint,
++                          const std::string& api_key,
++                          BalanceCallback callback);
++  void OnBalanceResponse(const std::string& provider,
++                         const std::string& currency_hint,
++                         BalanceCallback callback,
++                         std::unique_ptr<network::SimpleURLLoader> loader,
++                         std::optional<std::string> body);
++
+   class SseConsumer;
+ 
+   raw_ptr<Profile> profile_;
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 2e6d73ed7843f..bdf4fa83d2ff4 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -238,6 +238,10 @@ void AgentUIHandler::RegisterMessages() {
+       "saveCostPrices",
+       base::BindRepeating(&AgentUIHandler::HandleSaveCostPrices,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "queryBalance",
++      base::BindRepeating(&AgentUIHandler::HandleQueryBalance,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "finishOnboarding",
+       base::BindRepeating(&AgentUIHandler::HandleFinishOnboarding,
+@@ -1227,6 +1231,21 @@ void AgentUIHandler::HandleSaveCostPrices(const base::ListValue& args) {
+   PushSettings();
+ }
+ 
++void AgentUIHandler::HandleQueryBalance(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  balance_client_ = std::make_unique<zsubera::AgentLlmClient>(profile);
++  balance_client_->QueryBalance(base::BindOnce(
++      &AgentUIHandler::OnBalanceResult, weak_factory_.GetWeakPtr()));
++}
++
++void AgentUIHandler::OnBalanceResult(base::DictValue result) {
++  if (!web_ui() || !IsJavascriptAllowed()) {
++    return;
++  }
++  FireWebUIListener("balance-result", result);
++}
++
+ void AgentUIHandler::HandleSaveBudget(const base::ListValue& args) {
+   AllowJavascript();
+   const base::DictValue* dict = !args.empty() ? args[0].GetIfDict() : nullptr;
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 3443e2783baa0..0215981abe4e2 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -119,6 +119,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleSavePolicy(const base::ListValue& args);
+   void HandleSaveBudget(const base::ListValue& args);
+   void HandleSaveCostPrices(const base::ListValue& args);
++  void HandleQueryBalance(const base::ListValue& args);
++  void OnBalanceResult(base::DictValue result);
+   void HandlePolicyFromConfirm(const base::ListValue& args);
+   void HandleFinishOnboarding(const base::ListValue& args);
+   void HandleResetOnboarding(const base::ListValue& args);
+@@ -140,6 +142,7 @@ zsubera::AgentUpdater* GetUpdater();
+ 
+   base::CallbackListSubscription state_subscription_;
+   std::unique_ptr<zsubera::AgentLlmClient> test_client_;
++  std::unique_ptr<zsubera::AgentLlmClient> balance_client_;
+   std::unique_ptr<zsubera::AgentUpdater> updater_;
+   base::WeakPtrFactory<AgentUIHandler> weak_factory_{this};
+ };
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 4b5cbe9ea4088..b365116a96ef3 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -391,6 +391,15 @@
+         <p id="budget-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section class="panel" id="balance-panel">
++        <h2>璐︽埛浣欓</h2>
++        <p class="muted">閫氳繃褰撳墠閰嶇疆鐨?API Key 鍚戜緵搴斿晢鏌ヨ璐︽埛绾т綑棰濓紙鏀寔 DeepSeek銆並imi/Moonshot銆丱penRouter锛汷penRouter 闇€绠＄悊 Key锛汷penAI銆侀€氫箟鍗冮棶銆佹櫤璋便€佹湰鍦版ā鍨嬬瓑鏈叕寮€浣欓鎺ュ彛鏃朵細鎻愮ず鍒版帶鍒跺彴鏌ョ湅锛夈€傛煡璇㈠彧璇汇€佷竴娆℃€с€佷笉鍐欏叆閰嶇疆锛涗綑棰濇槸鏁翠釜璐﹀彿鐨勯搴︼紝鑻ユ兂浜嗚В鏈/浼氳瘽鑺辫垂璇蜂娇鐢ㄤ笅鏂广€岃垂鐢ㄤ及绠椼€嶃€?/p>
++        <div class="row wrap">
++          <button id="balance-query" type="button">鏌ヨ璐︽埛浣欓</button>
++        </div>
++        <p id="balance-status" class="muted" aria-live="polite"></p>
++      </section>
++
+       <section class="panel" id="cost-panel">
+         <h2>璐圭敤浼扮畻</h2>
+         <p class="muted">鍙€夛細濉啓渚涘簲鍟嗙殑杈撳叆/杈撳嚭鍗曚环锛堝崟浣嶏細鍏?/ 鐧句竾 tokens锛? 琛ㄧず涓嶄及绠楋級锛屼换鍔¤繘搴﹁浼氬湪 Token 鐢ㄩ噺鍚庢樉绀恒€屼及绠楄垂鐢細鏈 鈥?/ 浼氳瘽 鈥︺€嶃€備粎鎸変緵搴斿晢杩斿洖鐨?usage 浼扮畻锛屼笉鍚紦瀛樻姌鎵?闃舵璁′环/姹囩巼鎹㈢畻锛屽疄闄呬互璐﹀崟涓哄噯锛涚暀绌烘垨 0 琛ㄧず鍏抽棴锛屼笉鏀瑰彉鍘熸湁鐢ㄩ噺鏄剧ず銆?/p>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 05fccfcae0fe4..ecd9ef1b88ea8 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -282,6 +282,18 @@ interface SettingsTestResult {
+   message: string;
+ }
+ 
++interface BalanceResult {
++  ok: boolean;
++  supported?: boolean;
++  provider?: string;
++  currency?: string;
++  balance?: string;
++  display?: string;
++  detail?: string;
++  error?: string;
++  fetched_at?: number;
++}
++
+ function getRequiredElement<T extends HTMLElement>(id: string): T {
+   const el = document.querySelector<T>('#' + id);
+   if (!el) {
+@@ -573,6 +585,10 @@ function main() {
+   const budgetSaveEl = getRequiredElement<HTMLButtonElement>('budget-save');
+   const budgetStatusEl =
+       getRequiredElement<HTMLParagraphElement>('budget-status');
++  const balanceQueryEl =
++      getRequiredElement<HTMLButtonElement>('balance-query');
++  const balanceStatusEl =
++      getRequiredElement<HTMLParagraphElement>('balance-status');
+   const costPromptPriceEl =
+       getRequiredElement<HTMLInputElement>('cost-prompt-price');
+   const costCompletionPriceEl =
+@@ -3540,6 +3556,41 @@ let bgQueueClearedNotice = false;
+     intentEl.focus();
+   });
+ 
++  balanceQueryEl.addEventListener('click', () => {
++    balanceQueryEl.disabled = true;
++    balanceStatusEl.classList.remove('error');
++    balanceStatusEl.textContent = '姝ｅ湪鏌ヨ璐︽埛浣欓鈥?;
++    chrome.send('queryBalance');
++  });
++
++  addWebUiListener('balance-result', (result: BalanceResult) => {
++    balanceQueryEl.disabled = false;
++    if (result.ok) {
++      balanceStatusEl.classList.remove('error');
++      const parts: string[] = [];
++      if (result.provider) {
++        parts.push(result.provider);
++      }
++      if (result.currency) {
++        parts.push(result.currency);
++      }
++      let text = `璐︽埛浣欓锛?{result.display || result.balance || '鈥?}`;
++      if (parts.length > 0) {
++        text += `锛?{parts.join(' 路 ')}锛塦;
++      }
++      if (result.detail) {
++        text += ` 路 ${result.detail}`;
++      }
++      if (result.fetched_at) {
++        text += ` 路 鏇存柊浜?${new Date(result.fetched_at).toLocaleTimeString()}`;
++      }
++      balanceStatusEl.textContent = text;
++    } else {
++      balanceStatusEl.classList.add('error');
++      balanceStatusEl.textContent = result.error || '鏌ヨ浣欓澶辫触';
++    }
++  });
++
+   costSaveEl.addEventListener('click', () => {
+     if (settingsBusy) {
+       return;
