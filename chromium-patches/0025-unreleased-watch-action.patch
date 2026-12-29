@@ -1,0 +1,461 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 3cfb7f82631b4..3e500b96352bf 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1383,8 +1383,14 @@ void AgentService::CleanupAfterTask() {
+   confirm_hold_paused_ms_ = 0;
+   if (!active_schedule_id_.empty()) {
+     const std::string sid = active_schedule_id_;
++    const bool from_watch_action = active_schedule_from_watch_action_;
+     active_schedule_id_.clear();
+-    RecordScheduledTaskFinished(sid);
++    active_schedule_from_watch_action_ = false;
++    if (from_watch_action) {
++      RecordWatchActionFinished(sid);
++    } else {
++      RecordScheduledTaskFinished(sid);
++    }
+   }
+   CloseScheduledTab();
+   // A cleanly finished task (or a scheduled/isolated one that never had a
+@@ -2752,6 +2758,11 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+       base::TrimWhitespaceASCII(DictString(spec, "name"), base::TRIM_ALL));
+   const std::string keyword(
+       base::TrimWhitespaceASCII(DictString(spec, "keyword"), base::TRIM_ALL));
++  // Watch-to-action (Unreleased): optional task intent run automatically when
++  // a watch fires. Ignored for task schedules.
++  const std::string action_intent_raw(
++      base::TrimWhitespaceASCII(DictString(spec, "action_intent"),
++                                base::TRIM_ALL));
+   std::string condition = DictString(spec, "condition");
+   const int64_t interval_ms = std::clamp<int64_t>(
+       static_cast<int64_t>(DictNumber(spec, "interval_ms", 3600000)),
+@@ -2805,6 +2816,7 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   }
+   std::string intent_value;
+   std::string keyword_value;
++  std::string action_intent_value;
+   if (kind == "watch") {
+     if (url.empty()) {
+       return fail("椤甸潰鐩ⅱ蹇呴』濉啓 http/https 缃戝潃");
+@@ -2817,6 +2829,11 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+       return fail("鍏抽敭璇嶆潯浠堕渶瑕佸～鍐欏叧閿瘝");
+     }
+     keyword_value = ClipUtf8(keyword, 200);
++    if (!action_intent_raw.empty()) {
++      action_intent_value = action_intent_raw.size() > 2000
++                                ? ClipUtf8(action_intent_raw, 2000)
++                                : action_intent_raw;
++    }
+   } else {
+     if (intent.empty()) {
+       return fail("瀹氭椂浠诲姟蹇呴』濉啓浠诲姟鎰忓浘");
+@@ -2852,6 +2869,11 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+     entry.Set("last_hash", std::string());
+     entry.Set("last_hit", false);
+     entry.Set("runs", base::ListValue());
++    entry.Set("last_action_at", 0.0);
++    entry.Set("last_action_status", std::string());
++    entry.Set("last_action_conclusion", std::string());
++    entry.Set("last_action_error", std::string());
++    entry.Set("action_runs", base::ListValue());
+   }
+   entry.Set("name", name);
+   entry.Set("kind", kind);
+@@ -2869,6 +2891,7 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   entry.Set("hold_confirm", hold_confirm);
+   entry.Set("keyword", keyword_value);
+   entry.Set("condition", condition);
++  entry.Set("action_intent", action_intent_value);
+   // Next run: next daily/weekly occurrence, or one interval from now
+   // (銆岀珛鍗宠繍琛屻€?triggers it right away).
+   const int64_t first_run =
+@@ -4053,23 +4076,36 @@ void AgentService::TriggerSchedule(const std::string& id) {
+   }
+ }
+ 
+-void AgentService::RunScheduledTask(const std::string& id) {
++void AgentService::RunScheduledTask(const std::string& id,
++                                    const std::string& intent_override,
++                                    bool from_watch_action) {
+   base::DictValue* schedule = FindSchedule(id);
+   if (!schedule || running_) {
+     return;
+   }
+   const std::string name = DictString(*schedule, "name");
+-  const std::string intent = DictString(*schedule, "intent");
++  const std::string intent = intent_override.empty()
++                                 ? DictString(*schedule, "intent")
++                                 : intent_override;
+   const std::string url = DictString(*schedule, "url");
+   if (intent.empty()) {
+-    FinishWatch(id, false, "鏃犳硶鎵ц", "瀹氭椂浠诲姟缂哄皯浠诲姟鎰忓浘", false, "");
++    if (from_watch_action) {
++      FailWatchAction(id, "缂哄皯鑷姩浠诲姟鎰忓浘");
++    } else {
++      FinishWatch(id, false, "鏃犳硶鎵ц", "瀹氭椂浠诲姟缂哄皯浠诲姟鎰忓浘", false, "");
++    }
+     return;
+   }
+   BrowserWindowInterface* browser = FindBrowserForSchedules();
+   if (!browser) {
+-    // No browser window open: keep the schedule due and retry on a later tick.
+-    schedule->Set("next_run_ms",
+-                  static_cast<double>(ScheduleNowMs() + 5000));
++    if (from_watch_action) {
++      FailWatchAction(id, "娌℃湁鍙敤鐨勬祻瑙堝櫒绐楀彛");
++    } else {
++      // No browser window open: keep the schedule due and retry on a later
++      // tick.
++      schedule->Set("next_run_ms",
++                    static_cast<double>(ScheduleNowMs() + 5000));
++    }
+     return;
+   }
+   GURL gurl(url);
+@@ -4081,13 +4117,19 @@ void AgentService::RunScheduledTask(const std::string& id) {
+       browser, open_url, strip ? strip->count() : -1,
+       /*foreground=*/false);
+   if (!tab) {
+-    FinishWatch(id, false, "鏃犳硶鎵ц", "鏂板缓鍚庡彴鏍囩椤靛け璐?, false, "");
++    if (from_watch_action) {
++      FailWatchAction(id, "鏂板缓鍚庡彴鏍囩椤靛け璐?);
++    } else {
++      FinishWatch(id, false, "鏃犳硶鎵ц", "鏂板缓鍚庡彴鏍囩椤靛け璐?, false, "");
++    }
+     return;
+   }
+   // Wait for the background tab to load before the model starts working so it
+   // never operates on a still-blank page.
+   pending_schedule_tab_ = tab->GetWeakPtr();
+   pending_schedule_id_ = id;
++  pending_schedule_intent_ = intent_override;
++  pending_schedule_from_watch_action_ = from_watch_action;
+   schedule_load_polls_ = 0;
+   schedule_load_timer_.Start(
+       FROM_HERE, base::Milliseconds(200),
+@@ -4102,9 +4144,17 @@ void AgentService::WaitForScheduledTabLoad() {
+   }
+   content::WebContents* tab = pending_schedule_tab_.get();
+   if (!tab || tab->IsBeingDestroyed()) {
++    const bool from_watch_action = pending_schedule_from_watch_action_;
+     pending_schedule_tab_.reset();
+     pending_schedule_id_.clear();
+-    FinishWatch(id, false, "鏃犳硶鎵ц", "鍚庡彴鏍囩椤靛湪鍔犺浇鏈熼棿琚叧闂?, false, "");
++    pending_schedule_intent_.clear();
++    pending_schedule_from_watch_action_ = false;
++    if (from_watch_action) {
++      FailWatchAction(id, "鍚庡彴鏍囩椤靛湪鍔犺浇鏈熼棿琚叧闂?);
++    } else {
++      FinishWatch(id, false, "鏃犳硶鎵ц", "鍚庡彴鏍囩椤靛湪鍔犺浇鏈熼棿琚叧闂?, false,
++                  "");
++    }
+     return;
+   }
+   const GURL committed = tab->GetLastCommittedURL();
+@@ -4129,13 +4179,21 @@ void AgentService::WaitForScheduledTabLoad() {
+ 
+ void AgentService::BeginScheduledTask() {
+   const std::string id = pending_schedule_id_;
++  const std::string intent_override = pending_schedule_intent_;
++  const bool from_watch_action = pending_schedule_from_watch_action_;
+   content::WebContents* tab = pending_schedule_tab_.get();
+   pending_schedule_tab_.reset();
+   pending_schedule_id_.clear();
++  pending_schedule_intent_.clear();
++  pending_schedule_from_watch_action_ = false;
+   base::DictValue* schedule = FindSchedule(id);
+   if (!tab || tab->IsBeingDestroyed()) {
+     if (schedule && !running_) {
+-      FinishWatch(id, false, "鏃犳硶鎵ц", "鍚庡彴鏍囩椤典笉鍙敤", false, "");
++      if (from_watch_action) {
++        FailWatchAction(id, "鍚庡彴鏍囩椤典笉鍙敤");
++      } else {
++        FinishWatch(id, false, "鏃犳硶鎵ц", "鍚庡彴鏍囩椤典笉鍙敤", false, "");
++      }
+     }
+     return;
+   }
+@@ -4146,15 +4204,23 @@ void AgentService::BeginScheduledTask() {
+     return;
+   }
+   const std::string name = DictString(*schedule, "name");
+-  const std::string intent = DictString(*schedule, "intent");
++  const std::string intent = intent_override.empty()
++                                 ? DictString(*schedule, "intent")
++                                 : intent_override;
+   scheduled_tab_ = tab->GetWeakPtr();
+   active_schedule_id_ = id;
++  active_schedule_from_watch_action_ = from_watch_action;
+   unattended_ = true;
+   hold_confirm_for_scheduled_ =
++      !from_watch_action &&
+       schedule->FindBool("hold_confirm").value_or(false);
+   StartTask(intent, tab, /*plan_first=*/false);
+   if (running_ && active_schedule_id_ == id) {
+-    AddTrace("schedule", base::StrCat({"鐢卞畾鏃朵换鍔¤Е鍙戯細", name}),
++    AddTrace("schedule",
++             base::StrCat({from_watch_action
++                               ? "鐢遍〉闈㈢洴姊㈠懡涓Е鍙戣嚜鍔ㄤ换鍔★細"
++                               : "鐢卞畾鏃朵换鍔¤Е鍙戯細",
++                           name}),
+              base::StrCat({"schedule_id=", id,
+                            "锛堟棤浜哄€煎畧锛氶渶瑕佷汉宸ョ‘璁ょ殑鍐欐搷浣滀細琚嚜鍔ㄦ嫆缁濓級"}));
+     NotifyState();
+@@ -4388,6 +4454,109 @@ void AgentService::FinishWatch(const std::string& id,
+   }
+   SaveSchedules();
+   NotifyState();
++  // Watch-to-action (Unreleased): only a real watch hit (alert) starts the
++  // configured automatic task; errors/baselines do not.
++  if (kind == "watch" && alert) {
++    base::DictValue* fresh = FindSchedule(id);
++    if (fresh && !DictString(*fresh, "action_intent").empty()) {
++      StartWatchAction(id);
++    }
++  }
++}
++
++void AgentService::StartWatchAction(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule || running_ || !watch_id_.empty()) {
++    return;
++  }
++  const std::string action_intent = DictString(*schedule, "action_intent");
++  if (action_intent.empty()) {
++    return;
++  }
++  const std::string name = DictString(*schedule, "name");
++  AddTrace("schedule", base::StrCat({"椤甸潰鐩ⅱ鍛戒腑锛岃嚜鍔ㄦ墽琛屼换鍔★細", name}),
++           base::StrCat({"schedule_id=", id, "锛沘ction_intent=",
++                         ClipUtf8(action_intent, 200)}));
++  RunScheduledTask(id, action_intent, /*from_watch_action=*/true);
++}
++
++void AgentService::FailWatchAction(const std::string& id,
++                                   const std::string& error) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    return;
++  }
++  const std::string name = DictString(*schedule, "name");
++  const int64_t now = ScheduleNowMs();
++  schedule->Set("last_action_at", static_cast<double>(now));
++  schedule->Set("last_action_status", std::string("鏃犳硶鎵ц"));
++  schedule->Set("last_action_conclusion", std::string());
++  schedule->Set("last_action_error", ClipUtf8(error, 500));
++  base::ListValue runs;
++  base::DictValue run;
++  run.Set("at", static_cast<double>(now));
++  run.Set("ok", false);
++  run.Set("status", std::string("鏃犳硶鎵ц"));
++  run.Set("detail", ClipUtf8(error, 600));
++  runs.Append(std::move(run));
++  if (const base::ListValue* previous = schedule->FindList("action_runs")) {
++    for (const base::Value& value : *previous) {
++      if (runs.size() >= 10) {
++        break;
++      }
++      runs.Append(value.Clone());
++    }
++  }
++  schedule->Set("action_runs", std::move(runs));
++  AddAlert(id, name, "watch",
++           base::StrCat({"椤甸潰鐩ⅱ鑷姩浠诲姟澶辫触锛?, name}),
++           ClipUtf8(error, 500), DictString(*schedule, "url"), false);
++  SaveSchedules();
++  NotifyState();
++}
++
++void AgentService::RecordWatchActionFinished(const std::string& id) {
++  base::DictValue* schedule = FindSchedule(id);
++  if (!schedule) {
++    return;
++  }
++  const bool ok = status_ == "宸插畬鎴?;
++  std::string detail = ok ? conclusion_ : (error_.empty() ? status_ : error_);
++  if (detail.empty()) {
++    detail = status_;
++  }
++  const std::string name = DictString(*schedule, "name");
++  const std::string url = DictString(*schedule, "url");
++  const int64_t now = ScheduleNowMs();
++  schedule->Set("last_action_at", static_cast<double>(now));
++  schedule->Set("last_action_status", status_);
++  schedule->Set("last_action_error",
++                ok ? std::string() : ClipUtf8(detail, 500));
++  schedule->Set("last_action_conclusion",
++                ok ? ClipUtf8(detail, 1200) : std::string());
++  base::ListValue runs;
++  base::DictValue run;
++  run.Set("at", static_cast<double>(now));
++  run.Set("ok", ok);
++  run.Set("status", status_);
++  run.Set("detail", ClipUtf8(detail, 600));
++  runs.Append(std::move(run));
++  if (const base::ListValue* previous = schedule->FindList("action_runs")) {
++    for (const base::Value& value : *previous) {
++      if (runs.size() >= 10) {
++        break;
++      }
++      runs.Append(value.Clone());
++    }
++  }
++  schedule->Set("action_runs", std::move(runs));
++  AddAlert(id, name, "watch",
++           base::StrCat({ok ? "椤甸潰鐩ⅱ鑷姩浠诲姟瀹屾垚锛?
++                            : "椤甸潰鐩ⅱ鑷姩浠诲姟澶辫触锛?,
++                         name}),
++           detail, url, ok);
++  SaveSchedules();
++  NotifyState();
+ }
+ 
+ void AgentService::RecordScheduledTaskFinished(const std::string& id) {
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 38eaf6b2b9f77..0954893ab3a89 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -630,7 +630,16 @@ class AgentService : public base::SupportsUserData::Data,
+   void SaveSchedules() const;
+   void OnSchedulerTick();
+   void TriggerSchedule(const std::string& id);
+-  void RunScheduledTask(const std::string& id);
++  void RunScheduledTask(const std::string& id,
++                        const std::string& intent_override = std::string(),
++                        bool from_watch_action = false);
++  // Watch-to-action (Unreleased): when a watch schedule with a non-empty
++  // action_intent fires, run that intent unattended on a background tab and
++  // record the outcome in last_action_* / action_runs without touching the
++  // watch's own last_* observation fields.
++  void StartWatchAction(const std::string& id);
++  void FailWatchAction(const std::string& id, const std::string& error);
++  void RecordWatchActionFinished(const std::string& id);
+   // Waits until the background tab opened for a scheduled task has committed
+   // its URL and stopped loading (or a short cap elapsed), then starts the task
+   // so the model never operates on a still-blank page.
+@@ -703,6 +712,10 @@ class AgentService : public base::SupportsUserData::Data,
+   mutable int saved_active_tool_calls_ = -1;
+   // Id of the schedule whose task is currently running (empty for user tasks).
+   std::string active_schedule_id_;
++  // True when the running scheduled task was triggered by a watch hit's
++  // action_intent (outcome goes to last_action_* / action_runs instead of the
++  // watch's own last_status / runs).
++  bool active_schedule_from_watch_action_ = false;
+   // True while a scheduled (unattended) task runs: confirmations are rejected
+   // automatically and human takeover requests fail the task instead of pausing.
+   bool unattended_ = false;
+@@ -719,6 +732,10 @@ class AgentService : public base::SupportsUserData::Data,
+   // Background tab of a scheduled task that is still loading (not yet started).
+   base::WeakPtr<content::WebContents> pending_schedule_tab_;
+   std::string pending_schedule_id_;
++  // Overrides captured when the scheduler opened the pending tab (used for
++  // watch-triggered action tasks).
++  std::string pending_schedule_intent_;
++  bool pending_schedule_from_watch_action_ = false;
+   base::OneShotTimer schedule_load_timer_;
+   int schedule_load_polls_ = 0;
+   // Page watch currently being evaluated (deterministic, no model call).
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index a274630ee8603..480918e1df873 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -531,6 +531,12 @@
+             <input id="sched-keyword" type="text" autocomplete="off"
+                 placeholder="渚嬪锛氭湁璐?/ 宸插敭缃?>
+           </div>
++          <div class="field">
++            <label for="sched-action-intent">鍛戒腑鍚庤嚜鍔ㄦ墽琛屼换鍔★紙鍙€夛紱鐣欑┖鍙彁閱掞級</label>
++            <textarea id="sched-action-intent" rows="3"
++                placeholder="渚嬪锛氭牴鎹綋鍓嶉〉闈㈡€荤粨鍒拌揣淇℃伅骞剁粰鍑烘槸鍚﹀€煎緱涔扮殑涓夊彞璇濆缓璁?></textarea>
++            <span class="muted">鐩ⅱ鏉′欢鍛戒腑锛堝鍑虹幇鍏抽敭璇嶆垨鍐呭鍙樺寲锛屼笖鐘舵€佷粠涓婃鏈懡涓彉涓哄懡涓級鏃讹紝鑷姩鍦ㄥ悗鍙版爣绛鹃〉浠ヨ鐩ⅱ缃戝潃涓鸿捣鐐硅繍琛屼竴娆″甫姝ゆ剰鍥剧殑浠诲姟锛涙棤浜哄€煎畧锛岄渶瑕佷汉宸ョ‘璁ょ殑鍐欐搷浣滀細琚嚜鍔ㄦ嫆缁濓紱鑷姩浠诲姟缁撴灉鍗曠嫭璁板綍锛屼笉瑕嗙洊鐩ⅱ鏈韩鐨勭姸鎬併€?/span>
++          </div>
+         </div>
+ 
+         <div class="field">
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 25d2a2cb7b281..90c0f536d5299 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -116,6 +116,12 @@ interface ScheduleItem {
+   weekdays?: number[];
+   only_on_change?: boolean;
+   hold_confirm?: boolean;
++  action_intent?: string;
++  last_action_at?: number;
++  last_action_status?: string;
++  last_action_conclusion?: string;
++  last_action_error?: string;
++  action_runs?: ScheduleRun[];
+   enabled: boolean;
+   next_run_ms: number;
+   last_run_ms: number;
+@@ -494,6 +500,8 @@ function main() {
+   const schedConditionEl =
+       getRequiredElement<HTMLSelectElement>('sched-condition');
+   const schedKeywordEl = getRequiredElement<HTMLInputElement>('sched-keyword');
++  const schedActionIntentEl =
++      getRequiredElement<HTMLTextAreaElement>('sched-action-intent');
+   const schedIntervalEl =
+       getRequiredElement<HTMLInputElement>('sched-interval');
+   const schedModeEl = getRequiredElement<HTMLSelectElement>('sched-mode');
+@@ -1884,6 +1892,9 @@ let bgQueueClearedNotice = false;
+       if (s.hold_confirm) {
+         parts.push('闇€纭鏃舵寕璧?);
+       }
++      if (s.kind === 'watch' && s.action_intent) {
++        parts.push('鍛戒腑鍚庤嚜鍔ㄦ墽琛屼换鍔?);
++      }
+       if (s.last_run_ms) {
+         parts.push(`涓婃 ${formatClock(s.last_run_ms)} 路 ${
+             s.last_status || '宸茶繍琛?}`);
+@@ -1907,6 +1918,25 @@ let bgQueueClearedNotice = false;
+             lastDetail.slice(0, 220) + '鈥? : lastDetail;
+         li.appendChild(detail);
+       }
++      if (s.kind === 'watch' && (s.action_intent || s.last_action_status)) {
++        const actionLine = document.createElement('div');
++        actionLine.className = 'sched-last sched-action muted';
++        const actionBits: string[] = [];
++        if (s.action_intent) {
++          actionBits.push('鍛戒腑鍚庤嚜鍔ㄤ换鍔★細' + s.action_intent);
++        }
++        if (s.last_action_status) {
++          const actionResult = s.last_action_conclusion || s.last_action_error ||
++              s.last_action_status;
++          actionBits.push('涓婃鑷姩浠诲姟锛? + s.last_action_status +
++              (actionResult && actionResult !== s.last_action_status ?
++                   ' 路 ' + actionResult : ''));
++        }
++        const actionText = actionBits.join(' 锝?');
++        actionLine.textContent = actionText.length > 260 ?
++            actionText.slice(0, 260) + '鈥? : actionText;
++        li.appendChild(actionLine);
++      }
+ 
+       const actions = document.createElement('div');
+       actions.className = 'row wrap sched-actions';
+@@ -2381,6 +2411,7 @@ let bgQueueClearedNotice = false;
+     schedUrlEl.value = '';
+     schedIntentEl.value = '';
+     schedKeywordEl.value = '';
++    schedActionIntentEl.value = '';
+   }
+   function startEditSchedule(s: ScheduleItem) {
+     showTab('schedules');
+@@ -2392,6 +2423,7 @@ let bgQueueClearedNotice = false;
+     schedIntentEl.value = s.intent || '';
+     schedConditionEl.value = s.condition || 'changed';
+     schedKeywordEl.value = s.keyword || '';
++    schedActionIntentEl.value = s.action_intent || '';
+     schedIntervalEl.value =
+         String(Math.max(1, Math.round((s.interval_ms || 3600000) / 60000)));
+     const mode = s.schedule_mode === 'daily' || s.schedule_mode === 'weekly' ?
+@@ -2458,6 +2490,7 @@ let bgQueueClearedNotice = false;
+     if (kind === 'watch') {
+       payload['condition'] = schedConditionEl.value;
+       payload['keyword'] = schedKeywordEl.value.trim();
++      payload['action_intent'] = schedActionIntentEl.value.trim();
+     } else {
+       payload['intent'] = schedIntentEl.value.trim();
+       payload['only_on_change'] = schedOnlyChangeEl.checked;
