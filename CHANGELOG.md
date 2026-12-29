@@ -31,6 +31,13 @@
 - **测试**：新增 `scripts/m8_llmretry_e2e.mjs`（**4/4 PASS**，`ZSUBERA_LLM_MAX_RETRIES=2 / ZSUBERA_LLM_RETRY_DELAY_MS=80`）：「重试恢复测试」先 HTTP 500 再 429 后 200 → 任务完成且结论「重试恢复完成。」；三次请求的 `messages` 完全一致（无重复步数/预算提示）、轨迹出现 2 条重试记录（第 1/2、第 2/2 次，含 HTTP 500/429）、最终结论记为「第 1 步」且不出现「第 2 步」；「重试耗尽测试」恒 500 → 恰好 3 次尝试后任务失败（轨迹含第 1/2、第 2/2 次、模型调用失败 + HTTP 500，无 3/2）；「计划重试测试」开启 `#plan-mode` 后计划请求先 500 再 429 后 200 → 3 次均为无 `tools` 的工具无关请求、轨迹含第 1/2、第 2/2 次与 HTTP 500/429、进入「等待计划确认」并显示计划卡片，点击 `#plan-approve` 后执行模型仅 1 次调用即完成任务「计划重试完成。」；「不可重试错误测试」HTTP 401 → 仅 1 次尝试、无重试轨迹、立即失败。（按新发版节奏）未升版本、未打包、未打 tag/Release；全量回归与真实模型冒烟留到 0.24.0 里程碑统一执行。
 - **限制**：不重试 HTTP 408/429/5xx 与网络错误之外的失败（如 401/402/4xx、JSON 解析失败）；不重试模型流式响应中途解析失败（计划生成已接入同一重试机制）；重试为固定间隔、无抖动/熔断；重试期间墙钟预算继续计时（重试延迟计入用时）；不重试工具调用本身（工具层错误仍按原逻辑由模型处理）。
 
+### 模型 Token 用量统计（待随下个里程碑发布）
+- **数据来源**：读取 OpenAI 兼容响应里的 `usage`（`prompt_tokens` / `completion_tokens` / `total_tokens`，`total_tokens` 缺失时按两者之和补齐）。流式请求在请求体加入 `stream_options: {include_usage: true}`，并从末尾 `choices: []` 的用量分片中解析（先于 choices 判空读取）；服务端忽略流式返回普通 JSON 或计划生成/非流式请求走 `ParseCompletionJson` 同样解析 `usage`。供应商未返回 `usage` 时计数保持 0（不显示用量）。
+- **累计与展示**：`AgentService::RecordLlmUsage()` 在每次成功的模型回合（`OnLlmResponse`）和计划生成（`OnPlanResponse`）后把用量累加到**本次任务**与**浏览器会话**两组计数；`StartTask` 重置本次任务计数（会话计数保留）；`State()` 新增 `task_prompt_tokens/task_completion_tokens/task_total_tokens` 与 `session_prompt_tokens/session_completion_tokens/session_total_tokens` 字段，历史任务归档也写入本次任务的 `prompt_tokens/completion_tokens/total_tokens`；WebUI 在进度条行内新增 `#usage-text`（`agent.html` + `app.css` 样式，`app.ts` 的 `updateBudget` 渲染）：「模型用量：本次 输入 X / 输出 Y tokens（共 T）· 会话累计 输入 P / 输出 C tokens（共 S）」，无用量时隐藏；`#budget-text` 文本不变（仅追加 `#usage-text`）。
+- **实现**：7 个文件，+122 / -0（`agent_llm_client.h/.cc`、`agent_service.h/.cc`、`resources/agent/agent.html`、`app.ts`、`app.css`；`chromium/src` 提交 `ea7cfdedc3863`，基线 `0328720b8288f`；补丁 `chromium-patches/0028-unreleased-token-usage.patch`）。
+- **测试**：新增 `scripts/m8_usagetokens_e2e.mjs`（**2/2 PASS**）：①「用量统计测试一」流式 SSE 响应在末尾发送 `choices: []` 的 `usage` 分片（输入 120 / 输出 30 / 共 150）→ 校验请求体 `stream_options.include_usage === true`，面板 `#usage-text` 可见并显示「本次 输入 120 / 输出 30 tokens（共 150）」「会话累计 输入 120 / 30 tokens（共 150）」，结论「用量统计完成。」；②「用量统计测试二」两次普通 JSON 响应（非 SSE 回退：第一次返回 `open_url` 工具调用 + usage 100/20/120，第二次最终回答 + usage 80/10/90）→ 任务累计 180/30/210、会话累计 300/60/360，均正确显示，结论「用量累计完成。」。复跑 `m3_plan_e2e`、`m3_budget_e2e`、`m8_llmretry_e2e`（6/6）均 PASS。（按新发版节奏）未升版本、未打包、未打 tag/Release；全量回归与真实模型冒烟留到 0.24.0 里程碑统一执行。
+- **限制**：仅统计供应商返回 `usage` 的用量（不估算 token、不按模型计价/折算费用）；只累计成功响应（失败/重试失败的用量若供应商未返回则不计）；会话累计只在当前浏览器进程内存中，不持久化、不跨重启；仅供进度行内显示与历史归档字段，暂未提供独立用量面板/费用上限告警；`stream_options` 对不支持该字段的严格网关可能返回 400（错误信息原样提示，可重试机制不会重试 400）。
+
 ## 0.23.0 — 2026-12-29
 
 ### 定时任务 / 页面盯梢支持编辑
