@@ -24,6 +24,13 @@
 - **测试**：新增 `scripts/m8_databackup_e2e.mjs`（**5/5 PASS**：配置 `ZSUBERA_EXPORT_DIR` 后，在 profile 1 完成一个归档任务（经 `remember_site_note` 写入站点记忆 `ZZBACKUP只看现货`）并保存 2 个模板，点「导出备份」写出 `zsubera-agent-backup-<ts>.json`（format/version 正确、2 模板、1 站点记忆、1 历史任务、无 API Key）；在全新 profile 2 的设置页通过 `#backup-import-file`（FileReader）导入同一内容：摘要「导入完成：新增模板 2 条、站点记忆 1 条、历史任务 1 条」，模板/站点记忆/历史文件恢复且面板显示两个模板 chip、站点记忆 chip（含 ZZB…）、历史 chip（含备份源任务）；再次导入同文件为 +0/+0/+0 且各文件条数不变；导入非法 JSON 报「不是有效的 Zsubera Agent 备份文件…」且数据不变）。（按新发版节奏）未升版本、未打包、未打 tag/Release；全量回归与真实模型冒烟留到 0.24.0 里程碑统一执行。
 - **限制**：备份为明文 JSON（可能包含任务意图/结论/页面 URL 与轨迹，请妥善保管）；不含 API Key、定时任务/盯梢、提醒、下载文件/附件；导入只合并（按 id/文本去重）不覆盖或删除现有条目，且受模板 20 / 站点记忆 50 / 历史 12 条上限约束（超出被截断/忽略）；历史任务按 `id` 去重（无 id 的第三方条目每次导入会生成新 id）；仅在 `version=1` 格式内兼容，无跨版本迁移；JSON 的生成与解析在主线程完成，适合当前规模数据而非海量备份。
 
+### 模型瞬时错误自动重试（待随下个里程碑发布）
+- **触发条件**：模型请求失败且错误可重试时：HTTP 408 / 429 / 任意 5xx（从错误串解析 `HTTP <code>`），或 `模型请求失败:` 前缀的网络/空响应错误。HTTP 401/402/403/404/400 等鉴权/余额/参数错误与响应解析错误不重试、立即失败。
+- **重试策略**：默认最多重试 2 次（总尝试 3 次），可用环境变量 `ZSUBERA_LLM_MAX_RETRIES` 覆盖（0–5，0 关闭）；重试间隔默认 600 ms，可用 `ZSUBERA_LLM_RETRY_DELAY_MS` 覆盖（0–10000 ms；当前为固定间隔，不随次数指数增长）。每次重试前写轨迹 `model/模型请求失败，准备重试`「第 k/N 次重试（D ms 后）；错误：…；重试同一轮，不消耗模型步数」，状态栏显示「模型请求失败，D ms 后重试（第 k/N 次）」；**不递增模型步数、不重复追加预算提示/用户补充指令、不重新进入工具循环**——复用同一份 `messages_`、`step_` 与 `llm_retry_count_`（新的一轮模型回合在 RunModelTurn 中重置计数）。重试仍失败达上限后以原错误 `Fail("模型调用失败: …")` 结束任务；401 等立即失败。
+- **实现**：`agent_service.h/.cc`（`SendLlmRequest()` 从 RunModelTurn 抽出发送逻辑；`RetryLlmRequestIfPossible()` / `RetryModelTurn()` / `IsRetryableLlmError()`；成员 `llm_retry_timer_` / `llm_retry_count_` / `llm_retry_token_`；`CleanupAfterTask()` 停止重试定时器并失效 token，取消/新任务不会触发旧重试）；2 个文件（+100 / -0；`chromium/src` 提交 `dfd31b637ab5b`；补丁 `chromium-patches/0027-unreleased-llm-retry.patch`）。计划生成（RunPlanTurn/OnPlanResponse）暂未接入重试。
+- **测试**：新增 `scripts/m8_llmretry_e2e.mjs`（**4/4 PASS**，`ZSUBERA_LLM_MAX_RETRIES=2 / ZSUBERA_LLM_RETRY_DELAY_MS=80`）：「重试恢复测试」先 HTTP 500 再 429 后 200 → 任务完成且结论「重试恢复完成。」；三次请求的 `messages` 完全一致（无重复步数/预算提示）、轨迹出现 2 条重试记录（第 1/2、第 2/2 次，含 HTTP 500/429）、最终结论记为「第 1 步」且不出现「第 2 步」；「重试耗尽测试」恒 500 → 恰好 3 次尝试后任务失败（轨迹含第 1/2、第 2/2 次、模型调用失败 + HTTP 500，无 3/2）；「不可重试错误测试」HTTP 401 → 仅 1 次尝试、无重试轨迹、立即失败。（按新发版节奏）未升版本、未打包、未打 tag/Release；全量回归与真实模型冒烟留到 0.24.0 里程碑统一执行。
+- **限制**：不重试 HTTP 408/429/5xx 与网络错误之外的失败（如 401/402/4xx、JSON 解析失败）；不重试计划生成与模型流式响应中途解析失败；重试为固定间隔、无抖动/熔断；重试期间墙钟预算继续计时（重试延迟计入用时）；不重试工具调用本身（工具层错误仍按原逻辑由模型处理）。
+
 ## 0.23.0 — 2026-12-29
 
 ### 定时任务 / 页面盯梢支持编辑
