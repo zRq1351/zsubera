@@ -1,0 +1,475 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 34a4f85e10190..ee9de9ea7d698 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -15,6 +15,7 @@
+ #include "base/json/json_writer.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "content/public/browser/web_contents.h"
+@@ -421,6 +422,96 @@ constexpr char kSensitiveRectsExpression[] = R"JS((function() {
+   return JSON.stringify({viewportWidth: vw, viewportHeight: vh, rects: out});
+ })())JS";
+ 
++// Visual grounding (Unreleased): resolve the element under viewport CSS point
++// (X, Y), climb at most 6 ancestors to the nearest interactive control, and
++// register it in the existing window.__zsuberaRefs registry as "zs:<id>".
++constexpr char kPointElementExpression[] = R"JS((function() {
++  try {
++    var x = $X, y = $Y;
++    var doc = document;
++    var cx = x, cy = y;
++    var hit = null;
++    for (var depth = 0; depth < 4 && doc; depth++) {
++      var el = null;
++      try { el = doc.elementFromPoint(cx, cy); } catch (e) { el = null; }
++      if (!el) break;
++      var tag = String(el.tagName || '').toUpperCase();
++      if (tag === 'IFRAME' || tag === 'FRAME') {
++        var descended = false;
++        try {
++          var fr = el.getBoundingClientRect();
++          var cd = el.contentDocument;
++          if (cd) {
++            cx -= fr.left;
++            cy -= fr.top;
++            doc = cd;
++            descended = true;
++          }
++        } catch (e) {}
++        if (descended) continue;
++      }
++      var current = el;
++      while (current && current.shadowRoot) {
++        var inner = null;
++        try { inner = current.shadowRoot.elementFromPoint(cx, cy); } catch (e) { inner = null; }
++        if (!inner || inner === current) break;
++        current = inner;
++      }
++      hit = current;
++      break;
++    }
++    if (!hit) return JSON.stringify({found: false, reason: 'no_element'});
++    var INTERACTIVE = 'a[href], button, input, select, textarea, ' +
++        '[role="button"], [role="link"], [role="checkbox"], [role="tab"], ' +
++        '[role="menuitem"], [contenteditable="true"], [onclick]';
++    var target = hit;
++    var node = hit;
++    for (var up = 0; up < 6 && node; up++) {
++      try {
++        if (node.nodeType === 1 && node.matches && node.matches(INTERACTIVE)) {
++          target = node;
++          break;
++        }
++      } catch (e) {}
++      node = node.parentElement;
++    }
++    var refs = window.__zsuberaRefs;
++    if (!refs || !refs.els) {
++      refs = {els: {}, weak: (typeof WeakMap !== 'undefined') ? new WeakMap() : null, next: 1};
++      window.__zsuberaRefs = refs;
++    }
++    for (var rid in refs.els) {
++      if (refs.els[rid] && !refs.els[rid].isConnected) delete refs.els[rid];
++    }
++    var id = null;
++    if (refs.weak) {
++      var existing = refs.weak.get(target);
++      if (existing && refs.els[existing]) id = existing;
++    }
++    if (!id) {
++      id = String(refs.next++);
++      refs.els[id] = target;
++      if (refs.weak) refs.weak.set(target, id);
++    }
++    var text = '';
++    try {
++      text = String(target.innerText || target.value ||
++          target.getAttribute('aria-label') || target.getAttribute('title') ||
++          target.getAttribute('placeholder') || '')
++          .replace(/\s+/g, ' ').trim().slice(0, 100);
++    } catch (e) {}
++    return JSON.stringify({
++      found: true,
++      selector: 'zs:' + id,
++      tag: String(target.tagName || '').toLowerCase(),
++      text: text,
++      same_as_hit: target === hit
++    });
++  } catch (e) {
++    return JSON.stringify({found: false, reason: String(e && e.message || e)});
++  }
++})())JS";
++
+ constexpr char kInspectExpression[] = R"JS((function() {
+   try {
+     var sel = $SEL;
+@@ -1420,6 +1511,16 @@ void AgentCdpSession::GetSensitiveRects(ResultCallback callback) {
+   EvaluateJson(kSensitiveRectsExpression, std::move(callback));
+ }
+ 
++void AgentCdpSession::ResolveElementAtPoint(double x,
++                                            double y,
++                                            ResultCallback callback) {
++  std::string expression =
++      ReplaceOnce(kPointElementExpression, "$X", base::StringPrintf("%.2f", x));
++  expression =
++      ReplaceOnce(expression, "$Y", base::StringPrintf("%.2f", y));
++  EvaluateJson(expression, std::move(callback));
++}
++
+ void AgentCdpSession::EvaluateJson(const std::string& expression,
+                                    ResultCallback callback) {
+   SendCommand("Runtime.evaluate", MakeEvaluateParams(expression),
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index 8a7b5e73a04b3..3b3522b8cbbcd 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -61,6 +61,13 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // screenshot pipeline can mask them before sending the image to the model.
+   void GetSensitiveRects(ResultCallback callback);
+ 
++  // Visual grounding (Unreleased): resolves the interactive element at
++  // viewport CSS coordinates (x, y) 鈥?descending into same-origin iframes and
++  // open shadow roots 鈥?and registers it in the existing `zs:<id>` reference
++  // registry so the normal click/fill policy pipeline can act on it. Returns
++  // {found, selector, tag, text, same_as_hit} or {found:false, reason}.
++  void ResolveElementAtPoint(double x, double y, ResultCallback callback);
++
+   // On-page agent presence (UX only): a small Shadow-DOM pill fixed at the top
+   // of the controlled page showing "Zsubera 路 <status> 路 绗?N/M 姝?, and a
+   // transient highlight box with a label around the element being clicked /
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 7f2d48a159990..f78a27668bd8d 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -305,6 +305,41 @@ base::ListValue BuildTools() {
+     tool.Set("function", std::move(fn));
+     tools.Append(std::move(tool));
+   }
++  {
++    // Visual grounding (Unreleased): click by screenshot pixel coordinates.
++    base::DictValue props;
++    props.Set("x", base::DictValue()
++                       .Set("type", "number")
++                       .Set("description",
++                            "鏈€杩戜竴娆?screenshot_page 鎴浘涓殑 x 鍍忕礌鍧愭爣"
++                            "锛堝乏涓婅涓哄師鐐癸紝0..width-1锛?));
++    props.Set("y", base::DictValue()
++                       .Set("type", "number")
++                       .Set("description",
++                            "鏈€杩戜竴娆?screenshot_page 鎴浘涓殑 y 鍍忕礌鍧愭爣"
++                            "锛堝乏涓婅涓哄師鐐癸紝0..height-1锛?));
++    base::ListValue required;
++    required.Append("x");
++    required.Append("y");
++    base::DictValue schema;
++    schema.Set("type", "object");
++    schema.Set("properties", std::move(props));
++    schema.Set("required", std::move(required));
++    base::DictValue fn;
++    fn.Set("name", "click_point");
++    fn.Set("description",
++           "瑙嗚鍧愭爣鐐瑰嚮锛堝啓鎿嶄綔锛夛細鎸夋渶杩戜竴娆?screenshot_page 鎴浘涓殑鍍忕礌"
++           "鍧愭爣鐐瑰嚮瀵瑰簲鍏冪礌銆傛祻瑙堝櫒鐢ㄨ瑙夊畾浣嶈В鏋愯鍧愭爣澶勭殑鍙氦浜掑厓绱狅紙鏀寔"
++           "鍚屾簮 iframe / 寮€鏀?Shadow DOM锛夛紝鍐嶈蛋涓?click 瀹屽叏鐩稿悓鐨勮瘯杩愯棰勮銆?
++           "绛栫暐鍒嗙骇涓庝汉宸ョ‘璁ゆ祦绋嬨€傝皟鐢ㄥ墠蹇呴』鍏堟垚鍔熻皟鐢?screenshot_page锛屼笖"
++           "鎴浘鍚庝笉瑕佹粴鍔?瀵艰埅/鏀瑰彉椤甸潰锛涗粎褰撳厓绱犻毦浠ョ敤 selector 瀹氫綅鎴栫函瑙嗚"
++           "鐣岄潰闇€瑕佹寜鍥剧偣鍑绘椂浣跨敤銆傚潗鏍囧娌℃湁鍙簰鍔ㄥ厓绱犱細杩斿洖閿欒銆?);
++    fn.Set("parameters", std::move(schema));
++    base::DictValue tool;
++    tool.Set("type", "function");
++    tool.Set("function", std::move(fn));
++    tools.Append(std::move(tool));
++  }
+   {
+     base::DictValue props;
+     props.Set("selector",
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 4f7c9c0528a3d..5ce8adba808d8 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -106,6 +106,14 @@ constexpr char kSystemPrompt[] =
+     "澶勬暟锛涙渶澶氫繚鐣欐渶杩戜竴寮犳埅鍥撅紝椤甸潰鍙樺寲鍚庡彲鍐嶆鎴浘锛夈€傞渶瑕佹ā鍨嬫敮鎸佸浘鐗囪緭鍏ャ€俓n"
+     "3) fill(selector, value)锛氬悜杈撳叆妗?鏂囨湰鍩熷啓鍏ユ枃鏈紙鍐欐搷浣滐紝涓嶄細鑷姩鎻愪氦锛夈€俓n"
+     "4) click(selector)锛氱偣鍑绘寜閽€侀摼鎺ョ瓑鍏冪礌锛堝啓鎿嶄綔锛夈€俓n"
++    "4b) click_point(x, y)锛氭寜鏈€杩戜竴娆?screenshot_page 鎴浘涓殑鍍忕礌鍧愭爣鐐瑰嚮"
++    "瀵瑰簲鍏冪礌锛堝浘鐗囧乏涓婅涓哄師鐐癸紝鑼冨洿 0..width / 0..height锛涙祻瑙堝櫒鐢ㄨ瑙夊畾浣?
++    "瑙ｆ瀽璇ュ潗鏍囧鐨勫彲浜や簰鍏冪礌锛屾敮鎸佸悓婧?iframe 涓庡紑鏀?Shadow DOM锛岀劧鍚庤蛋涓?"
++    "click 瀹屽叏鐩稿悓鐨勮瘯杩愯棰勮銆佺瓥鐣ュ垎绾т笌浜哄伐纭娴佺▼锛屽睘鍐欐搷浣滐級銆備粎褰?
++    "鍏冪礌闅句互鐢?read_page 鐨?selector 瀹氫綅銆佹垨绾瑙夌晫闈?鑷畾涔夋帶浠堕渶瑕佹寜鍥?
++    "鐐瑰嚮鏃朵娇鐢紱璋冪敤鍓嶅繀椤诲厛鎴愬姛璋冪敤 screenshot_page锛屼笖鎴浘鍚庝笉瑕佹粴鍔ㄣ€?
++    "瀵艰埅鎴栨敼鍙橀〉闈紝鍚﹀垯鍧愭爣鍙兘澶辨晥锛涘潗鏍囧娌℃湁鍙氦浜掑厓绱犱細杩斿洖閿欒锛?
++    "姝ゆ椂閲嶆柊 screenshot_page 鍚庡啀璇曘€俓n"
+     "5) select_option(selector, value)锛氬湪 <select> 涓嬫媺妗嗕腑閫夋嫨閫夐」锛堝啓鎿嶄綔锛?
+     "鎸?option 鐨?value 鎴栧彲瑙佹枃鏈尮閰嶏紝涓嶄細鑷姩鎻愪氦锛夈€俓n"
+     "6) wait_for(selector?, text?, timeout_ms?)锛氱瓑寰呭紓姝ュ唴瀹瑰嚭鐜帮紙鍙锛岃疆璇?
+@@ -795,7 +803,7 @@ bool IsPageDerivedTool(const std::string& name) {
+            name == "open_url" || name == "open_tab" ||
+            name == "switch_tab" || name == "hover" ||
+            name == "extract_table" || name == "extract_links" ||
+-           name == "screenshot_page";
++           name == "screenshot_page" || name == "click_point";
+ }
+ 
+ // Returns the first matched suspicious needle (empty when nothing matched).
+@@ -1361,6 +1369,10 @@ void AgentService::CleanupAfterTask() {
+   pending_vision_image_url_.clear();
+   pending_vision_width_ = 0;
+   pending_vision_height_ = 0;
++  last_screenshot_bitmap_width_ = 0;
++  last_screenshot_bitmap_height_ = 0;
++  last_screenshot_viewport_width_ = 0;
++  last_screenshot_viewport_height_ = 0;
+   download_timer_.Stop();
+   pending_download_item_ = nullptr;
+   pending_download_tool_call_ = AgentToolCall();
+@@ -5114,6 +5126,10 @@ void AgentService::StartTask(const std::string& intent,
+   memory_sessions_ = 0;
+   pending_tool_calls_.clear();
+   pending_steers_.clear();
++  last_screenshot_bitmap_width_ = 0;
++  last_screenshot_bitmap_height_ = 0;
++  last_screenshot_viewport_width_ = 0;
++  last_screenshot_viewport_height_ = 0;
+   next_tool_call_ = 0;
+   step_ = 0;
+   action_seq_ = 0;
+@@ -6060,10 +6076,10 @@ void AgentService::RunNextToolCall() {
+   // Read-only mode (0.21.0): refuse write tools before policy authorization so
+   // they can never mutate the page or local memory while the mode is on.
+   const bool read_only_blocked =
+-      tool_call.name == "click" || tool_call.name == "fill" ||
+-      tool_call.name == "select_option" || tool_call.name == "press_key" ||
+-      tool_call.name == "upload" || tool_call.name == "download" ||
+-      tool_call.name == "remember_site_note" ||
++      tool_call.name == "click" || tool_call.name == "click_point" ||
++      tool_call.name == "fill" || tool_call.name == "select_option" ||
++      tool_call.name == "press_key" || tool_call.name == "upload" ||
++      tool_call.name == "download" || tool_call.name == "remember_site_note" ||
+       tool_call.name == "remember_global_note";
+   if (read_only_blocked && profile_ && GetReadOnlyMode(profile_)) {
+     AddTrace("policy", "鍙妯″紡宸叉嫤鎴?,
+@@ -6550,6 +6566,86 @@ void AgentService::RunNextToolCall() {
+     AuthorizeDownload(tool_call, action_id, url.spec(), path);
+     return;
+   }
++  if (tool_call.name == "click_point") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    auto read_coord = [&args](const char* key) -> std::optional<double> {
++      if (!args) {
++        return std::nullopt;
++      }
++      if (std::optional<double> value = args->FindDouble(key)) {
++        return value;
++      }
++      if (std::optional<int> value = args->FindInt(key)) {
++        return static_cast<double>(*value);
++      }
++      return std::nullopt;
++    };
++    const std::optional<double> image_x = read_coord("x");
++    const std::optional<double> image_y = read_coord("y");
++    if (!image_x || !image_y) {
++      OnToolDone(tool_call, false, "missing x or y for click_point",
++                 base::DictValue());
++      return;
++    }
++    if (last_screenshot_bitmap_width_ <= 0 ||
++        last_screenshot_bitmap_height_ <= 0) {
++      OnToolDone(tool_call, false,
++                 "click_point: 灏氭棤鍙敤鐨勯〉闈㈡埅鍥撅紝璇峰厛璋冪敤 screenshot_page "
++                 "鑾峰彇鏈€鏂扮敾闈㈠悗鍐嶆寜鍧愭爣鐐瑰嚮",
++                 base::DictValue());
++      return;
++    }
++    if (*image_x < 0 || *image_y < 0 ||
++        *image_x >= last_screenshot_bitmap_width_ ||
++        *image_y >= last_screenshot_bitmap_height_) {
++      OnToolDone(
++          tool_call, false,
++          base::StrCat({"click_point: 鍧愭爣 (",
++                        base::StringPrintf("%.1f", *image_x), ", ",
++                        base::StringPrintf("%.1f", *image_y),
++                        ") 瓒呭嚭鏈€杩戜竴娆℃埅鍥捐寖鍥?",
++                        base::NumberToString(last_screenshot_bitmap_width_),
++                        "x",
++                        base::NumberToString(last_screenshot_bitmap_height_),
++                        "锛堣浣跨敤鎴浘鍍忕礌鍧愭爣锛屽師鐐逛负宸︿笂瑙掞級"}),
++          base::DictValue());
++      return;
++    }
++    if (!cdp_ || !target_contents_) {
++      OnToolDone(tool_call, false,
++                 "click_point: 褰撳墠娌℃湁鍙搷浣滅殑鍙楁帶椤甸潰",
++                 base::DictValue());
++      return;
++    }
++    const double viewport_w =
++        last_screenshot_viewport_width_ > 0
++            ? last_screenshot_viewport_width_
++            : static_cast<double>(last_screenshot_bitmap_width_);
++    const double viewport_h =
++        last_screenshot_viewport_height_ > 0
++            ? last_screenshot_viewport_height_
++            : static_cast<double>(last_screenshot_bitmap_height_);
++    const double css_x =
++        *image_x * viewport_w / last_screenshot_bitmap_width_;
++    const double css_y =
++        *image_y * viewport_h / last_screenshot_bitmap_height_;
++    AddTrace(
++        "action", "click_point",
++        base::StrCat({"鎸夋渶杩戞埅鍥惧潗鏍?(",
++                      base::StringPrintf("%.1f", *image_x), ", ",
++                      base::StringPrintf("%.1f", *image_y),
++                      ") 瀹氫綅椤甸潰鍧愭爣 (", base::StringPrintf("%.1f", css_x),
++                      ", ", base::StringPrintf("%.1f", css_y),
++                      ") 澶勭殑鍙氦浜掑厓绱?}));
++    SetStatus("瑙嗚瀹氫綅涓細瑙ｆ瀽鎴浘鍧愭爣澶勭殑鍏冪礌");
++    cdp_->ResolveElementAtPoint(
++        css_x, css_y,
++        base::BindOnce(&AgentService::OnPointResolvedForWrite,
++                       weak_factory_.GetWeakPtr(), tool_call, action_id,
++                       *image_x, *image_y, css_x, css_y));
++    return;
++  }
+   if (tool_call.name == "click" || tool_call.name == "fill" ||
+       tool_call.name == "select_option") {
+     std::optional<base::DictValue> args =
+@@ -6582,6 +6678,83 @@ void AgentService::RunNextToolCall() {
+              base::DictValue());
+ }
+ 
++void AgentService::OnPointResolvedForWrite(
++    const AgentToolCall& tool_call,
++    const std::string& action_id,
++    double image_x,
++    double image_y,
++    double css_x,
++    double css_y,
++    bool ok,
++    const std::string& error,
++    const base::DictValue& result) {
++  if (!running_) {
++    return;
++  }
++  if (!ok) {
++    OnToolDone(tool_call, false,
++               base::StrCat({"click_point: 鏃犳硶瑙ｆ瀽璇ュ潗鏍囧鐨勫厓绱狅紙", error,
++                             "锛?}),
++               base::DictValue());
++    return;
++  }
++  if (!cdp_) {
++    OnToolDone(tool_call, false,
++               "click_point: 褰撳墠娌℃湁鍙搷浣滅殑鍙楁帶椤甸潰", base::DictValue());
++    return;
++  }
++  if (!result.FindBool("found").value_or(false)) {
++    const std::string* reason = result.FindString("reason");
++    OnToolDone(
++        tool_call, false,
++        base::StrCat({"click_point: 鏈€杩戞埅鍥惧潗鏍?(",
++                      base::StringPrintf("%.1f", image_x), ", ",
++                      base::StringPrintf("%.1f", image_y), ")锛堥〉闈㈠潗鏍?",
++                      base::StringPrintf("%.1f", css_x), ", ",
++                      base::StringPrintf("%.1f", css_y),
++                      "锛夊娌℃湁鍙偣鍑诲厓绱狅紱璇烽噸鏂?screenshot_page 纭浣嶇疆",
++                      (reason && !reason->empty())
++                          ? base::StrCat({"锛?, *reason, "锛?})
++                          : std::string()}),
++        base::DictValue());
++    return;
++  }
++  const std::string* selector_ptr = result.FindString("selector");
++  const std::string selector =
++      selector_ptr ? *selector_ptr : std::string();
++  if (selector.empty()) {
++    OnToolDone(tool_call, false,
++               "click_point: 椤甸潰娌℃湁杩斿洖鍙敤鐨勫厓绱犲紩鐢?, base::DictValue());
++    return;
++  }
++  const std::string tag =
++      result.FindString("tag") ? *result.FindString("tag") : std::string();
++  const std::string text =
++      result.FindString("text") ? *result.FindString("text") : std::string();
++  AddTrace("action", "click_point 瀹氫綅缁撴灉",
++           base::StrCat({"selector=", selector, " tag=", tag, " text=",
++                         ClipUtf8(text, 60),
++                         "锛涜浆浜?click 璇曡繍琛岄瑙堜笌绛栫暐鎺堟潈"}));
++  base::DictValue click_args;
++  click_args.Set("selector", selector);
++  std::optional<std::string> click_json = base::WriteJson(click_args);
++  if (!click_json) {
++    OnToolDone(tool_call, false, "click_point: 鏃犳硶鐢熸垚鐐瑰嚮鍙傛暟",
++               base::DictValue());
++    return;
++  }
++  AgentToolCall click_call;
++  click_call.id = tool_call.id;
++  click_call.name = "click";
++  click_call.arguments = *click_json;
++  SetStatus("璇曡繍琛岄瑙堜腑锛氱敓鎴愬啓鎿嶄綔棰勮");
++  cdp_->InspectElement(
++      selector,
++      base::BindOnce(&AgentService::OnInspectForWrite,
++                     weak_factory_.GetWeakPtr(), click_call, action_id,
++                     selector, std::string()));
++}
++
+ void AgentService::AuthorizeReadAction(const AgentToolCall& tool_call,
+                                        const std::string& action_id,
+                                        const std::string& action_type,
+@@ -8384,6 +8557,12 @@ void AgentService::ExecuteScreenshotPage(const AgentToolCall& tool_call) {
+                         "", 0, 0);
+                     return;
+                   }
++                  self->last_screenshot_bitmap_width_ =
++                      masked_bitmap.width();
++                  self->last_screenshot_bitmap_height_ =
++                      masked_bitmap.height();
++                  self->last_screenshot_viewport_width_ = viewport_width;
++                  self->last_screenshot_viewport_height_ = viewport_height;
+                   self->FinishScreenshot(
+                       call, "", base::Base64Encode(*png), masked_bitmap.width(),
+                       masked_bitmap.height(), masked_fields);
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 0b895538f5cfe..14ae2b59d3eed 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -327,6 +327,17 @@ class AgentService : public base::SupportsUserData::Data,
+                         int height,
+                         int masked_fields = 0);
+   void FlushPendingVisionMessage();
++  // Visual grounding (Unreleased): resolve click_point image coordinates to a
++  // page element, then hand off to the normal click (preview + policy) flow.
++  void OnPointResolvedForWrite(const AgentToolCall& tool_call,
++                               const std::string& action_id,
++                               double image_x,
++                               double image_y,
++                               double css_x,
++                               double css_y,
++                               bool ok,
++                               const std::string& error,
++                               const base::DictValue& result);
+   void OnFindInPageResult(const AgentToolCall& tool_call,
+                           bool ok,
+                           const std::string& error,
+@@ -603,6 +614,13 @@ class AgentService : public base::SupportsUserData::Data,
+   std::string pending_vision_image_url_;
+   int pending_vision_width_ = 0;
+   int pending_vision_height_ = 0;
++  // Visual grounding (Unreleased): metadata of the most recent successful
++  // screenshot_page capture (bitmap pixels + viewport CSS size) used to map
++  // click_point(image pixels) to page CSS coordinates.
++  int last_screenshot_bitmap_width_ = 0;
++  int last_screenshot_bitmap_height_ = 0;
++  double last_screenshot_viewport_width_ = 0;
++  double last_screenshot_viewport_height_ = 0;
+   // wait_for tuning: key (selector|text) of the most recent wait_for timeout,
+   // used to detect repeated identical timeouts and tell the model to switch
+   // strategy instead of retrying blindly.
