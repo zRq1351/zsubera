@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.21.0 — 2026-12-29
+
+### 只读模式（禁止写操作工具）
+- **设置项**：`agent_settings.h/.cc` 新增 pref `zsubera.agent.read_only`（`kReadOnlyModePref`，默认 false）与 `GetReadOnlyMode/SetReadOnlyMode`；`chrome://agent` 设置页新增「只读模式」面板（`#read-only-mode` 复选框、`#read-only-save`、`#read-only-status`），保存后立即持久化到 profile 并回读确认；WebUI 新增 `setReadOnlyMode(bool)`（无效参数回 `read-only-saved {ok:false}`），`settings` 状态下发 `read_only`。
+- **执行前拦截**：`AgentService::RunNextToolCall` 在进入策略授权之前检查：当 `GetReadOnlyMode(profile_)` 为真且工具属于写操作集合 `click / fill / select_option / press_key / upload / download / remember_site_note` 时，直接 `AddTrace("policy", "只读模式已拦截", "写操作工具 <name> 在只读模式下被禁止执行（未进入策略授权，也不会修改页面或本地记忆）")` 并 `OnToolDone(false, "只读模式已开启：禁止调用写操作工具 <name>（可在 chrome://agent 设置页关闭「只读模式」后重试）")`——不进入授权/确认流程、不执行 CDP 写入、不写站点记忆。只读类工具（read_page、find_in_page、scroll、hover、extract_table、extract_links、wait_for、open_url、open_tab、switch_tab、list_tabs、update_plan、request_human_takeover、search_history、close_tab）不受影响。
+- **提示与状态**：`GetState()` 增加 `read_only`；任务启动（`OnAgentdStarted`）时若只读模式开启，会在系统提示追加说明（写操作工具将被直接拒绝，请只用只读工具，必要时告知用户关闭只读模式）；`PushStateToUi()` 供设置处理器立即向面板推送新状态。只读模式对正在运行的任务也即时生效（拦截按每次工具调用检查 pref）。
+- **测试**：新增 `scripts/m8_readonly_e2e.mjs`（**4/4 PASS**：设置页开启只读模式后复选框回读仍为选中、提示「只读模式已开启」；只读任务系统提示含「当前已开启「只读模式」」，click 与 fill 均被策略前拦截（2 条「只读模式已开启」结果、「禁止调用写操作工具 click/fill」），trace 含「只读模式已拦截」与对应工具名，read_page 仍成功，结论「只读测试完成：写操作被拒绝，读取成功。」；页面未被修改（按钮计数 0、输入框仍为「原值」、#out 为空）；关闭只读模式后新任务无提示、click 真正执行（计数 1、#out = clicked 1）、trace 无「只读模式已拦截」、任务完成）。最终全量回归 **72 个 E2E 套件 / 507 处断言 PASS（TOTAL 72/72，0 FAIL）**，`eval-summary.mjs` 已重新生成；0.21.0 下 `m8_update_e2e` PASS。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：`REAL 0.21.0 SMOKE: PASS`（2/2）——在设置页开启只读模式后，真实任务「请点击页面上的「加入购物车」按钮…」的 click 在策略前被拦截（轨迹含「只读模式已拦截」与「写操作工具 click」），真实模型在结论中说明因只读模式无法写入；关闭只读模式后，真实任务「请读取当前页面的商品名称和价格，简短回答。」正常完成（结论含「27Q」与「¥2,399」）且轨迹无「只读模式已拦截」。
+- **限制（如实说明）**：只读模式是工具级开关——拦截上述 7 个写工具；不拦截导航类工具（open_url/open_tab/switch_tab/close_tab）与 `update_plan`，因此页面上的 GET 导航仍可能产生站点侧访问记录；直接点击/填充之外的页面副作用（如 wait_for 触发的懒加载）不视为写操作；pref 存在 profile 配置中，重启后仍生效；本次未单独测试重启后回读（设置回读与执行拦截已测）。
+- Chromium 补丁新增 `chromium-patches/0021-zsubera-0.21.0.patch`（9 个文件，+132 / -1，相对 0.20.0 提交 `93337cfa69530` 的增量；`chromium/src` 提交 `b2896da22d0ca`）。
+
 ## 0.20.0 — 2026-12-29
 
 ### 站点记忆任务内增量生效

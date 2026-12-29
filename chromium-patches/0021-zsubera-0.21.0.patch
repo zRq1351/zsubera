@@ -1,0 +1,301 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 20d3cd7485bdd..fa48df7e6c289 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -971,6 +971,7 @@ base::DictValue AgentService::GetState() const {
+   state.Set("unattended", unattended_);
+   state.Set("templates", templates_.Clone());
+   state.Set("site_notes", site_notes_.Clone());
++  state.Set("read_only", profile_ && GetReadOnlyMode(profile_));
+   if (has_interrupted_task_) {
+     state.Set("interrupted", interrupted_task_.Clone());
+   }
+@@ -2752,6 +2753,10 @@ void AgentService::MaybeStartNextQueuedBackground() {
+                      weak_factory_.GetWeakPtr()));
+ }
+ 
++void AgentService::PushStateToUi() {
++  NotifyState();
++}
++
+ void AgentService::ClearBackgroundQueue() {
+   if (is_background_worker_ || bg_queue_.empty()) {
+     if (!is_background_worker_ && bg_queue_.size() == 0) {
+@@ -4073,6 +4078,17 @@ void AgentService::OnAgentdStarted(bool ok, const std::string& error) {
+       }
+     }
+   }
++  // Read-only mode (0.21.0): tell the model up front that write tools will be
++  // refused, so it plans a read-only approach (or explains the limitation).
++  if (profile_ && GetReadOnlyMode(profile_)) {
++    system_content +=
++        "\n\n褰撳墠宸插紑鍚€屽彧璇绘ā寮忋€嶏紙鐢ㄦ埛鍦?chrome://agent 璁剧疆椤靛紑鍚級锛歝lick銆?
++        "fill銆乻elect_option銆乸ress_key銆乽pload銆乨ownload銆乺emember_site_note "
++        "绛夊啓鎿嶄綔宸ュ叿閮戒細琚洿鎺ユ嫆缁濅笖涓嶄細鎵ц锛涜鍙敤鍙宸ュ叿锛坮ead_page銆?
++        "find_in_page銆乻croll銆乪xtract_table銆乪xtract_links銆亀ait_for銆乷pen_url銆?
++        "list_tabs銆乻witch_tab 绛夛級瀹屾垚浠诲姟锛涘鏋滀换鍔″繀椤诲啓鎿嶄綔锛岃鍦ㄧ粨璁轰腑璇存槑"
++        "闇€瑕佺敤鎴峰厛鍏抽棴鍙妯″紡銆?;
++  }
+   messages_.Append(base::DictValue()
+                        .Set("role", "system")
+                        .Set("content", std::move(system_content)));
+@@ -4704,6 +4720,25 @@ void AgentService::RunNextToolCall() {
+   write_risk_.clear();
+   write_preview_fields_.clear();
+ 
++  // Read-only mode (0.21.0): refuse write tools before policy authorization so
++  // they can never mutate the page or local memory while the mode is on.
++  const bool read_only_blocked =
++      tool_call.name == "click" || tool_call.name == "fill" ||
++      tool_call.name == "select_option" || tool_call.name == "press_key" ||
++      tool_call.name == "upload" || tool_call.name == "download" ||
++      tool_call.name == "remember_site_note";
++  if (read_only_blocked && profile_ && GetReadOnlyMode(profile_)) {
++    AddTrace("policy", "鍙妯″紡宸叉嫤鎴?,
++             base::StrCat({"鍐欐搷浣滃伐鍏?", tool_call.name,
++                           " 鍦ㄥ彧璇绘ā寮忎笅琚姝㈡墽琛岋紙鏈繘鍏ョ瓥鐣ユ巿鏉冿紝涔熶笉浼氫慨鏀归〉闈?
++                           "鎴栨湰鍦拌蹇嗭級"}));
++    OnToolDone(tool_call, false,
++               base::StrCat({"鍙妯″紡宸插紑鍚細绂佹璋冪敤鍐欐搷浣滃伐鍏?", tool_call.name,
++                             "锛堝彲鍦?chrome://agent 璁剧疆椤靛叧闂€屽彧璇绘ā寮忋€嶅悗閲嶈瘯锛?}),
++               base::DictValue());
++    return;
++  }
++
+   if (tool_call.name == "request_human_takeover") {
+     std::optional<base::DictValue> args =
+         base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index e39a516562a34..a415312748414 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -190,6 +190,9 @@ class AgentService : public base::SupportsUserData::Data,
+                            std::string* error_out,
+                            int* queue_position = nullptr);
+   void ClearBackgroundQueue();
++  // Pushes a fresh GetState() to UI listeners (used by settings that change
++  // state fields, e.g. read-only mode 0.21.0).
++  void PushStateToUi();
+   void CancelBackgroundTask();
+   void ResolveBackgroundConfirmation(bool approved);
+   void ResumeBackgroundTakeover();
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index fce3f5975ee14..c43f212dc6c5f 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -78,6 +78,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(kPolicyAutoAllowSameSitePref, true);
+   registry->RegisterIntegerPref(kMaxStepsPref, kDefaultMaxSteps);
+   registry->RegisterIntegerPref(kMaxSecondsPref, kDefaultMaxSeconds);
++  registry->RegisterBooleanPref(kReadOnlyModePref, false);
+   registry->RegisterBooleanPref(kAutoExportReportPref,
+                                 kDefaultAutoExportReport);
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+@@ -90,6 +91,20 @@ int GetMaxSteps(Profile* profile) {
+   return std::clamp(value, kMinMaxSteps, kMaxMaxSteps);
+ }
+ 
++bool GetReadOnlyMode(Profile* profile) {
++  if (!profile) {
++    return false;
++  }
++  return profile->GetPrefs()->GetBoolean(kReadOnlyModePref);
++}
++
++void SetReadOnlyMode(Profile* profile, bool read_only) {
++  if (!profile) {
++    return;
++  }
++  profile->GetPrefs()->SetBoolean(kReadOnlyModePref, read_only);
++}
++
+ void SaveMaxSteps(Profile* profile, int max_steps) {
+   profile->GetPrefs()->SetInteger(kMaxStepsPref,
+                                   std::clamp(max_steps, kMinMaxSteps,
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 3e09a54c6ad43..fbb57a3479154 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -55,6 +55,15 @@ inline constexpr int kDefaultMaxSeconds = 300;
+ inline constexpr int kMinMaxSeconds = 10;
+ inline constexpr int kMaxMaxSeconds = 1800;
+ 
++// Read-only mode (0.21.0, chrome://agent -> 璁剧疆 -> 鍙妯″紡): when true the
++// write tools (click, fill, select_option, press_key, upload, download,
++// remember_site_note) are refused before policy authorization and never run
++// (no page or local-memory mutation); read-only tools keep working. Applies
++// immediately to running and new tasks; persisted in the profile.
++inline constexpr char kReadOnlyModePref[] = "zsubera.agent.read_only";
++bool GetReadOnlyMode(Profile* profile);
++void SetReadOnlyMode(Profile* profile, bool read_only);
++
+ // End-of-task automatic report export (chrome://agent -> 璁剧疆 -> 浠诲姟鎶ュ憡):
+ // when true (default), every finished/failed/cancelled task writes its
+ // Markdown report to the Downloads directory (or ZSUBERA_EXPORT_DIR).
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index aed0e9ea4600d..cda78f0fa6f72 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -95,6 +95,7 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("onboarding_done", zsubera::GetOnboardingDone(profile));
+   dict.Set("disable_extensions",
+            zsubera::GetDisableExtensions(profile));
++  dict.Set("read_only", zsubera::GetReadOnlyMode(profile));
+   dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
+   dict.Set("app_version", zsubera::AgentUpdater::CurrentVersion());
+   return dict;
+@@ -166,6 +167,10 @@ void AgentUIHandler::RegisterMessages() {
+       "setDisableExtensions",
+       base::BindRepeating(&AgentUIHandler::HandleSetDisableExtensions,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setReadOnlyMode",
++      base::BindRepeating(&AgentUIHandler::HandleSetReadOnlyMode,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "resolvePlan", base::BindRepeating(&AgentUIHandler::HandleResolvePlan,
+                                          base::Unretained(this)));
+@@ -439,6 +444,25 @@ void AgentUIHandler::HandleSetDisableExtensions(const base::ListValue& args) {
+   PushSettings();
+ }
+ 
++void AgentUIHandler::HandleSetReadOnlyMode(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  if (args.empty() || !args[0].is_bool()) {
++    FireWebUIListener("read-only-saved",
++                      BuildSettingsResult(false, "鏃犳晥鐨勫彧璇绘ā寮忓弬鏁?));
++    return;
++  }
++  // Read-only mode (0.21.0): persisted pref, effective immediately for running
++  // and new tasks; push a fresh state so panels see `read_only` at once.
++  zsubera::SetReadOnlyMode(profile, args[0].GetBool());
++  if (zsubera::AgentService* service =
++          zsubera::AgentService::GetForProfile(profile)) {
++    service->PushStateToUi();
++  }
++  FireWebUIListener("read-only-saved", BuildSettingsResult(true, ""));
++  PushSettings();
++}
++
+ void AgentUIHandler::HandleResumeAfterTakeover(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index a41ec250ddefb..684ee6e7bb5df 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -78,6 +78,7 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+   void HandleResolvePlan(const base::ListValue& args);
+   void HandleResumeAfterTakeover(const base::ListValue& args);
+   void HandleSetDisableExtensions(const base::ListValue& args);
++  void HandleSetReadOnlyMode(const base::ListValue& args);
+ void HandleClearSessions(const base::ListValue& args);
+ void HandleRestoreTaskTabs(const base::ListValue& args);
+ void HandleCheckUpdate(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index f21b3040a80f5..49a8558439789 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.20.0";
++inline constexpr char kZsuberaVersion[] = "0.21.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 9cf08b6312f1e..dcf40234308b2 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -389,6 +389,18 @@
+         <p id="ext-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section class="panel" id="readonly-panel">
++        <h2>鍙妯″紡</h2>
++        <p class="muted">寮€鍚悗锛孉gent 鐨勫啓鎿嶄綔宸ュ叿锛坈lick銆乫ill銆乻elect_option銆乸ress_key銆乽pload銆乨ownload銆乺emember_site_note锛夊湪浠讳綍浠诲姟涓兘浼氳鐩存帴鎷掔粷锛堜笉杩涘叆绛栫暐鎺堟潈锛屼篃涓嶄細淇敼椤甸潰鎴栨湰鍦拌蹇嗭級锛涜鍙栥€佹煡鎵俱€佹彁鍙栥€佹粴鍔ㄣ€佹墦寮€/鍒囨崲鏍囩绛夊彧璇诲伐鍏蜂粛鍙敤銆傜珛鍗冲姝ｅ湪杩愯鍜屼箣鍚庣殑浠诲姟鐢熸晥锛屽苟淇濆瓨鍦ㄥ綋鍓嶆祻瑙堝櫒閰嶇疆涓€?/p>
++        <label class="check">
++          <input id="read-only-mode" type="checkbox"> 鍙妯″紡锛堢姝㈠啓鎿嶄綔宸ュ叿锛?+        </label>
++        <div class="row wrap">
++          <button id="read-only-save" type="button" class="primary">淇濆瓨鍙妯″紡</button>
++        </div>
++        <p id="read-only-status" class="muted" aria-live="polite"></p>
++      </section>
++
+       <section class="panel" id="update-panel">
+         <h2>杞欢鏇存柊</h2>
+         <p class="muted">Zsubera AI 娴忚鍣?路 鍩轰簬 Chromium 寮€婧愰」鐩瀯寤恒€傚綋鍓嶇増鏈細<span id="update-current">鈥?/span>銆傛洿鏂板寘涓嬭浇鍚庝細鏍￠獙澶у皬涓?SHA-256锛涘綋鍓嶆瀯寤哄皻鏈仛浠ｇ爜绛惧悕锛岃鍙～鍐欏彲淇＄殑 HTTPS 鏇存柊婧愩€?/p>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 65b64b45a2b31..b3cd943503839 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -238,6 +238,7 @@ interface AgentSettings {
+   report_export_dir?: string;
+   report_effective_dir?: string;
+   disable_extensions?: boolean;
++  read_only?: boolean;
+ }
+ 
+ interface SettingsSavedResult {
+@@ -527,6 +528,12 @@ function main() {
+   const extSaveEl = getRequiredElement<HTMLButtonElement>('ext-save');
+   const extStatusEl =
+       getRequiredElement<HTMLParagraphElement>('ext-status');
++  const readOnlyEl =
++      getRequiredElement<HTMLInputElement>('read-only-mode');
++  const readOnlySaveEl =
++      getRequiredElement<HTMLButtonElement>('read-only-save');
++  const readOnlyStatusEl =
++      getRequiredElement<HTMLParagraphElement>('read-only-status');
+   const updateCurrentEl = getRequiredElement<HTMLSpanElement>('update-current');
+   const updateFeedUrlEl =
+       getRequiredElement<HTMLInputElement>('update-feed-url');
+@@ -2564,6 +2571,7 @@ let bgQueueClearedNotice = false;
+     budgetSaveEl.disabled = busy;
+     autoExportSaveEl.disabled = busy;
+     extSaveEl.disabled = busy;
++    readOnlySaveEl.disabled = busy;
+   }
+ 
+   function renderSettings(settings: AgentSettings) {
+@@ -2629,6 +2637,7 @@ let bgQueueClearedNotice = false;
+     autoExportEl.checked = settings.report_auto_export !== false;
+     reportExportDirEl.value = settings.report_export_dir || '';
+     extDisableEl.checked = settings.disable_extensions === true;
++    readOnlyEl.checked = settings.read_only === true;
+     reportExportHintEl.textContent = settings.report_effective_dir ?
+         '褰撳墠鐢熸晥鐨勮嚜鍔ㄥ鍑虹洰褰曪細' + settings.report_effective_dir :
+         '';
+@@ -2858,6 +2867,29 @@ let bgQueueClearedNotice = false;
+     chrome.send('getSettings');
+   });
+ 
++  readOnlySaveEl.addEventListener('click', () => {
++    if (settingsBusy) {
++      return;
++    }
++    setSettingsBusy(true);
++    readOnlyStatusEl.textContent = '姝ｅ湪淇濆瓨鈥?;
++    readOnlyStatusEl.classList.remove('error');
++    chrome.send('setReadOnlyMode', [readOnlyEl.checked]);
++  });
++
++  addWebUiListener('read-only-saved', (result: SettingsSavedResult) => {
++    setSettingsBusy(false);
++    if (result.ok) {
++      readOnlyStatusEl.textContent =
++          readOnlyEl.checked ? '鍙妯″紡宸插紑鍚紙鍐欐搷浣滃伐鍏峰皢琚嫆缁濓級' : '鍙妯″紡宸插叧闂?;
++      readOnlyStatusEl.classList.remove('error');
++    } else {
++      readOnlyStatusEl.textContent = result.error || '鍙妯″紡淇濆瓨澶辫触';
++      readOnlyStatusEl.classList.add('error');
++    }
++    chrome.send('getSettings');
++  });
++
+   exportReportEl.addEventListener('click', () => {
+     if (!latestState) {
+       return;
