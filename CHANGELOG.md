@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.17.0 — 2026-12-29
+
+### 站点记忆导航后动态注入 + 后台排队任务记住入队页
+- **站点记忆动态注入（跨导航）**：`AgentService::RefreshSiteNotesForCurrentPage()` 在每次模型请求前（`llm_->Chat` 之前）检查受控页当前提交 URL 的来源（仅 http/https）；若该来源尚未在本任务注入过且 `site_notes_` 中有该来源笔记，则把 `BuildSiteNotesContext` 块以「（以下站点记忆是在任务进行中、当前页面来源变为 <origin> 后补充注入的）」前缀追加到首条 system 消息内容，并把来源记入 `injected_site_note_origins_`（每个任务开始时清空；起始来源在 `OnAgentdStarted` 注入时记入），同时写轨迹「带入站点记忆（页面导航后）」（含来源、条数与本地笔记提示）。每个来源每任务只注入一次；临时隔离/无痕任务不注入；后台 worker 同样按其受控页生效。`open_url` / 点击跳转 / 切换标签等导致受控页来源变化后，下一次模型请求即可使用新来源的笔记。
+- **后台任务起步页修正 + 排队项记住入队页**：新增 `PickBackgroundStartUrl(browser)`：优先当前活动标签页的 http(s) URL，其次前台受控页 URL（`target_contents_`），否则取标签栏中第一个普通 http(s) 页面（此前活动标签是 `chrome://agent` 时会直接退到 about:blank）；都没有才用 about:blank。入队时把该 `start_url` 一并写入 `zsubera-agent-bgqueue.json`；`StartNextQueuedBackgroundTask()` 取出队首时把记住的 `start_url` 传给 `StartBackgroundTaskNow(..., preferred_start_url)`（有效 http/https 时从该页打开后台标签页；旧条目没有 `start_url` 时回退到 `PickBackgroundStartUrl`）。
+- **测试**：新增 `scripts/m8_sitenav_e2e.mjs`（**5/5 PASS**：任务 1 在 B 站成功记住笔记（chip + 轨迹）；把普通标签页都导航回 A 后，任务 2 起始请求系统提示不含 B 笔记；任务 2 打开 B 后紧接的下一次请求系统提示含「浏览器按当前页面来源 http://localhost:18986」、B 笔记与「补充注入」，且只出现一次；再下一步请求仍只出现一次；面板轨迹含「带入站点记忆（页面导航后）」+ 来源 + 「1 条本机站点记忆」，结论使用 LOCALB-88）。`m8_bgqueue2_e2e.mjs` 更新断言持久化队列条目 `start_url` 为当前页面 URL 而非 about:blank 后 **5/5 PASS**。全量 **68 个 E2E 套件 / 488 处断言 PASS**（68/68 一次通过，含 `m1_e2e` 18950/18951 端口）；0.17.0 二进制下 `m8_update_e2e` PASS。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：任务 1（真实模型打开 `http://localhost:18787/...` 并调用 `remember_site_note`）成功后，站点记忆文件与面板 chip 出现 `http://localhost:18787 · 老客优惠码：LOCALB-88（用户告知）`；把页面标签导航回来源 A（127.0.0.1:18787）后发起任务 2「请先打开 http://localhost:18787/...，然后回答老客优惠码」，真实模型打开 B 后中途补充注入生效，结论「这个网站的老客优惠码是 LOCALB-88」并说明来自本机站点记忆，轨迹含「带入站点记忆（页面导航后）」、来源与「1 条本机站点记忆」（`REAL 0.17.0 SMOKE: PASS`，2/2；首次运行因真实模型未按要求调用记住工具导致无笔记，重跑通过）。
+- **限制（如实说明）**：动态注入只把笔记块追加到首条 system 消息末尾，不会回溯修改之前轮次的模型上下文；仅按 `target_contents_` 当前提交 URL 的来源判定（about:blank/非 http(s) 页面不注入）；仍需该来源已有笔记且任务非隔离；同一时间仅 1 个后台任务、后台/定时/隔离任务不写崩溃恢复日志、下载列表交叉记录等此前限制未变。
+- Chromium 补丁新增 `chromium-patches/0017-zsubera-0.17.0.patch`（3 个文件，+123 / -17，相对 0.16.0 提交 `99060c6d02565` 的增量；`chromium/src` 提交 `36f2da1c9b846`）。
+
 ## 0.16.0 — 2026-12-29
 
 ### 原生持久后台队列（服务端排队 + 跨刷新 / 重启自动接力）

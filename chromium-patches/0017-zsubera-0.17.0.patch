@@ -1,0 +1,229 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index c714c14d187a5..e840d76e3de09 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1919,6 +1919,53 @@ std::string AgentService::BuildSiteNotesContext(const std::string& origin,
+        block});
+ }
+ 
++// Per-site memory (0.17.0): the session-start origin is injected in
++// OnAgentdStarted; when the task later navigates/switches to another origin
++// that has notes, append its block to the system message once before the next
++// model request (never for isolated/OTR tasks, never twice per origin).
++void AgentService::RefreshSiteNotesForCurrentPage() {
++  if (!running_ || isolated_ || !target_contents_ || messages_.size() == 0) {
++    return;
++  }
++  const std::string origin =
++      SiteOriginForUrl(target_contents_->GetLastCommittedURL());
++  if (origin.empty()) {
++    return;
++  }
++  for (const std::string& seen : injected_site_note_origins_) {
++    if (seen == origin) {
++      return;
++    }
++  }
++  int count = 0;
++  const std::string notes = BuildSiteNotesContext(origin, &count);
++  if (count <= 0 || notes.empty()) {
++    return;
++  }
++  base::Value& first = *messages_.begin();
++  if (!first.is_dict()) {
++    return;
++  }
++  base::DictValue& system = first.GetDict();
++  const std::string* content = system.FindString("content");
++  if (!content) {
++    return;
++  }
++  std::string updated = *content;
++  updated += "\n\n锛堜互涓嬬珯鐐硅蹇嗘槸鍦ㄤ换鍔¤繘琛屼腑銆佸綋鍓嶉〉闈㈡潵婧愬彉涓?";
++  updated += origin;
++  updated += " 鍚庤ˉ鍏呮敞鍏ョ殑锛塡n";
++  updated += notes;
++  system.Set("content", std::move(updated));
++  injected_site_note_origins_.push_back(origin);
++  AddTrace("memory", "甯﹀叆绔欑偣璁板繂锛堥〉闈㈠鑸悗锛?,
++           base::StrCat({"浠诲姟杩涜涓綋鍓嶉〉闈㈡潵婧愬彉涓?", origin, "锛屽凡鎶婅绔欑偣鐨?",
++                         base::NumberToString(count),
++                         " 鏉℃湰鏈虹珯鐐硅蹇嗚ˉ鍏呮敞鍏ョ郴缁熸彁绀猴紙浠呮湰鏈虹瑪璁帮紝鍙湪浠诲姟闈㈡澘"
++                         "銆岀珯鐐硅蹇嗐€嶄腑鍒犻櫎锛?}));
++  NotifyState();
++}
++
+ void AgentService::ExecuteRememberSiteNote(const AgentToolCall& tool_call) {
+   std::optional<base::DictValue> args =
+       base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
+@@ -2378,6 +2425,17 @@ bool AgentService::StartBackgroundTask(const std::string& intent,
+     entry.Set("intent", intent_value);
+     entry.Set("added_at", static_cast<double>(
+                               base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    // 0.17.0: remember the page the user was on when queueing this intent so
++    // the queued task starts from that page later (even after a restart or
++    // when only the chrome://agent tab is active at pick-up time).
++    BrowserWindowInterface* browser = GetTargetBrowserWindow();
++    if (!browser) {
++      browser = FindBrowserForSchedules();
++    }
++    const GURL start_url = PickBackgroundStartUrl(browser);
++    entry.Set("start_url", start_url.SchemeIsHTTPOrHTTPS()
++                               ? start_url.spec()
++                               : std::string());
+     bg_queue_.Append(std::move(entry));
+     SaveBackgroundQueue();
+     NotifyState();
+@@ -2392,8 +2450,49 @@ bool AgentService::StartBackgroundTask(const std::string& intent,
+   return StartBackgroundTaskNow(intent_value, error_out);
+ }
+ 
++GURL AgentService::PickBackgroundStartUrl(BrowserWindowInterface* browser) const {
++  if (!browser) {
++    return GURL();
++  }
++  auto pick_url = [](content::WebContents* contents) {
++    if (!contents) {
++      return GURL();
++    }
++    const GURL url = contents->GetLastCommittedURL();
++    return url.SchemeIsHTTPOrHTTPS() ? url : GURL();
++  };
++  GURL start_url;
++  if (tabs::TabInterface* active = browser->GetActiveTabInterface()) {
++    start_url = pick_url(active->GetContents());
++  }
++  if (!start_url.is_valid() && target_contents_) {
++    start_url = pick_url(target_contents_.get());
++  }
++  // 0.17.0: when the active tab is chrome://agent (or another non-web page),
++  // fall back to the first ordinary http(s) tab instead of about:blank.
++  if (!start_url.is_valid()) {
++    if (TabStripModel* strip = browser->GetTabStripModel()) {
++      for (int i = 0; i < strip->count(); ++i) {
++        content::WebContents* candidate = strip->GetWebContentsAt(i);
++        if (!candidate) {
++          continue;
++        }
++        start_url = pick_url(candidate);
++        if (start_url.is_valid()) {
++          break;
++        }
++      }
++    }
++  }
++  if (!start_url.is_valid()) {
++    start_url = GURL("about:blank");
++  }
++  return start_url;
++}
++
+ bool AgentService::StartBackgroundTaskNow(const std::string& intent_value,
+-                                          std::string* error_out) {
++                                          std::string* error_out,
++                                          const std::string& preferred_start_url) {
+   auto fail = [&](const std::string& message) {
+     if (error_out) {
+       *error_out = message;
+@@ -2412,22 +2511,15 @@ bool AgentService::StartBackgroundTaskNow(const std::string& intent_value,
+   if (!browser || !strip) {
+     return fail("娌℃湁鍙敤鐨勬祻瑙堝櫒绐楀彛锛氳鍏堟墦寮€涓€涓祻瑙堝櫒绐楀彛");
+   }
+-  auto pick_url = [](content::WebContents* contents) {
+-    if (!contents) {
+-      return GURL();
+-    }
+-    const GURL url = contents->GetLastCommittedURL();
+-    return url.SchemeIsHTTPOrHTTPS() ? url : GURL();
+-  };
+   GURL start_url;
+-  if (tabs::TabInterface* active = browser->GetActiveTabInterface()) {
+-    start_url = pick_url(active->GetContents());
+-  }
+-  if (!start_url.is_valid() && target_contents_) {
+-    start_url = pick_url(target_contents_.get());
++  if (!preferred_start_url.empty()) {
++    const GURL preferred(preferred_start_url);
++    if (preferred.is_valid() && preferred.SchemeIsHTTPOrHTTPS()) {
++      start_url = preferred;
++    }
+   }
+   if (!start_url.is_valid()) {
+-    start_url = GURL("about:blank");
++    start_url = PickBackgroundStartUrl(browser);
+   }
+   // A brand-new background tab: the foreground task's controlled tab is never
+   // shared, so the two tasks cannot operate on the same page at the same time.
+@@ -2474,9 +2566,10 @@ bool AgentService::StartNextQueuedBackgroundTask() {
+     return false;
+   }
+   std::string error;
++  const std::string preferred_url = NoteDictString(front.GetDict(), "start_url");
+   // Keep the entry until the tab has actually been created; a missing window
+   // (e.g. right after browser start-up) is retried by the timer.
+-  if (!StartBackgroundTaskNow(intent, &error)) {
++  if (!StartBackgroundTaskNow(intent, &error, preferred_url)) {
+     return false;
+   }
+   if (bg_queue_.size() > 0) {
+@@ -3628,6 +3721,7 @@ void AgentService::StartTask(const std::string& intent,
+   error_.clear();
+   trace_.clear();
+   messages_.clear();
++  injected_site_note_origins_.clear();
+   memory_sessions_ = 0;
+   pending_tool_calls_.clear();
+   pending_steers_.clear();
+@@ -3733,6 +3827,7 @@ void AgentService::OnAgentdStarted(bool ok, const std::string& error) {
+         if (!site_notes.empty()) {
+           system_content += "\n\n";
+           system_content += site_notes;
++          injected_site_note_origins_.push_back(origin);
+         }
+       }
+     }
+@@ -4237,6 +4332,9 @@ void AgentService::RunModelTurn() {
+   llm_stream_active_ = true;
+   stream_notify_timer_.Stop();
+   llm_stream_last_notify_ = base::TimeTicks();
++  // Per-site memory (0.17.0): inject notes for the page the task is on now if
++  // it navigated/switched to a new origin since the previous model request.
++  RefreshSiteNotesForCurrentPage();
+   llm_->Chat(
+       messages_,
+       base::BindOnce(&AgentService::OnLlmResponse,
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 6f4ec528f9b71..29fb3e74ac1c1 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -362,8 +362,16 @@ class AgentService : public base::SupportsUserData::Data,
+   int background_load_polls_ = 0;
+   std::string last_ingested_background_session_;
+   // Native persistent background queue (0.16.0): [{intent, added_at}], max 3.
++  GURL PickBackgroundStartUrl(BrowserWindowInterface* browser) const;
+   bool StartBackgroundTaskNow(const std::string& intent_value,
+-                              std::string* error_out);
++                              std::string* error_out,
++                              const std::string& preferred_start_url = std::string());
++  // Per-site memory (0.17.0): also inject notes for an origin the task
++  // navigates/switches to after start (once per origin per task, appended to
++  // the system message before the next model request; isolated/OTR tasks
++  // never inject).
++  void RefreshSiteNotesForCurrentPage();
++  std::vector<std::string> injected_site_note_origins_;
+   bool StartNextQueuedBackgroundTask();
+   void MaybeStartNextQueuedBackground();
+   void LoadBackgroundQueue();
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index cb3f3e3b6ebf8..f54d283a58fbe 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.16.0";
++inline constexpr char kZsuberaVersion[] = "0.17.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;

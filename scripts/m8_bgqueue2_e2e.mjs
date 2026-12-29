@@ -259,11 +259,13 @@ async function main() {
     const jq1 = await waitFile(queuePath(userDataDir),
         (j) => Array.isArray(j.queue) && j.queue.length === 2, 6000);
     const q1 = jq1 && Array.isArray(jq1.queue) ? jq1.queue.map((x) => String(x.intent || '')) : [];
-    check('queuing is handled by the service: zsubera-agent-bgqueue.json holds [甲, 乙] in order while the panel shows 后台排队（2）',
+    const u1 = jq1 && Array.isArray(jq1.queue) ? jq1.queue.map((x) => String(x.start_url || '')) : [];
+    check('queuing is handled by the service: zsubera-agent-bgqueue.json holds [甲, 乙] in order with start_url = the page tab (not about:blank), while the panel shows 后台排队（2）',
           slowRunning && q1.length === 2 && q1[0].includes('持久队列甲') && q1[1].includes('持久队列乙') &&
+          u1.length === 2 && u1[0] === PAGE_URL && u1[1] === PAGE_URL &&
           !snap.bgQueueHidden && snap.bgQueueText.includes('后台排队（2）') &&
           snap.bgQueueText.includes('持久队列甲') && snap.bgQueueText.includes('持久队列乙'),
-          JSON.stringify({slowRunning, q: q1.map((x) => x.slice(0, 8)), ui: snap.bgQueueText.slice(0, 40)}));
+          JSON.stringify({slowRunning, q: q1.map((x) => x.slice(0, 8)), urls: u1, ui: snap.bgQueueText.slice(0, 40)}));
 
     // 2) A brand-new chrome://agent tab (fresh panel) still shows the queue.
     ac2 = await openAgent(first.D);
