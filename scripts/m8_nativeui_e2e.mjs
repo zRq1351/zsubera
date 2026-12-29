@@ -105,7 +105,8 @@ const READ = `(() => {
     navPosition: style('#settings-nav', 'position'),
     navFlexDirection: style('#settings-nav', 'flexDirection'),
     navScrollable: (() => { const el = q('#settings-nav'); return el ? el.scrollWidth > el.clientWidth + 1 : false; })(),
-    navCount: qa('.settings-nav-item').length,
+    navCount: qa('.settings-nav-item[data-section]').length,
+    chromeSettingsHref: (() => { const a = q('#open-chrome-settings'); return a ? a.getAttribute('href') : ''; })(),
     navActive: qa('.settings-nav-item.active').map((a) => a.dataset['section'] || ''),
     navFirstH: qa('.settings-nav-item')[0] ? Math.round(qa('.settings-nav-item')[0].getBoundingClientRect().height) : 0,
     navActiveBg: style('.settings-nav-item.active', 'backgroundColor'),
@@ -197,6 +198,7 @@ async function main() {
         cols.length === 2 && cols[0] === '240px' && cols[1] === '680px' &&
         snap.settingsGap === '48px' && snap.navPosition === 'sticky' &&
         snap.navRect[2] === 240 && snap.navCount === 11 &&
+        snap.chromeSettingsHref === 'chrome://settings' &&
         JSON.stringify(snap.navActive) === '["settings-llm"]' && snap.navFirstH === 40 &&
         snap.navActiveBg !== 'rgba(0, 0, 0, 0)' &&
         snap.panelRect[2] === 680 && snap.panelRadius === '8px' &&

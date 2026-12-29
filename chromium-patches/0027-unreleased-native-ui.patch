@@ -26,10 +26,10 @@ index 1d9a5cab72416..5626ba20fec03 100644
    contents_wrapper_->SetHost(weak_factory_.GetWeakPtr());
    // The overlay is created lazily right when it is first shown, so let the
 diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
-index 5581b6ec1e00e..626d441ddc108 100644
+index 5581b6ec1e00e..930b788a5dcb4 100644
 --- a/chrome/browser/resources/agent/agent.html
 +++ b/chrome/browser/resources/agent/agent.html
-@@ -329,7 +329,21 @@
+@@ -329,7 +329,24 @@
      </div>
  
      <div id="view-settings" hidden>
@@ -46,13 +46,16 @@ index 5581b6ec1e00e..626d441ddc108 100644
 +        <a class="settings-nav-item" href="#notify-panel" data-section="notify-panel">任务通知</a>
 +        <a class="settings-nav-item" href="#update-panel" data-section="update-panel">软件更新</a>
 +        <a class="settings-nav-item" href="#policy-panel" data-section="policy-panel">安全策略</a>
++        <a id="open-chrome-settings" class="settings-nav-item settings-nav-link"
++            href="chrome://settings" target="_blank" rel="noopener"
++            title="在新标签页打开原生 Chrome 设置页面">Chrome 设置</a>
 +      </nav>
 +      <div id="settings-content" class="settings-content">
 +      <section class="panel" id="settings-llm">
          <h2>AI 模型设置</h2>
          <p class="muted">配置保存在当前浏览器配置文件中，重启后仍然生效。API Key 保存在 Windows 凭据管理器（系统凭据金库）中，不会以明文写入配置文件；旧版经 DPAPI 加密保存的 Key 会在首次使用时自动迁移到凭据金库。正在运行的任务不受设置修改影响。</p>
  
-@@ -386,7 +400,7 @@
+@@ -386,7 +403,7 @@
          <p class="muted hint">示例：DeepSeek 可填 API 地址 https://api.deepseek.com/v1、模型 deepseek-chat。留空 API 地址或模型时使用默认值。</p>
        </section>
  
@@ -61,7 +64,7 @@ index 5581b6ec1e00e..626d441ddc108 100644
          <h2>执行预算</h2>
          <p class="muted">限制单个任务最多调用模型的步数（4–30，默认 14）、最长运行时间（10–1800 秒，默认 300 秒）与单任务 Token 上限（0–1000000，默认 0 表示不限）。到达最后一步时会提示模型直接给出结论、不再调用工具；超过步数上限会以「超过单任务最大模型步数限制」结束，超过时长上限会以「超过单任务最长运行时间」结束，超过 Token 上限会以「已达到单任务 Token 预算上限」结束（Token 按供应商返回的 usage 统计；已有轨迹、审计与归档保留）。修改对之后新建的任务生效，界面实时显示当前任务的步数、工具调用次数、用时、Token 用量与 Token 上限。</p>
          <div class="field">
-@@ -438,7 +452,7 @@
+@@ -438,7 +455,7 @@
          <p id="cost-status" class="muted" aria-live="polite"></p>
        </section>
  
@@ -70,7 +73,7 @@ index 5581b6ec1e00e..626d441ddc108 100644
          <h2>任务报告</h2>
          <p class="muted">开启后，每个任务结束（完成、失败或取消）时会自动把 Markdown 报告写入导出目录（文件名 <code>zsubera-report-&lt;任务ID&gt;.md</code>，包含结论、完整轨迹与 agentd 审计表）；结论卡片下方的「导出报告（Markdown）」手动按钮仍保留，并写入同一导出目录。</p>
          <label class="check">
-@@ -522,7 +536,7 @@
+@@ -522,7 +539,7 @@
          <p id="update-status" class="muted" aria-live="polite"></p>
        </section>
  
@@ -79,7 +82,7 @@ index 5581b6ec1e00e..626d441ddc108 100644
          <h2>安全策略</h2>
          <p class="muted">默认：只读操作直接放行；同站普通写操作附预览后放行；跨站写操作与资金/身份类操作必须由你在确认卡片中批准（资金类单笔超过策略上限会被直接拒绝）。这里只能进一步收紧，不能放宽；「禁止写入的站点」优先于确认规则。</p>
  
-@@ -550,6 +564,7 @@
+@@ -550,6 +567,7 @@
          </div>
          <p id="policy-status" class="muted" aria-live="polite"></p>
        </section>
@@ -88,7 +91,7 @@ index 5581b6ec1e00e..626d441ddc108 100644
  
      <div id="view-schedules" hidden>
 diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
-index 1c7af9fbc1eae..8f05b005e13a6 100644
+index 1c7af9fbc1eae..ef4d501c12e55 100644
 --- a/chrome/browser/resources/agent/app.css
 +++ b/chrome/browser/resources/agent/app.css
 @@ -11,61 +11,60 @@
@@ -779,7 +782,7 @@ index 1c7af9fbc1eae..8f05b005e13a6 100644
    padding: 9px 11px;
    display: flex;
    flex-direction: column;
-@@ -1804,3 +1872,216 @@ code {
+@@ -1804,3 +1872,232 @@ code {
    line-height: 1.6;
    cursor: default;
  }
@@ -832,6 +835,18 @@ index 1c7af9fbc1eae..8f05b005e13a6 100644
 +      var(--agent-accent-soft));
 +  color: var(--color-settings-nav-menu-item-foreground-selected,
 +      var(--agent-accent));
++}
++
++.settings-nav-link {
++  margin-top: 8px;
++  color: var(--agent-muted);
++  font-weight: 400;
++}
++
++.settings-nav-link::after {
++  content: '\2197';
++  margin-left: 6px;
++  font-size: 12px;
 +}
 +
 +#view-settings:not([hidden]) {
@@ -912,6 +927,10 @@ index 1c7af9fbc1eae..8f05b005e13a6 100644
 +    padding: 5px 12px;
 +    border-radius: 16px;
 +    font-size: 13px;
++  }
++
++  .settings-nav-link {
++    margin-top: 0;
 +  }
 +}
 +
@@ -997,15 +1016,16 @@ index 1c7af9fbc1eae..8f05b005e13a6 100644
 +  }
 +}
 diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
-index 6c8b440fb2753..1a5f5ebf31c77 100644
+index 6c8b440fb2753..8ef341722293f 100644
 --- a/chrome/browser/resources/agent/app.ts
 +++ b/chrome/browser/resources/agent/app.ts
-@@ -2998,6 +2998,71 @@ let bgQueueClearedNotice = false;
+@@ -2998,6 +2998,72 @@ let bgQueueClearedNotice = false;
  
    // ---- Settings view ------------------------------------------------------
  
 +  const settingsNavItems = Array.from(
-+      document.querySelectorAll<HTMLAnchorElement>('.settings-nav-item'));
++      document.querySelectorAll<HTMLAnchorElement>(
++          '.settings-nav-item[data-section]'));
 +
 +  function setActiveSettingsNav(sectionId: string) {
 +    for (const item of settingsNavItems) {
@@ -1072,7 +1092,7 @@ index 6c8b440fb2753..1a5f5ebf31c77 100644
    function showTab(which: string) {
      const showSettings = which === 'settings';
      const showSchedules = which === 'schedules';
-@@ -3013,6 +3078,9 @@ let bgQueueClearedNotice = false;
+@@ -3013,6 +3079,9 @@ let bgQueueClearedNotice = false;
      tabSchedules.setAttribute('aria-selected', String(showSchedules));
      if (showSettings) {
        chrome.send('getSettings');
@@ -1082,6 +1102,27 @@ index 6c8b440fb2753..1a5f5ebf31c77 100644
      }
      if (showSchedules) {
        chrome.send('getState');
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 899fbd1c93f44..550f1cbee2385 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -4256,11 +4256,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           base::BindRepeating(
+               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
+                  actions::ActionInvocationContext context) {
+-                // Zsubera: the app-menu "Settings" entry opens the AI browser's
+-                // own settings (model / safety policy / reports / onboarding)
+-                // instead of the generic Chrome settings page.
+-                chrome::AddAndReturnTabAt(bwi, GURL("chrome://agent/#settings"),
+-                                          -1, /*foreground=*/true);
++                // Zsubera: restore the native Chrome settings entry in the
++                // app menu (and Ctrl+,). Zsubera's own model/policy/report
++                // settings remain available from the Agent tab/panel and via
++                // the "Chrome 设置" link in the Agent settings sidebar.
++                chrome::ShowSettings(bwi);
+               },
+               bwi))
+           .SetActionId(kActionOptions)
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
 index 697af4bd1d2b4..36f09b96b75ea 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
