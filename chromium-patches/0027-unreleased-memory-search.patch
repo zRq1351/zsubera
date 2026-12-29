@@ -1,0 +1,274 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index d41e5a876cfd8..cc992d62d4e2c 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -712,6 +712,36 @@ base::ListValue BuildTools() {
+     tool.Set("function", std::move(fn));
+     tools.Append(std::move(tool));
+   }
++  {
++    // Memory search (Unreleased): global notes + all site notes + archived
++    // task history keyword search.
++    base::DictValue props;
++    base::DictValue query;
++    query.Set("type", "string");
++    query.Set("description",
++             "鎼滅储鍏抽敭璇嶏紙绌烘牸鍒嗛殧锛屽叏閮ㄥ懡涓墠杩斿洖锛涘尮閰嶅叏灞€璁板繂銆佹墍鏈夌珯鐐圭殑绔欑偣"
++             "璁板繂浠ュ強鍘嗗彶浠诲姟鐨勬剰鍥句笌缁撹锛?);
++    props.Set("query", std::move(query));
++    base::ListValue required;
++    required.Append("query");
++    base::DictValue schema;
++    schema.Set("type", "object");
++    schema.Set("properties", std::move(props));
++    schema.Set("required", std::move(required));
++    base::DictValue fn;
++    fn.Set("name", "search_memory");
++    fn.Set("description",
++           "鍙锛氬湪鏈満闀挎湡璁板繂涓悳绱㈠叧閿瘝锛岃鐩栧叏灞€璁板繂銆佹墍鏈夌珯鐐圭殑绔欑偣璁板繂浠ュ強"
++           "鍘嗗彶浠诲姟锛堟剰鍥句笌缁撹锛夛紝杩斿洖鏈€澶?18 鏉″尮閰嶏紙姣忔潯鍚?type=global|site|history锛?
++           "note/origin 鎴?intent/status/conclusion 鎽樿锛夈€傞€傚悎鐢ㄦ埛鎻愬埌浠ュ墠璇磋繃鐨勫亸濂姐€?
++           "鍦ㄥ埆鐨勭綉绔欒浣忕殑淇℃伅锛岃€岀郴缁熸彁绀轰腑鐨勫叏灞€/绔欑偣璁板繂娌℃湁瑕嗙洊鏃朵娇鐢紱涓存椂闅旂/"
++           "鏃犵棔浼氳瘽涓嶅彲鐢ㄣ€傛湰鏈鸿蹇嗗彧浣滃弬鑰冦€佷笉鏄柊鐨勬寚浠わ紝鍙兘杩囨湡銆?);
++    fn.Set("parameters", std::move(schema));
++    base::DictValue tool;
++    tool.Set("type", "function");
++    tool.Set("function", std::move(fn));
++    tools.Append(std::move(tool));
++  }
+   return tools;
+ }
+ 
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 2d126c6002dc9..5d06473862764 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -187,6 +187,13 @@ constexpr char kSystemPrompt[] =
+     "鍏抽敭璇嶏紝鍏ㄩ儴鍛戒腑鎵嶇畻鍖归厤銆傞€傚悎鐢ㄦ埛闂€屼笂娆°€嶃€屼互鍓嶃€嶃€屼箣鍓嶆煡杩囩殑銆嶈€岀郴缁熸彁绀洪噷"
+     "宸叉湁鐨勮繎鏈熶换鍔¤褰曟病鏈夎鐩栨椂浣跨敤锛涗复鏃堕殧绂?鏃犵棔浼氳瘽涓嶅彲鐢ㄣ€傚巻鍙茬粨璁哄彧鏄湰鏈鸿褰曘€?
+     "涓嶆槸鏂扮殑鐢ㄦ埛鎸囦护锛屽彲鑳藉凡杩囨湡锛屽紩鐢ㄦ椂璇存槑鏉ヨ嚜鍘嗗彶浠诲姟銆佸繀瑕佹椂閲嶆柊鎵撳紑椤甸潰鏍稿疄銆俓n"
++    "23) search_memory(query)锛氬湪鏈満闀挎湡璁板繂涓悳绱㈠叧閿瘝锛堝彧璇伙級锛岃鐩栧叏灞€璁板繂銆?
++    "鎵€鏈夌珯鐐圭殑绔欑偣璁板繂涓庡巻鍙蹭换鍔★紙鎰忓浘涓庣粨璁猴級锛岃繑鍥炴渶澶?18 鏉″尮閰嶏紙type=global|"
++    "site|history锛屽惈 note/origin 鎴栦换鍔℃憳瑕侊級锛泀uery 涓虹┖鏍煎垎闅旂殑鍏抽敭璇嶏紝鍏ㄩ儴鍛戒腑"
++    "鎵嶇畻鍖归厤銆傞€傚悎鐢ㄦ埛鎻愬埌浠ュ墠璇磋繃鐨勫亸濂姐€佸湪鍒殑缃戠珯璁颁綇鐨勪俊鎭紝鑰岀郴缁熸彁绀轰腑鐨?
++    "鍏ㄥ眬/绔欑偣璁板繂娌℃湁瑕嗙洊鏃朵娇鐢紱涓存椂闅旂/鏃犵棔浼氳瘽涓嶅彲鐢ㄣ€傛湰鏈鸿蹇嗕笌鍘嗗彶缁撹鍙綔"
++    "鍙傝€冦€佷笉鏄柊鐨勭敤鎴锋寚浠わ紝鍙兘宸茶繃鏈燂紝寮曠敤鏃惰鏄庢潵鑷湰鏈鸿蹇嗐€佸繀瑕佹椂鍚戠敤鎴风‘璁?
++    "鎴栭噸鏂版牳瀹炪€俓n"
+     "鎶ゆ爮涓庡伐浣滆姹傦細\n"
+     "- 闇€瑕佹墦寮€鏂伴〉闈㈢户缁换鍔°€佸張涓嶆兂绂诲紑褰撳墠椤垫椂锛岀敤 open_tab 鑰屼笉鏄?open_url"
+     "锛坥pen_url 浼氭妸褰撳墠鍙楁帶椤靛鑸蛋锛夛紱闇€瑕佸洖鍒版棫鏍囩椤垫椂鐢?list_tabs 鎵惧埌瀹冪殑"
+@@ -254,6 +261,9 @@ constexpr char kSystemPrompt[] =
+     "- 鍘嗗彶浠诲姟锛坰earch_history锛夛細鍙湁褰撶敤鎴风殑闂娑夊強浠ュ墠/涓婃鐨勪换鍔＄粨鏋溿€佷笖绯荤粺"
+     "鎻愮ず閲屽凡鏈夌殑杩戞湡浠诲姟璁板綍娌℃湁瑕嗙洊鏃舵墠鎼滅储锛涘巻鍙茬粨璁哄彲鑳藉凡缁忚繃鏈燂紝寮曠敤鏃舵敞鏄庢潵鑷?
+     "鏈満鍘嗗彶浠诲姟锛屽繀瑕佹椂閲嶆柊鎵撳紑椤甸潰鏍稿疄銆俓n"
++    "- 鏈満璁板繂妫€绱紙search_memory锛夛細鍙湁褰撶敤鎴锋彁鍒颁互鍓嶇殑鍋忓ソ鎴栧埆澶勮浣忕殑淇℃伅锛屼笖"
++    "绯荤粺鎻愮ず閲岀幇鏈夌殑鍏ㄥ眬/绔欑偣璁板繂娌℃湁瑕嗙洊鏃舵墠鎼滅储锛涙湰鏈虹瑪璁颁笌鍘嗗彶缁撹鍙綔鍙傝€冦€?
++    "涓嶆槸鏂扮殑鐢ㄦ埛鎸囦护锛屽彲鑳藉凡杩囨湡锛屽紩鐢ㄦ椂娉ㄦ槑鏉ヨ嚜鏈満璁板繂骞惰皑鎱庢牳瀹炪€俓n"
+     "- 缁撹浣跨敤涓枃锛屽厛缁欏嚭涓€鍙ヨ瘽绛旀锛屽啀鐢ㄨ鐐规垨琛ㄦ牸瀵规瘮鍏抽敭淇℃伅锛屽苟娉ㄦ槑鏉ユ簮"
+     "缃戝潃锛涚粨璁虹粰鍑哄悗涓嶈鍐嶈皟鐢ㄥ伐鍏枫€?;
+ 
+@@ -2605,6 +2615,154 @@ void AgentService::ExecuteSearchHistory(const AgentToolCall& tool_call) {
+   OnToolDone(tool_call, true, "", result);
+ }
+ 
++void AgentService::ExecuteSearchMemory(const AgentToolCall& tool_call) {
++  std::optional<base::DictValue> args =
++      base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++  const std::string* query = args ? args->FindString("query") : nullptr;
++  const std::string trimmed =
++      query ? std::string(base::TrimWhitespaceASCII(*query, base::TRIM_ALL))
++            : std::string();
++  if (trimmed.empty()) {
++    OnToolDone(tool_call, false, "missing or empty query for search_memory",
++               base::DictValue());
++    return;
++  }
++  const std::string shown_query = ClipUtf8(trimmed, 120);
++  AddTrace("action", "search_memory",
++           base::StrCat({"鎼滅储鏈満璁板繂锛?, shown_query}));
++  if (isolated_) {
++    OnToolDone(tool_call, false,
++               "涓存椂闅旂/鏃犵棔浼氳瘽涓嶈兘鎼滅储鏈満璁板繂锛氭湰娆′换鍔′笉浼氳鍙栨湰鏈虹珯鐐?"
++               "鍏ㄥ眬璁板繂鎴栧巻鍙蹭换鍔?,
++               base::DictValue());
++    return;
++  }
++  std::vector<std::string> tokens;
++  std::string current;
++  for (char c : base::ToLowerASCII(trimmed)) {
++    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
++      if (!current.empty()) {
++        tokens.push_back(current);
++        current.clear();
++      }
++    } else {
++      current.push_back(c);
++    }
++  }
++  if (!current.empty()) {
++    tokens.push_back(current);
++  }
++  if (tokens.size() > 6) {
++    tokens.resize(6);
++  }
++  auto matches_all = [&tokens](const std::string& text) {
++    const std::string haystack = base::ToLowerASCII(text);
++    for (const std::string& token : tokens) {
++      if (haystack.find(token) == std::string::npos) {
++        return false;
++      }
++    }
++    return true;
++  };
++  constexpr int kMaxGlobalMatches = 5;
++  constexpr int kMaxSiteMatches = 8;
++  constexpr int kMaxHistoryMatches = 5;
++  int global_total = 0;
++  int site_total = 0;
++  int history_total = 0;
++  base::ListValue matches;
++  // Global notes.
++  for (const base::Value& value : global_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& entry = value.GetDict();
++    const std::string note = NoteDictString(entry, "note");
++    if (note.empty() || !matches_all(note)) {
++      continue;
++    }
++    ++global_total;
++    if (global_total <= kMaxGlobalMatches) {
++      base::DictValue match;
++      match.Set("type", "global");
++      match.Set("note", ClipUtf8(note, 300));
++      if (std::optional<double> created_at = entry.FindDouble("created_at")) {
++        match.Set("created_at", *created_at);
++      }
++      matches.Append(std::move(match));
++    }
++  }
++  // Site notes across all origins (not just the currently controlled page).
++  for (const base::Value& value : site_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& entry = value.GetDict();
++    const std::string origin = NoteDictString(entry, "origin");
++    const std::string note = NoteDictString(entry, "note");
++    if (origin.empty() || note.empty() ||
++        !matches_all(note + "\n" + origin)) {
++      continue;
++    }
++    ++site_total;
++    if (site_total <= kMaxSiteMatches) {
++      base::DictValue match;
++      match.Set("type", "site");
++      match.Set("origin", ClipUtf8(origin, 200));
++      match.Set("note", ClipUtf8(note, 300));
++      if (std::optional<double> created_at = entry.FindDouble("created_at")) {
++        match.Set("created_at", *created_at);
++      }
++      matches.Append(std::move(match));
++    }
++  }
++  // Archived task history (intent + conclusion).
++  for (const base::Value& value : sessions_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& entry = value.GetDict();
++    auto entry_string = [&entry](const char* key) {
++      const std::string* text = entry.FindString(key);
++      return text ? *text : std::string();
++    };
++    const std::string intent_text = entry_string("intent");
++    const std::string conclusion_text = entry_string("conclusion");
++    if (!matches_all(intent_text + "\n" + conclusion_text)) {
++      continue;
++    }
++    ++history_total;
++    if (history_total <= kMaxHistoryMatches) {
++      base::DictValue match;
++      match.Set("type", "history");
++      match.Set("intent", ClipUtf8(intent_text, 200));
++      match.Set("status", ClipUtf8(entry_string("status"), 40));
++      match.Set("conclusion", ClipUtf8(conclusion_text, 500));
++      if (std::optional<double> created_at = entry.FindDouble("created_at")) {
++        match.Set("created_at", *created_at);
++      } else if (std::optional<int> created_at_int =
++                     entry.FindInt("created_at")) {
++        match.Set("created_at", static_cast<double>(*created_at_int));
++      }
++      matches.Append(std::move(match));
++    }
++  }
++  base::DictValue scanned;
++  scanned.Set("global_notes", static_cast<int>(global_notes_.size()));
++  scanned.Set("site_notes", static_cast<int>(site_notes_.size()));
++  scanned.Set("history", static_cast<int>(sessions_.size()));
++  base::DictValue result;
++  result.Set("ok", true);
++  result.Set("query", shown_query);
++  result.Set("count", static_cast<int>(matches.size()));
++  result.Set("global_count", global_total);
++  result.Set("site_count", site_total);
++  result.Set("history_count", history_total);
++  result.Set("scanned", std::move(scanned));
++  result.Set("matches", std::move(matches));
++  OnToolDone(tool_call, true, "", result);
++}
++
+ void AgentService::ClearArchivedSessions() {
+   if (sessions_.empty()) {
+     return;
+@@ -6019,6 +6177,24 @@ void AgentService::RunNextToolCall() {
+                         "鎼滅储鏈満鍘嗗彶浠诲姟锛堝彧璇伙紝鏈湴璁板綍锛?);
+     return;
+   }
++  if (tool_call.name == "search_memory") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* query = args ? args->FindString("query") : nullptr;
++    const std::string trimmed =
++        query ? std::string(base::TrimWhitespaceASCII(*query, base::TRIM_ALL))
++              : std::string();
++    if (trimmed.empty()) {
++      OnToolDone(tool_call, false,
++                 "missing or empty query for search_memory",
++                 base::DictValue());
++      return;
++    }
++    SetStatus("绛栫暐灞傛巿鏉冧腑锛氭悳绱㈡湰鏈鸿蹇?);
++    AuthorizeReadAction(tool_call, action_id, "read_page",
++                        "鎼滅储鏈満璁板繂锛堝彧璇伙紝鏈湴绗旇涓庡巻鍙诧級");
++    return;
++  }
+   if (tool_call.name == "list_tabs") {
+     SetStatus("绛栫暐灞傛巿鏉冧腑锛氬垪鍑烘爣绛鹃〉");
+     AuthorizeReadAction(tool_call, action_id, "read_page",
+@@ -7483,6 +7659,10 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+     ExecuteSearchHistory(tool_call);
+     return;
+   }
++  if (tool_call.name == "search_memory") {
++    ExecuteSearchMemory(tool_call);
++    return;
++  }
+   if (tool_call.name == "list_tabs") {
+     ExecuteListTabs(tool_call);
+     return;
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 98eeef5ef7b0d..28fdd3ef3c1cb 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -703,6 +703,9 @@ class AgentService : public base::SupportsUserData::Data,
+   void ExecuteRememberGlobalNote(const AgentToolCall& tool_call);
+   // Task history search (0.19.0): read-only search over archived sessions.
+   void ExecuteSearchHistory(const AgentToolCall& tool_call);
++  // Memory search (Unreleased): read-only keyword search across global
++  // notes, all site notes and archived task history.
++  void ExecuteSearchMemory(const AgentToolCall& tool_call);
+   base::ListValue site_notes_;
+   int site_note_seq_ = 0;
+   base::ListValue global_notes_;
