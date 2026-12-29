@@ -1,0 +1,322 @@
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index 0257632ac52a4..b85b883c0f42b 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -79,6 +79,8 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterIntegerPref(kMaxStepsPref, kDefaultMaxSteps);
+   registry->RegisterIntegerPref(kMaxSecondsPref, kDefaultMaxSeconds);
+   registry->RegisterIntegerPref(kMaxTokensPref, kDefaultMaxTokens);
++  registry->RegisterDoublePref(kPromptPricePref, 0.0);
++  registry->RegisterDoublePref(kCompletionPricePref, 0.0);
+   registry->RegisterBooleanPref(kReadOnlyModePref, false);
+   registry->RegisterBooleanPref(kAutoExportReportPref,
+                                 kDefaultAutoExportReport);
+@@ -134,6 +136,45 @@ void SaveMaxTokens(Profile* profile, int max_tokens) {
+                                   std::clamp(max_tokens, 0, kMaxMaxTokens));
+ }
+ 
++double GetPromptPricePerMillion(Profile* profile) {
++  if (!profile) {
++    return 0.0;
++  }
++  const double value =
++      profile->GetPrefs()->GetDouble(kPromptPricePref);
++  if (!(value > 0.0)) {
++    return 0.0;
++  }
++  return std::min(value, kMaxPricePerMillion);
++}
++
++double GetCompletionPricePerMillion(Profile* profile) {
++  if (!profile) {
++    return 0.0;
++  }
++  const double value =
++      profile->GetPrefs()->GetDouble(kCompletionPricePref);
++  if (!(value > 0.0)) {
++    return 0.0;
++  }
++  return std::min(value, kMaxPricePerMillion);
++}
++
++void SaveCostPrices(Profile* profile,
++                    double prompt_price,
++                    double completion_price) {
++  auto clamp_price = [](double price) {
++    if (!(price > 0.0)) {
++      return 0.0;
++    }
++    return std::min(price, kMaxPricePerMillion);
++  };
++  profile->GetPrefs()->SetDouble(kPromptPricePref,
++                                 clamp_price(prompt_price));
++  profile->GetPrefs()->SetDouble(kCompletionPricePref,
++                                 clamp_price(completion_price));
++}
++
+ bool GetAutoExportReport(Profile* profile) {
+   return profile->GetPrefs()->GetBoolean(kAutoExportReportPref);
+ }
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 188c8901dbeae..d95ea7fc5a298 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -208,6 +208,20 @@ void SaveMaxSeconds(Profile* profile, int max_seconds);
+ int GetMaxTokens(Profile* profile);
+ void SaveMaxTokens(Profile* profile, int max_tokens);
+ 
++// Cost estimation (Unreleased): optional prices in CNY per million tokens for
++// the estimated-cost suffix in the budget row. 0 disables cost estimation.
++// Purely informational; actual billing may differ (caching, discounts, tiers).
++inline constexpr char kPromptPricePref[] =
++    "zsubera.agent.cost.prompt_per_million";
++inline constexpr char kCompletionPricePref[] =
++    "zsubera.agent.cost.completion_per_million";
++inline constexpr double kMaxPricePerMillion = 1000000.0;
++double GetPromptPricePerMillion(Profile* profile);
++double GetCompletionPricePerMillion(Profile* profile);
++void SaveCostPrices(Profile* profile,
++                    double prompt_price,
++                    double completion_price);
++
+ bool GetAutoExportReport(Profile* profile);
+ void SaveAutoExportReport(Profile* profile, bool auto_export);
+ 
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 31db4b9267c48..2e6d73ed7843f 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -87,6 +87,10 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("max_steps", zsubera::GetMaxSteps(profile));
+   dict.Set("max_seconds", zsubera::GetMaxSeconds(profile));
+   dict.Set("max_tokens", zsubera::GetMaxTokens(profile));
++  dict.Set("prompt_price_per_million",
++           zsubera::GetPromptPricePerMillion(profile));
++  dict.Set("completion_price_per_million",
++           zsubera::GetCompletionPricePerMillion(profile));
+   dict.Set("report_auto_export", zsubera::GetAutoExportReport(profile));
+   dict.Set("report_export_dir", zsubera::GetReportExportDir(profile));
+   // Effective directory for automatic export right now (after env/custom
+@@ -229,7 +233,11 @@ void AgentUIHandler::RegisterMessages() {
+                                         base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "saveBudget", base::BindRepeating(&AgentUIHandler::HandleSaveBudget,
+-                                        base::Unretained(this)));
++                                         base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "saveCostPrices",
++      base::BindRepeating(&AgentUIHandler::HandleSaveCostPrices,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "finishOnboarding",
+       base::BindRepeating(&AgentUIHandler::HandleFinishOnboarding,
+@@ -1181,6 +1189,44 @@ void AgentUIHandler::HandleSavePolicy(const base::ListValue& args) {
+   PushSettings();
+ }
+ 
++void AgentUIHandler::HandleSaveCostPrices(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  std::string error;
++  bool ok = false;
++  const base::DictValue* dict = !args.empty() ? args[0].GetIfDict() : nullptr;
++  if (!dict) {
++    error = "鏃犳晥鐨勮垂鐢ㄥ弬鏁?;
++  } else {
++    auto read_price = [dict](const char* key) -> std::optional<double> {
++      if (std::optional<double> value = dict->FindDouble(key)) {
++        return value;
++      }
++      if (std::optional<int> value = dict->FindInt(key)) {
++        return static_cast<double>(*value);
++      }
++      return std::nullopt;
++    };
++    const std::optional<double> prompt_price = read_price("prompt_price");
++    const std::optional<double> completion_price =
++        read_price("completion_price");
++    if (!prompt_price || !completion_price) {
++      error = "鏃犳晥鐨勮垂鐢ㄥ弬鏁?;
++    } else if (*prompt_price < 0 || *prompt_price > 1000000 ||
++               *completion_price < 0 || *completion_price > 1000000) {
++      error = "浠锋牸蹇呴』鏄?0鈥?000000 涔嬮棿鐨勬暟瀛?;
++    } else {
++      Profile* profile = Profile::FromWebUI(web_ui());
++      zsubera::SaveCostPrices(profile, *prompt_price, *completion_price);
++      ok = true;
++    }
++  }
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("cost-prices-saved", result);
++  PushSettings();
++}
++
+ void AgentUIHandler::HandleSaveBudget(const base::ListValue& args) {
+   AllowJavascript();
+   const base::DictValue* dict = !args.empty() ? args[0].GetIfDict() : nullptr;
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 8a511b6157a97..3443e2783baa0 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -118,6 +118,7 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleResumeBackgroundTakeover(const base::ListValue& args);
+   void HandleSavePolicy(const base::ListValue& args);
+   void HandleSaveBudget(const base::ListValue& args);
++  void HandleSaveCostPrices(const base::ListValue& args);
+   void HandlePolicyFromConfirm(const base::ListValue& args);
+   void HandleFinishOnboarding(const base::ListValue& args);
+   void HandleResetOnboarding(const base::ListValue& args);
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index c8ce9d93a33c8..4b5cbe9ea4088 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -391,6 +391,25 @@
+         <p id="budget-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section class="panel" id="cost-panel">
++        <h2>璐圭敤浼扮畻</h2>
++        <p class="muted">鍙€夛細濉啓渚涘簲鍟嗙殑杈撳叆/杈撳嚭鍗曚环锛堝崟浣嶏細鍏?/ 鐧句竾 tokens锛? 琛ㄧず涓嶄及绠楋級锛屼换鍔¤繘搴﹁浼氬湪 Token 鐢ㄩ噺鍚庢樉绀恒€屼及绠楄垂鐢細鏈 鈥?/ 浼氳瘽 鈥︺€嶃€備粎鎸変緵搴斿晢杩斿洖鐨?usage 浼扮畻锛屼笉鍚紦瀛樻姌鎵?闃舵璁′环/姹囩巼鎹㈢畻锛屽疄闄呬互璐﹀崟涓哄噯锛涚暀绌烘垨 0 琛ㄧず鍏抽棴锛屼笉鏀瑰彉鍘熸湁鐢ㄩ噺鏄剧ず銆?/p>
++        <div class="field">
++          <label for="cost-prompt-price">杈撳叆鍗曚环锛堝厓 / 鐧句竾 tokens锛?/label>
++          <input id="cost-prompt-price" type="number" min="0" max="1000000" step="0.01"
++              inputmode="decimal" placeholder="0">
++        </div>
++        <div class="field">
++          <label for="cost-completion-price">杈撳嚭鍗曚环锛堝厓 / 鐧句竾 tokens锛?/label>
++          <input id="cost-completion-price" type="number" min="0" max="1000000" step="0.01"
++              inputmode="decimal" placeholder="0">
++        </div>
++        <div class="row wrap">
++          <button id="cost-save" type="button" class="primary">淇濆瓨璐圭敤璁剧疆</button>
++        </div>
++        <p id="cost-status" class="muted" aria-live="polite"></p>
++      </section>
++
+       <section class="panel">
+         <h2>浠诲姟鎶ュ憡</h2>
+         <p class="muted">寮€鍚悗锛屾瘡涓换鍔＄粨鏉燂紙瀹屾垚銆佸け璐ユ垨鍙栨秷锛夋椂浼氳嚜鍔ㄦ妸 Markdown 鎶ュ憡鍐欏叆瀵煎嚭鐩綍锛堟枃浠跺悕 <code>zsubera-report-&lt;浠诲姟ID&gt;.md</code>锛屽寘鍚粨璁恒€佸畬鏁磋建杩逛笌 agentd 瀹¤琛級锛涚粨璁哄崱鐗囦笅鏂圭殑銆屽鍑烘姤鍛婏紙Markdown锛夈€嶆墜鍔ㄦ寜閽粛淇濈暀锛屽苟鍐欏叆鍚屼竴瀵煎嚭鐩綍銆?/p>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 0f2ef7c761338..05fccfcae0fe4 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -253,6 +253,8 @@ interface AgentSettings {
+   max_steps?: number;
+   max_seconds?: number;
+   max_tokens?: number;
++  prompt_price_per_million?: number;
++  completion_price_per_million?: number;
+   onboarding_done?: boolean;
+   update_feed_url?: string;
+   notify_webhook_url?: string;
+@@ -571,6 +573,15 @@ function main() {
+   const budgetSaveEl = getRequiredElement<HTMLButtonElement>('budget-save');
+   const budgetStatusEl =
+       getRequiredElement<HTMLParagraphElement>('budget-status');
++  const costPromptPriceEl =
++      getRequiredElement<HTMLInputElement>('cost-prompt-price');
++  const costCompletionPriceEl =
++      getRequiredElement<HTMLInputElement>('cost-completion-price');
++  const costSaveEl = getRequiredElement<HTMLButtonElement>('cost-save');
++  const costStatusEl =
++      getRequiredElement<HTMLParagraphElement>('cost-status');
++  let costPromptPrice = 0;
++  let costCompletionPrice = 0;
+   const autoExportEl = getRequiredElement<HTMLInputElement>('auto-export');
+   const autoExportSaveEl =
+       getRequiredElement<HTMLButtonElement>('auto-export-save');
+@@ -1387,13 +1398,27 @@ let bgQueueClearedNotice = false;
+       // for the whole browser session; hidden when the provider reports none.
+       const taskTotal = live.task_total_tokens || 0;
+       const sessionTotal = live.session_total_tokens || 0;
++      let costSuffix = '';
++      if ((costPromptPrice > 0 || costCompletionPrice > 0) &&
++          (taskTotal > 0 || sessionTotal > 0)) {
++        const calcCost = (promptTokens: number, completionTokens: number) => {
++          const value = (promptTokens / 1000000) * costPromptPrice +
++              (completionTokens / 1000000) * costCompletionPrice;
++          return '楼' + value.toFixed(6);
++        };
++        costSuffix = ` 路 浼扮畻璐圭敤锛氭湰娆?${
++            calcCost(live.task_prompt_tokens || 0,
++                     live.task_completion_tokens || 0)} / 浼氳瘽 ${
++            calcCost(live.session_prompt_tokens || 0,
++                     live.session_completion_tokens || 0)}`;
++      }
+       if (taskTotal > 0 || sessionTotal > 0) {
+         usageText.hidden = false;
+         usageText.textContent = `妯″瀷鐢ㄩ噺锛氭湰娆?杈撳叆 ${
+             live.task_prompt_tokens || 0} / 杈撳嚭 ${
+             live.task_completion_tokens || 0} tokens锛堝叡 ${taskTotal}锛壜?浼氳瘽绱 杈撳叆 ${
+             live.session_prompt_tokens || 0} / 杈撳嚭 ${
+-            live.session_completion_tokens || 0} tokens锛堝叡 ${sessionTotal}锛塦;
++            live.session_completion_tokens || 0} tokens锛堝叡 ${sessionTotal}锛?{costSuffix}`;
+       } else {
+         usageText.hidden = true;
+         usageText.textContent = '';
+@@ -2922,6 +2947,7 @@ let bgQueueClearedNotice = false;
+     extSaveEl.disabled = busy;
+     readOnlySaveEl.disabled = busy;
+     notifySaveEl.disabled = busy;
++    costSaveEl.disabled = busy;
+   }
+ 
+   // Provider presets (Unreleased): fill the OpenAI-compatible Base URL and
+@@ -3061,6 +3087,14 @@ let bgQueueClearedNotice = false;
+     budgetMaxStepsEl.value = String(settings.max_steps || 14);
+     budgetMaxSecondsEl.value = String(settings.max_seconds || 300);
+     budgetMaxTokensEl.value = String(settings.max_tokens || 0);
++    costPromptPrice = Number(settings.prompt_price_per_million) || 0;
++    costCompletionPrice = Number(settings.completion_price_per_million) || 0;
++    if (document.activeElement !== costPromptPriceEl) {
++      costPromptPriceEl.value = String(costPromptPrice);
++    }
++    if (document.activeElement !== costCompletionPriceEl) {
++      costCompletionPriceEl.value = String(costCompletionPrice);
++    }
+     autoExportEl.checked = settings.report_auto_export !== false;
+     reportExportDirEl.value = settings.report_export_dir || '';
+     extDisableEl.checked = settings.disable_extensions === true;
+@@ -3506,6 +3540,41 @@ let bgQueueClearedNotice = false;
+     intentEl.focus();
+   });
+ 
++  costSaveEl.addEventListener('click', () => {
++    if (settingsBusy) {
++      return;
++    }
++    const promptPrice = Number.parseFloat(costPromptPriceEl.value);
++    const completionPrice =
++        Number.parseFloat(costCompletionPriceEl.value);
++    if (!Number.isFinite(promptPrice) || !Number.isFinite(completionPrice) ||
++        promptPrice < 0 || completionPrice < 0 ||
++        promptPrice > 1000000 || completionPrice > 1000000) {
++      costStatusEl.textContent = '浠锋牸蹇呴』鏄?0鈥?000000 涔嬮棿鐨勬暟瀛?;
++      costStatusEl.classList.add('error');
++      return;
++    }
++    setSettingsBusy(true);
++    costStatusEl.textContent = '姝ｅ湪淇濆瓨鈥?;
++    costStatusEl.classList.remove('error');
++    chrome.send('saveCostPrices', [{
++      prompt_price: promptPrice,
++      completion_price: completionPrice,
++    }]);
++  });
++
++  addWebUiListener('cost-prices-saved', (result: SettingsSavedResult) => {
++    setSettingsBusy(false);
++    if (result.ok) {
++      costStatusEl.textContent = '璐圭敤浼扮畻璁剧疆宸蹭繚瀛?;
++      costStatusEl.classList.remove('error');
++    } else {
++      costStatusEl.textContent = result.error || '璐圭敤浼扮畻璁剧疆淇濆瓨澶辫触';
++      costStatusEl.classList.add('error');
++    }
++    chrome.send('getSettings');
++  });
++
+   notifySaveEl.addEventListener('click', () => {
+     if (settingsBusy) {
+       return;
