@@ -1,0 +1,198 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 5787ba305d1ed..20d3cd7485bdd 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1890,8 +1890,10 @@ void AgentService::OnSiteNotesLoaded(std::string content) {
+   }
+ }
+ 
+-std::string AgentService::BuildSiteNotesContext(const std::string& origin,
+-                                                int* count) const {
++std::string AgentService::BuildSiteNotesContext(
++    const std::string& origin,
++    int* count,
++    const std::vector<std::string>* skip_ids) const {
+   std::string block;
+   int included = 0;
+   for (const base::Value& value : site_notes_) {
+@@ -1906,6 +1908,14 @@ std::string AgentService::BuildSiteNotesContext(const std::string& origin,
+     if (note.empty()) {
+       continue;
+     }
++    if (skip_ids) {
++      const std::string id = NoteDictString(dict, "id");
++      if (!id.empty() &&
++          std::find(skip_ids->begin(), skip_ids->end(), id) !=
++              skip_ids->end()) {
++        continue;
++      }
++    }
+     ++included;
+     block += "[";
+     block += base::NumberToString(included);
+@@ -1940,13 +1950,20 @@ void AgentService::RefreshSiteNotesForCurrentPage() {
+   if (origin.empty()) {
+     return;
+   }
+-  for (const std::string& seen : injected_site_note_origins_) {
+-    if (seen == origin) {
+-      return;
++  std::vector<std::string> seen_ids;
++  for (const auto& injected : injected_site_notes_) {
++    if (injected.first == origin) {
++      seen_ids.push_back(injected.second);
+     }
+   }
++  bool origin_seen =
++      std::find(site_note_origins_seen_.begin(), site_note_origins_seen_.end(),
++                origin) != site_note_origins_seen_.end();
++  if (!origin_seen) {
++    site_note_origins_seen_.push_back(origin);
++  }
+   int count = 0;
+-  const std::string notes = BuildSiteNotesContext(origin, &count);
++  const std::string notes = BuildSiteNotesContext(origin, &count, &seen_ids);
+   if (count <= 0 || notes.empty()) {
+     return;
+   }
+@@ -1960,17 +1977,47 @@ void AgentService::RefreshSiteNotesForCurrentPage() {
+     return;
+   }
+   std::string updated = *content;
+-  updated += "\n\n锛堜互涓嬬珯鐐硅蹇嗘槸鍦ㄤ换鍔¤繘琛屼腑銆佸綋鍓嶉〉闈㈡潵婧愬彉涓?";
+-  updated += origin;
+-  updated += " 鍚庤ˉ鍏呮敞鍏ョ殑锛塡n";
++  if (origin_seen) {
++    updated += "\n\n锛堜互涓嬬珯鐐硅蹇嗘槸鏈换鍔¤繘琛屼腑銆佸綋鍓嶆潵婧?";
++    updated += origin;
++    updated += " 鏂颁繚瀛樼殑绔欑偣璁板繂锛岃ˉ鍏呮敞鍏ワ級\n";
++  } else {
++    updated += "\n\n锛堜互涓嬬珯鐐硅蹇嗘槸鍦ㄤ换鍔¤繘琛屼腑銆佸綋鍓嶉〉闈㈡潵婧愬彉涓?";
++    updated += origin;
++    updated += " 鍚庤ˉ鍏呮敞鍏ョ殑锛塡n";
++  }
+   updated += notes;
+   system.Set("content", std::move(updated));
+-  injected_site_note_origins_.push_back(origin);
+-  AddTrace("memory", "甯﹀叆绔欑偣璁板繂锛堥〉闈㈠鑸悗锛?,
+-           base::StrCat({"浠诲姟杩涜涓綋鍓嶉〉闈㈡潵婧愬彉涓?", origin, "锛屽凡鎶婅绔欑偣鐨?",
+-                         base::NumberToString(count),
+-                         " 鏉℃湰鏈虹珯鐐硅蹇嗚ˉ鍏呮敞鍏ョ郴缁熸彁绀猴紙浠呮湰鏈虹瑪璁帮紝鍙湪浠诲姟闈㈡澘"
+-                         "銆岀珯鐐硅蹇嗐€嶄腑鍒犻櫎锛?}));
++  // Record every current note of this origin that was just injected (0.20.0:
++  // track note ids so a later note saved in the same task is appended once).
++  for (const base::Value& value : site_notes_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& dict = value.GetDict();
++    if (NoteDictString(dict, "origin") != origin) {
++      continue;
++    }
++    const std::string id = NoteDictString(dict, "id");
++    if (id.empty() || std::find(seen_ids.begin(), seen_ids.end(), id) !=
++                          seen_ids.end()) {
++      continue;
++    }
++    injected_site_notes_.push_back({origin, id});
++  }
++  if (origin_seen) {
++    AddTrace("memory", "甯﹀叆绔欑偣璁板繂锛堜换鍔″唴鏂板锛?,
++             base::StrCat({"浠诲姟杩涜涓綋鍓嶆潵婧?", origin, " 鏂颁繚瀛樹簡 ",
++                           base::NumberToString(count),
++                           " 鏉℃湰鏈虹珯鐐硅蹇嗭紝宸茶ˉ鍏呮敞鍏ョ郴缁熸彁绀猴紙浠呮湰鏈虹瑪璁帮紝鍙湪"
++                           "浠诲姟闈㈡澘銆岀珯鐐硅蹇嗐€嶄腑鍒犻櫎锛?}));
++  } else {
++    AddTrace("memory", "甯﹀叆绔欑偣璁板繂锛堥〉闈㈠鑸悗锛?,
++             base::StrCat({"浠诲姟杩涜涓綋鍓嶉〉闈㈡潵婧愬彉涓?", origin, "锛屽凡鎶婅绔欑偣鐨?",
++                           base::NumberToString(count),
++                           " 鏉℃湰鏈虹珯鐐硅蹇嗚ˉ鍏呮敞鍏ョ郴缁熸彁绀猴紙浠呮湰鏈虹瑪璁帮紝鍙湪浠诲姟闈㈡澘"
++                           "銆岀珯鐐硅蹇嗐€嶄腑鍒犻櫎锛?}));
++  }
+   NotifyState();
+ }
+ 
+@@ -3898,7 +3945,8 @@ void AgentService::StartTask(const std::string& intent,
+   error_.clear();
+   trace_.clear();
+   messages_.clear();
+-  injected_site_note_origins_.clear();
++  injected_site_notes_.clear();
++  site_note_origins_seen_.clear();
+   memory_sessions_ = 0;
+   pending_tool_calls_.clear();
+   pending_steers_.clear();
+@@ -3999,12 +4047,28 @@ void AgentService::OnAgentdStarted(bool ok, const std::string& error) {
+       const std::string origin =
+           SiteOriginForUrl(target_contents_->GetLastCommittedURL());
+       if (!origin.empty()) {
++        // The start origin counts as seen even with zero notes (0.20.0): a
++        // note saved later in this task is then labelled 浠诲姟鍐呮柊澧?
++        site_note_origins_seen_.push_back(origin);
+         const std::string site_notes =
+             BuildSiteNotesContext(origin, &injected_site_notes);
+         if (!site_notes.empty()) {
+           system_content += "\n\n";
+           system_content += site_notes;
+-          injected_site_note_origins_.push_back(origin);
++          // Remember which notes of the start origin are already injected.
++          for (const base::Value& value : site_notes_) {
++            if (!value.is_dict()) {
++              continue;
++            }
++            const base::DictValue& dict = value.GetDict();
++            if (NoteDictString(dict, "origin") != origin) {
++              continue;
++            }
++            const std::string id = NoteDictString(dict, "id");
++            if (!id.empty()) {
++              injected_site_notes_.push_back({origin, id});
++            }
++          }
+         }
+       }
+     }
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 4da4b2b193516..e39a516562a34 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -371,7 +371,12 @@ class AgentService : public base::SupportsUserData::Data,
+   // the system message before the next model request; isolated/OTR tasks
+   // never inject).
+   void RefreshSiteNotesForCurrentPage();
+-  std::vector<std::string> injected_site_note_origins_;
++  // (origin, note id) pairs already injected into this task's system prompt;
++  // lets RefreshSiteNotesForCurrentPage append only newly saved notes (0.20.0).
++  // site_note_origins_seen_ also records the start origin even when it had no
++  // notes, so its first newly saved note is labelled 浠诲姟鍐呮柊澧?(not 瀵艰埅鍚?.
++  std::vector<std::pair<std::string, std::string>> injected_site_notes_;
++  std::vector<std::string> site_note_origins_seen_;
+   bool StartNextQueuedBackgroundTask();
+   void MaybeStartNextQueuedBackground();
+   void LoadBackgroundQueue();
+@@ -613,8 +618,10 @@ class AgentService : public base::SupportsUserData::Data,
+   void LoadSiteNotes();
+   void OnSiteNotesLoaded(std::string content);
+   void SaveSiteNotes() const;
+-  std::string BuildSiteNotesContext(const std::string& origin,
+-                                    int* count) const;
++  std::string BuildSiteNotesContext(
++      const std::string& origin,
++      int* count,
++      const std::vector<std::string>* skip_ids = nullptr) const;
+   void ExecuteRememberSiteNote(const AgentToolCall& tool_call);
+   // Task history search (0.19.0): read-only search over archived sessions.
+   void ExecuteSearchHistory(const AgentToolCall& tool_call);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 895399acfbba7..f21b3040a80f5 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.19.0";
++inline constexpr char kZsuberaVersion[] = "0.20.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
