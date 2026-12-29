@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.0 — 2026-12-29
+
+### 定时任务新增「每周固定几天」模式
+- **服务端**：新增 `NextWeeklyRunMs(hour, minute, weekdays_iso, now_ms)`（ISO 1=周一…7=周日；按本地时间找严格晚于 now 的最近一个所选星期几 + 时刻，最多扫描 7 天）与 `DictWeekdays(dict)`（读取 weekdays 列表去重升序）。`AddSchedule` 支持 `schedule_mode: "weekly"`：校验 `daily_time` 为 HH:MM（错误「每周定时的运行时刻格式应为 HH:MM（例如 09:00）」）、`weekdays` 每个元素必须是 1–7 的整数（否则「weekdays 只能包含 1–7（1=周一，…，7=周日）」）、去重后非空（否则「每周定时至少选择一天（weekdays：1=周一 … 7=周日）」）；持久化 `weekdays` 数组与 next_run_ms（下一个所选星期几的 daily_time）。`SetScheduleEnabled` 重新启用 weekly 计划时重算到下一个每周时段；`FinishScheduleRun` 每次运行结束后把 weekly 计划重排到下一个每周时段（而非 interval）。调度 tick 逻辑不变，weekly 任务与页面盯梢都可用。
+- **设置页**：`#sched-mode` 新增「每周固定几天」选项；`#sched-weekly-field` 提供周一至周日 7 个 `.sched-weekday` 复选框（value 1..7），时刻输入复用 `#sched-daily-time`（标签改为「运行时刻」）；切到 weekly 时隐藏间隔、显示时刻与星期多选；未选任何一天时前端提示「每周定时至少选择一天（周一至周日可多选）」且不发送请求；payload 带 `weekdays` 数字数组；卡片 meta 显示「每周一、三、五 09:30」（周一至周五则「每周一、二、三、四、五 …」）。
+- **测试**：新增 `scripts/m8_weeklysched_e2e.mjs`（**5/5 PASS**：表单按 5,1,3 勾选后服务端排序为 [1,3,5]、daily_time 09:30、next_run_ms 与期望的下一个周一/三/五 09:30 偏差 0ms、卡片显示「每周一、三、五 09:30」；前端空选被拒且不新增任何计划；服务端对 [0,8] 与 [] 分别返回明确错误且不创建；「立即运行」后 fake 模型完成（「每周任务完成：页面内容正常。」）last_status 已完成，next_run_ms 重排到下一个 09:30 的周一/三/五且在运行之后、7 天内；周一至周五盯梢存 [1,2,3,4,5]、08:15，卡片显示「每周一、二、三、四、五 08:15」）。最终全量回归 **73 个 E2E 套件 / 512 处断言 PASS（TOTAL 73/73，0 FAIL）**，`eval-summary.mjs` 已重新生成；0.22.0 下 `m8_update_e2e` PASS。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：`REAL 0.22.0 SMOKE: PASS`（3/3）——创建每周任务计划「每周真实冒烟」（周一/三/五 09:30，目标演示商品页，意图「请读取当前页面的商品名称和价格，简短回答。」）：持久化为 `schedule_mode=weekly / weekdays=[1,3,5] / daily_time=09:30`，`next_run_ms` 落在未来的周一/三/五 09:30，卡片显示「每周一、三、五 09:30」；点「立即运行」后由真实模型在后台执行完成（`last_status=已完成`，结论「星视 27Q / ¥2,399」）；随后 `next_run_ms` 重排到下一个周一/三/五 09:30（实测 14 小时后）。首次运行遇到模型接口瞬时 HTTP 500（empty response）导致任务失败，与功能无关，重跑通过。
+- **限制（如实说明）**：每周计划按本地时区的星期与墙钟时刻计算（未处理夏令时切换；中国大陆无 DST）；`weekdays` 顺序由服务端排序、重复值去重；运行历史与每日/间隔模式相同，不支持单独排除节假日；「每周」模式目前只在新建时选择，没有计划编辑表单（仍只有启用/暂停/立即运行/删除）；仍为同一时间仅运行 1 个计划任务且与前台任务互斥的既有调度语义。
+- Chromium 补丁新增 `chromium-patches/0022-zsubera-0.22.0.patch`（4 个文件，+161 / -16，相对 0.21.0 提交 `b2896da22d0ca` 的增量；`chromium/src` 提交 `5de06c3b11e4d`）。
+
 ## 0.21.0 — 2026-12-29
 
 ### 只读模式（禁止写操作工具）

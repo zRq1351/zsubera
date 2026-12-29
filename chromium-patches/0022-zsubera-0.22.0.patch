@@ -1,0 +1,318 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index fa48df7e6c289..c25e560d804b8 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -6,6 +6,7 @@
+ #include "chrome/browser/agent/agent_service.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ #include <optional>
+ #include <regex>
+@@ -404,6 +405,62 @@ int64_t NextDailyRunMs(int hour, int minute, int64_t now_ms) {
+   return candidate;
+ }
+ 
++// Weekly schedules (0.22.0): next local occurrence of hour:minute on any of
++// the selected ISO weekdays (1=Monday .. 7=Sunday), strictly after `now_ms`.
++int64_t NextWeeklyRunMs(int hour,
++                        int minute,
++                        const std::vector<int>& weekdays_iso,
++                        int64_t now_ms) {
++  base::Time::Exploded exploded;
++  base::Time::FromMillisecondsSinceUnixEpoch(now_ms).LocalExplode(&exploded);
++  const int64_t day_ms = static_cast<int64_t>(exploded.hour) * 3600000LL +
++                         static_cast<int64_t>(exploded.minute) * 60000LL +
++                         static_cast<int64_t>(exploded.second) * 1000LL +
++                         exploded.millisecond;
++  const int64_t base_today = now_ms - day_ms +
++                             static_cast<int64_t>(hour) * 3600000LL +
++                             static_cast<int64_t>(minute) * 60000LL;
++  std::array<bool, 8> allowed = {};
++  for (int day : weekdays_iso) {
++    if (day >= 1 && day <= 7) {
++      allowed[day] = true;
++    }
++  }
++  const int iso_today = exploded.day_of_week == 0 ? 7 : exploded.day_of_week;
++  for (int add = 0; add <= 7; ++add) {
++    const int iso = ((iso_today - 1 + add) % 7) + 1;
++    if (!allowed[iso]) {
++      continue;
++    }
++    const int64_t candidate = base_today + static_cast<int64_t>(add) * 86400000LL;
++    if (candidate > now_ms) {
++      return candidate;
++    }
++  }
++  return base_today + 7 * 86400000LL;
++}
++
++// Reads ISO weekdays (1..7) from a schedule dict / spec, deduped ascending.
++std::vector<int> DictWeekdays(const base::DictValue& dict) {
++  std::vector<int> out;
++  const base::ListValue* list = dict.FindList("weekdays");
++  if (!list) {
++    return out;
++  }
++  for (const base::Value& value : *list) {
++    if (!value.is_int()) {
++      continue;
++    }
++    const int day = value.GetInt();
++    if (day >= 1 && day <= 7 &&
++        std::find(out.begin(), out.end(), day) == out.end()) {
++      out.push_back(day);
++    }
++  }
++  std::sort(out.begin(), out.end());
++  return out;
++}
++
+ int64_t ScheduleNowMs() {
+   return base::Time::Now().InMillisecondsSinceUnixEpoch();
+ }
+@@ -2346,14 +2403,35 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   const int64_t interval_ms = std::clamp<int64_t>(
+       static_cast<int64_t>(DictNumber(spec, "interval_ms", 3600000)),
+       1000, 7LL * 24 * 3600 * 1000);
+-  // Schedule timing mode (0.10.0): "interval" (every interval_ms) or "daily"
+-  // (at a fixed local wall-clock time daily_time = "HH:MM").
+-  const std::string schedule_mode =
+-      DictString(spec, "schedule_mode") == "daily" ? "daily" : "interval";
++  // Schedule timing mode: "interval" (every interval_ms), "daily" (fixed local
++  // wall-clock time daily_time = "HH:MM" every day) or "weekly" (0.22.0: at
++  // daily_time on selected ISO weekdays 1=Monday .. 7=Sunday).
++  const std::string mode_raw = DictString(spec, "schedule_mode");
++  const std::string schedule_mode = mode_raw == "daily"
++                                        ? "daily"
++                                        : (mode_raw == "weekly" ? "weekly"
++                                                                 : "interval");
+   std::string daily_time = DictString(spec, "daily_time");
+   int daily_hour = 0;
+   int daily_minute = 0;
+-  if (schedule_mode == "daily") {
++  std::vector<int> weekdays;
++  if (schedule_mode == "weekly") {
++    if (!ParseDailyTime(daily_time, &daily_hour, &daily_minute)) {
++      return fail("姣忓懆瀹氭椂鐨勮繍琛屾椂鍒绘牸寮忓簲涓?HH:MM锛堜緥濡?09:00锛?);
++    }
++    const base::ListValue* raw_weekdays = spec.FindList("weekdays");
++    if (raw_weekdays) {
++      for (const base::Value& value : *raw_weekdays) {
++        if (!value.is_int() || value.GetInt() < 1 || value.GetInt() > 7) {
++          return fail("weekdays 鍙兘鍖呭惈 1鈥?锛?=鍛ㄤ竴锛屸€︼紝7=鍛ㄦ棩锛?);
++        }
++      }
++      weekdays = DictWeekdays(spec);
++    }
++    if (weekdays.empty()) {
++      return fail("姣忓懆瀹氭椂鑷冲皯閫夋嫨涓€澶╋紙weekdays锛?=鍛ㄤ竴 鈥?7=鍛ㄦ棩锛?);
++    }
++  } else if (schedule_mode == "daily") {
+     if (!ParseDailyTime(daily_time, &daily_hour, &daily_minute)) {
+       return fail("姣忔棩鍥哄畾鏃跺埢鏍煎紡搴斾负 HH:MM锛堜緥濡?09:00锛?);
+     }
+@@ -2415,6 +2493,11 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   entry.Set("interval_ms", static_cast<double>(interval_ms));
+   entry.Set("schedule_mode", schedule_mode);
+   entry.Set("daily_time", daily_time);
++  base::ListValue weekdays_list;
++  for (int day : weekdays) {
++    weekdays_list.Append(day);
++  }
++  entry.Set("weekdays", std::move(weekdays_list));
+   entry.Set("only_on_change", only_on_change);
+   entry.Set("hold_confirm", hold_confirm);
+   entry.Set("last_conclusion_hash", std::string());
+@@ -2423,8 +2506,11 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   // First run: next daily occurrence, or one interval after creation
+   // (銆岀珛鍗宠繍琛屻€?triggers it right away).
+   const int64_t first_run =
+-      schedule_mode == "daily" ? NextDailyRunMs(daily_hour, daily_minute, now)
+-                               : now + interval_ms;
++      schedule_mode == "daily"
++          ? NextDailyRunMs(daily_hour, daily_minute, now)
++          : (schedule_mode == "weekly"
++                 ? NextWeeklyRunMs(daily_hour, daily_minute, weekdays, now)
++                 : now + interval_ms);
+   entry.Set("next_run_ms", static_cast<double>(first_run));
+   entry.Set("last_run_ms", 0.0);
+   entry.Set("last_status", std::string());
+@@ -2481,10 +2567,24 @@ void AgentService::SetScheduleEnabled(const std::string& id, bool enabled) {
+     const int64_t now = ScheduleNowMs();
+     int hour = 0;
+     int minute = 0;
+-    if (DictString(*schedule, "schedule_mode") == "daily" &&
++    const std::string mode = DictString(*schedule, "schedule_mode");
++    if (mode == "daily" &&
+         ParseDailyTime(DictString(*schedule, "daily_time"), &hour, &minute)) {
+       schedule->Set("next_run_ms",
+                     static_cast<double>(NextDailyRunMs(hour, minute, now)));
++    } else if (mode == "weekly" &&
++               ParseDailyTime(DictString(*schedule, "daily_time"), &hour,
++                              &minute)) {
++      const std::vector<int> weekdays = DictWeekdays(*schedule);
++      if (!weekdays.empty()) {
++        schedule->Set(
++            "next_run_ms",
++            static_cast<double>(
++                NextWeeklyRunMs(hour, minute, weekdays, now)));
++      } else {
++        const double interval = DictNumber(*schedule, "interval_ms", 3600000);
++        schedule->Set("next_run_ms", static_cast<double>(now) + interval);
++      }
+     } else {
+       const double interval = DictNumber(*schedule, "interval_ms", 3600000);
+       schedule->Set("next_run_ms", static_cast<double>(now) + interval);
+@@ -3649,10 +3749,18 @@ void AgentService::FinishWatch(const std::string& id,
+   int64_t next_run_ms = now + static_cast<int64_t>(interval);
+   int daily_hour = 0;
+   int daily_minute = 0;
+-  if (DictString(*schedule, "schedule_mode") == "daily" &&
++  const std::string schedule_mode = DictString(*schedule, "schedule_mode");
++  if (schedule_mode == "daily" &&
+       ParseDailyTime(DictString(*schedule, "daily_time"), &daily_hour,
+                      &daily_minute)) {
+     next_run_ms = NextDailyRunMs(daily_hour, daily_minute, now);
++  } else if (schedule_mode == "weekly" &&
++             ParseDailyTime(DictString(*schedule, "daily_time"), &daily_hour,
++                            &daily_minute)) {
++    const std::vector<int> weekdays = DictWeekdays(*schedule);
++    if (!weekdays.empty()) {
++      next_run_ms = NextWeeklyRunMs(daily_hour, daily_minute, weekdays, now);
++    }
+   }
+   schedule->Set("last_run_ms", static_cast<double>(now));
+   schedule->Set("next_run_ms", static_cast<double>(next_run_ms));
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 49a8558439789..c81e9f3f4b90f 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.21.0";
++inline constexpr char kZsuberaVersion[] = "0.22.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index dcf40234308b2..cfbb58dea72d6 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -498,6 +498,7 @@
+           <select id="sched-mode">
+             <option value="interval">鎸夊浐瀹氶棿闅旈噸澶?/option>
+             <option value="daily">姣忓ぉ鍥哄畾鏃跺埢</option>
++            <option value="weekly">姣忓懆鍥哄畾鍑犲ぉ</option>
+           </select>
+         </div>
+ 
+@@ -508,10 +509,24 @@
+         </div>
+ 
+         <div class="field" id="sched-daily-field" hidden>
+-          <label for="sched-daily-time">姣忓ぉ杩愯鏃跺埢锛堟湰鍦版椂闂达紝24 灏忔椂鍒讹級</label>
++          <label for="sched-daily-time">杩愯鏃跺埢锛堟湰鍦版椂闂达紝24 灏忔椂鍒讹級</label>
+           <input id="sched-daily-time" type="time" value="09:00">
+         </div>
+ 
++        <div class="field" id="sched-weekly-field" hidden>
++          <label>姣忓懆杩愯鏃ワ紙鏈湴鏃堕棿锛屽彲澶氶€夛紱閰嶅悎涓婃柟杩愯鏃跺埢锛?/label>
++          <div class="row wrap" id="sched-weekdays">
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="1"> 鍛ㄤ竴</label>
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="2"> 鍛ㄤ簩</label>
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="3"> 鍛ㄤ笁</label>
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="4"> 鍛ㄥ洓</label>
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="5"> 鍛ㄤ簲</label>
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="6"> 鍛ㄥ叚</label>
++            <label class="check option-chip"><input type="checkbox" class="sched-weekday" value="7"> 鍛ㄦ棩</label>
++          </div>
++          <p class="muted">渚嬪鍕鹃€夊懆涓€鑷冲懆浜斿苟璁句负 09:00锛屽嵆宸ヤ綔鏃ユ瘡澶?09:00 杩愯锛涘嬀閫夊懆涓€銆佷笁銆佷簲鍗虫瘡鍛ㄤ竴/涓?浜旇繍琛屻€?/p>
++        </div>
++
+         <div class="field" id="sched-only-change-field">
+           <label class="check option-chip"
+               title="浠呭綋杩欐缁撹涓庝笂涓€娆℃垚鍔熺粨璁轰笉鍚屾墠鐢熸垚鎻愰啋锛涚粨璁虹浉鍚屽彧鏇存柊鍗＄墖涓庤繍琛屽巻鍙诧紝涓嶆墦鎵颁綘">
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index b3cd943503839..6055e76485f9f 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -113,6 +113,7 @@ interface ScheduleItem {
+   interval_ms: number;
+   schedule_mode?: string;
+   daily_time?: string;
++  weekdays?: number[];
+   only_on_change?: boolean;
+   hold_confirm?: boolean;
+   enabled: boolean;
+@@ -470,6 +471,10 @@ function main() {
+   const schedDailyField = getRequiredElement<HTMLElement>('sched-daily-field');
+   const schedDailyTimeEl =
+       getRequiredElement<HTMLInputElement>('sched-daily-time');
++  const schedWeeklyField =
++      getRequiredElement<HTMLElement>('sched-weekly-field');
++  const schedWeekdayEls = Array.from(
++      document.querySelectorAll<HTMLInputElement>('.sched-weekday'));
+   const schedOnlyChangeField =
+       getRequiredElement<HTMLElement>('sched-only-change-field');
+   const schedOnlyChangeEl =
+@@ -1802,8 +1807,12 @@ let bgQueueClearedNotice = false;
+       const meta = document.createElement('div');
+       meta.className = 'sched-meta muted';
+       const isDaily = s.schedule_mode === 'daily' && Boolean(s.daily_time);
++      const isWeekly = s.schedule_mode === 'weekly' && Boolean(s.daily_time) &&
++          Array.isArray(s.weekdays) && s.weekdays.length > 0;
+       const parts = [isDaily ? `姣忓ぉ ${s.daily_time}` :
+-                                formatInterval(s.interval_ms)];
++                      (isWeekly ? `姣忓懆${(s.weekdays || []).map(
++                          (d) => '涓€浜屼笁鍥涗簲鍏棩'[d - 1] || '?').join('銆?)} ${s.daily_time}` :
++                                  formatInterval(s.interval_ms))];
+       parts.push(s.enabled ? `涓嬫 ${formatClock(s.next_run_ms)}` :
+                              '宸叉殏鍋?);
+       if (s.only_on_change) {
+@@ -2126,9 +2135,11 @@ let bgQueueClearedNotice = false;
+   }
+ 
+   function syncSchedMode() {
+-    const daily = schedModeEl.value === 'daily';
+-    schedIntervalField.hidden = daily;
+-    schedDailyField.hidden = !daily;
++    const weekly = schedModeEl.value === 'weekly';
++    const fixedTime = schedModeEl.value === 'daily' || weekly;
++    schedIntervalField.hidden = fixedTime;
++    schedDailyField.hidden = !fixedTime;
++    schedWeeklyField.hidden = !weekly;
+   }
+ 
+   schedKindEl.addEventListener('change', syncSchedKind);
+@@ -2141,7 +2152,7 @@ let bgQueueClearedNotice = false;
+     const rawMinutes = Number(schedIntervalEl.value);
+     const minutes = Math.min(
+         10080, Math.max(1, Number.isFinite(rawMinutes) ? rawMinutes : 60));
+-    const payload: {[key: string]: string|number|boolean} = {
++    const payload: {[key: string]: string|number|boolean|number[]} = {
+       kind,
+       name: schedNameEl.value.trim(),
+       url: schedUrlEl.value.trim(),
+@@ -2150,6 +2161,17 @@ let bgQueueClearedNotice = false;
+     if (schedModeEl.value === 'daily') {
+       payload['schedule_mode'] = 'daily';
+       payload['daily_time'] = schedDailyTimeEl.value || '09:00';
++    } else if (schedModeEl.value === 'weekly') {
++      const weekdays = schedWeekdayEls.filter((el) => el.checked)
++          .map((el) => Number(el.value));
++      if (weekdays.length === 0) {
++        schedStatusEl.textContent = '姣忓懆瀹氭椂鑷冲皯閫夋嫨涓€澶╋紙鍛ㄤ竴鑷冲懆鏃ュ彲澶氶€夛級';
++        schedStatusEl.classList.add('error');
++        return;
++      }
++      payload['schedule_mode'] = 'weekly';
++      payload['daily_time'] = schedDailyTimeEl.value || '09:00';
++      payload['weekdays'] = weekdays;
+     } else {
+       payload['schedule_mode'] = 'interval';
+     }
