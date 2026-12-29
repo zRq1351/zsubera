@@ -1,0 +1,301 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 8811dcb6a2db9..5d98ef27bf98d 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1136,6 +1136,7 @@ base::DictValue AgentService::GetState() const {
+   state.Set("step", step_);
+   state.Set("max_steps", max_steps_);
+   state.Set("max_seconds", max_seconds_);
++  state.Set("max_tokens", max_tokens_);
+   state.Set("tool_calls", tool_calls_);
+   state.Set("elapsed_ms",
+             static_cast<double>(EffectiveElapsedMs(now_ms)));
+@@ -1507,6 +1508,7 @@ void AgentService::SaveActiveTask(bool clear) const {
+     active.Set("url", url);
+     active.Set("step", step_);
+     active.Set("max_steps", max_steps_);
++  active.Set("max_tokens", max_tokens_);
+     active.Set("tool_calls", tool_calls_);
+     active.Set("started_at", static_cast<double>(task_started_ms_));
+     active.Set("updated_at",
+@@ -1694,6 +1696,7 @@ void AgentService::ArchiveCurrentTask() {
+   entry.Set("step", step_);
+   entry.Set("max_steps", max_steps_);
+   entry.Set("max_seconds", max_seconds_);
++  entry.Set("max_tokens", max_tokens_);
+   entry.Set("tool_calls", tool_calls_);
+   entry.Set("prompt_tokens", task_prompt_tokens_);
+   entry.Set("completion_tokens", task_completion_tokens_);
+@@ -5051,6 +5054,7 @@ void AgentService::StartTask(const std::string& intent,
+     step_ = 0;
+     max_steps_ = GetMaxSteps(profile_);
+     max_seconds_ = GetMaxSeconds(profile_);
++    max_tokens_ = GetMaxTokens(profile_);
+     tool_calls_ = 0;
+     task_prompt_tokens_ = 0;
+     task_completion_tokens_ = 0;
+@@ -5090,6 +5094,7 @@ void AgentService::StartTask(const std::string& intent,
+   action_seq_ = 0;
+   max_steps_ = GetMaxSteps(profile_);
+   max_seconds_ = GetMaxSeconds(profile_);
++  max_tokens_ = GetMaxTokens(profile_);
+   time_budget_warned_ = false;
+   tool_calls_ = 0;
+   task_prompt_tokens_ = 0;
+@@ -5455,6 +5460,9 @@ void AgentService::OnPlanResponse(AgentLlmResult result) {
+     return;
+   }
+   RecordLlmUsage(result);
++  if (FailIfTokenBudgetExceeded()) {
++    return;
++  }
+   const std::string plan(base::TrimWhitespaceASCII(result.content, base::TRIM_ALL));
+   if (plan.empty()) {
+     Fail("妯″瀷杩斿洖浜嗙┖璁″垝");
+@@ -5863,6 +5871,21 @@ void AgentService::RecordLlmUsage(const AgentLlmResult& result) {
+   session_total_tokens_ += total;
+ }
+ 
++bool AgentService::FailIfTokenBudgetExceeded() {
++  if (max_tokens_ <= 0 || task_total_tokens_ < max_tokens_) {
++    return false;
++  }
++  const std::string message = base::StrCat(
++      {"宸茶揪鍒板崟浠诲姟 Token 棰勭畻涓婇檺锛堜笂闄?",
++       base::NumberToString(max_tokens_), " tokens锛屾湰娆″凡鐢?",
++       base::NumberToString(task_total_tokens_),
++       " tokens锛夛細浠诲姟宸插仠姝紱鍙湪璁剧疆椤点€屾墽琛岄绠椼€嶈皟鏁村崟浠诲姟 Token 涓婇檺"
++       "锛? 琛ㄧず涓嶉檺锛?});
++  AddTrace("budget", "杈惧埌鍗曚换鍔?Token 棰勭畻涓婇檺", message);
++  Fail(message);
++  return true;
++}
++
+ void AgentService::RetryModelTurn(int token) {
+   if (!running_ || token != llm_retry_token_) {
+     return;
+@@ -5933,6 +5956,9 @@ void AgentService::OnLlmResponse(int turn_seq, AgentLlmResult result) {
+     return;
+   }
+   RecordLlmUsage(result);
++  if (FailIfTokenBudgetExceeded()) {
++    return;
++  }
+ 
+   base::DictValue assistant;
+   assistant.Set("role", "assistant");
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 6fa1218c087ed..0b895538f5cfe 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -448,6 +448,7 @@ class AgentService : public base::SupportsUserData::Data,
+   // Execution budget / progress of the current (or last finished) task.
+   int max_steps_ = 14;
+   int max_seconds_ = 300;
++  int max_tokens_ = 0;
+   int tool_calls_ = 0;
+   int64_t task_duration_ms_ = 0;
+   // Fires when a running task exceeds its wall-clock budget.
+@@ -587,6 +588,9 @@ class AgentService : public base::SupportsUserData::Data,
+   // Token usage (Unreleased): accumulated from provider `usage` fields for
+   // the current task and for the browser session (both model + plan turns).
+   void RecordLlmUsage(const AgentLlmResult& result);
++  // Token budget (Unreleased): fails the task once the provider-reported task
++  // token total reaches max_tokens_ (>0). Returns true when it failed.
++  bool FailIfTokenBudgetExceeded();
+   int task_prompt_tokens_ = 0;
+   int task_completion_tokens_ = 0;
+   int task_total_tokens_ = 0;
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index 9182c37884158..0257632ac52a4 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -78,6 +78,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(kPolicyAutoAllowSameSitePref, true);
+   registry->RegisterIntegerPref(kMaxStepsPref, kDefaultMaxSteps);
+   registry->RegisterIntegerPref(kMaxSecondsPref, kDefaultMaxSeconds);
++  registry->RegisterIntegerPref(kMaxTokensPref, kDefaultMaxTokens);
+   registry->RegisterBooleanPref(kReadOnlyModePref, false);
+   registry->RegisterBooleanPref(kAutoExportReportPref,
+                                 kDefaultAutoExportReport);
+@@ -123,6 +124,16 @@ void SaveMaxSeconds(Profile* profile, int max_seconds) {
+                                              kMaxMaxSeconds));
+ }
+ 
++int GetMaxTokens(Profile* profile) {
++  const int value = profile->GetPrefs()->GetInteger(kMaxTokensPref);
++  return std::clamp(value, 0, kMaxMaxTokens);
++}
++
++void SaveMaxTokens(Profile* profile, int max_tokens) {
++  profile->GetPrefs()->SetInteger(kMaxTokensPref,
++                                  std::clamp(max_tokens, 0, kMaxMaxTokens));
++}
++
+ bool GetAutoExportReport(Profile* profile) {
+   return profile->GetPrefs()->GetBoolean(kAutoExportReportPref);
+ }
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 17a125131f4c8..188c8901dbeae 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -52,6 +52,11 @@ inline constexpr int kMaxMaxSteps = 30;
+ // fails with a clear error while keeping its trace/audit.
+ inline constexpr char kMaxSecondsPref[] = "zsubera.agent.budget.max_seconds";
+ inline constexpr int kDefaultMaxSeconds = 300;
++// Per-task token budget (Unreleased): when >0, a task fails as soon as the
++// provider-reported total tokens for this task reach this limit. 0 = unlimited.
++inline constexpr char kMaxTokensPref[] = "zsubera.agent.budget.max_tokens";
++inline constexpr int kDefaultMaxTokens = 0;
++inline constexpr int kMaxMaxTokens = 1000000;
+ inline constexpr int kMinMaxSeconds = 10;
+ inline constexpr int kMaxMaxSeconds = 1800;
+ 
+@@ -198,6 +203,11 @@ void SaveMaxSteps(Profile* profile, int max_steps);
+ int GetMaxSeconds(Profile* profile);
+ void SaveMaxSeconds(Profile* profile, int max_seconds);
+ 
++// Effective per-task token budget (clamped to [0, kMaxMaxTokens], default 0 =
++// unlimited). Only counts provider-reported tokens.
++int GetMaxTokens(Profile* profile);
++void SaveMaxTokens(Profile* profile, int max_tokens);
++
+ bool GetAutoExportReport(Profile* profile);
+ void SaveAutoExportReport(Profile* profile, bool auto_export);
+ 
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index a16fac30e89a2..31db4b9267c48 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -86,6 +86,7 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("policy_auto_allow_same_site", policy.auto_allow_same_site);
+   dict.Set("max_steps", zsubera::GetMaxSteps(profile));
+   dict.Set("max_seconds", zsubera::GetMaxSeconds(profile));
++  dict.Set("max_tokens", zsubera::GetMaxTokens(profile));
+   dict.Set("report_auto_export", zsubera::GetAutoExportReport(profile));
+   dict.Set("report_export_dir", zsubera::GetReportExportDir(profile));
+   // Effective directory for automatic export right now (after env/custom
+@@ -1188,7 +1189,8 @@ void AgentUIHandler::HandleSaveBudget(const base::ListValue& args) {
+   }
+   const std::optional<int> max_steps = dict->FindInt("max_steps");
+   const std::optional<int> max_seconds = dict->FindInt("max_seconds");
+-  if (!max_steps && !max_seconds) {
++  const std::optional<int> max_tokens = dict->FindInt("max_tokens");
++  if (!max_steps && !max_seconds && !max_tokens) {
+     FireWebUIListener("budget-saved", BuildSettingsResult(false, "鏃犳晥鐨勯绠楀弬鏁?));
+     return;
+   }
+@@ -1199,6 +1201,9 @@ void AgentUIHandler::HandleSaveBudget(const base::ListValue& args) {
+   if (max_seconds) {
+     zsubera::SaveMaxSeconds(profile, *max_seconds);
+   }
++  if (max_tokens) {
++    zsubera::SaveMaxTokens(profile, *max_tokens);
++  }
+   FireWebUIListener("budget-saved", BuildSettingsResult(true, ""));
+   PushSettings();
+ }
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index a2f01d3899972..c8ce9d93a33c8 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -369,7 +369,7 @@
+ 
+       <section class="panel">
+         <h2>鎵ц棰勭畻</h2>
+-        <p class="muted">闄愬埗鍗曚釜浠诲姟鏈€澶氳皟鐢ㄦā鍨嬬殑姝ユ暟锛?鈥?0锛岄粯璁?14锛変笌鏈€闀胯繍琛屾椂闂达紙10鈥?800 绉掞紝榛樿 300 绉掞級銆傚埌杈炬渶鍚庝竴姝ユ椂浼氭彁绀烘ā鍨嬬洿鎺ョ粰鍑虹粨璁恒€佷笉鍐嶈皟鐢ㄥ伐鍏凤紱瓒呰繃姝ユ暟涓婇檺浼氫互銆岃秴杩囧崟浠诲姟鏈€澶фā鍨嬫鏁伴檺鍒躲€嶇粨鏉燂紝瓒呰繃鏃堕暱涓婇檺浼氫互銆岃秴杩囧崟浠诲姟鏈€闀胯繍琛屾椂闂淬€嶇粨鏉燂紙宸叉湁杞ㄨ抗銆佸璁′笌褰掓。淇濈暀锛夈€備慨鏀瑰涔嬪悗鏂板缓鐨勪换鍔＄敓鏁堬紝鐣岄潰瀹炴椂鏄剧ず褰撳墠浠诲姟鐨勬鏁般€佸伐鍏疯皟鐢ㄦ鏁颁笌鐢ㄦ椂銆?/p>
++        <p class="muted">闄愬埗鍗曚釜浠诲姟鏈€澶氳皟鐢ㄦā鍨嬬殑姝ユ暟锛?鈥?0锛岄粯璁?14锛夈€佹渶闀胯繍琛屾椂闂达紙10鈥?800 绉掞紝榛樿 300 绉掞級涓庡崟浠诲姟 Token 涓婇檺锛?鈥?000000锛岄粯璁?0 琛ㄧず涓嶉檺锛夈€傚埌杈炬渶鍚庝竴姝ユ椂浼氭彁绀烘ā鍨嬬洿鎺ョ粰鍑虹粨璁恒€佷笉鍐嶈皟鐢ㄥ伐鍏凤紱瓒呰繃姝ユ暟涓婇檺浼氫互銆岃秴杩囧崟浠诲姟鏈€澶фā鍨嬫鏁伴檺鍒躲€嶇粨鏉燂紝瓒呰繃鏃堕暱涓婇檺浼氫互銆岃秴杩囧崟浠诲姟鏈€闀胯繍琛屾椂闂淬€嶇粨鏉燂紝瓒呰繃 Token 涓婇檺浼氫互銆屽凡杈惧埌鍗曚换鍔?Token 棰勭畻涓婇檺銆嶇粨鏉燂紙Token 鎸変緵搴斿晢杩斿洖鐨?usage 缁熻锛涘凡鏈夎建杩广€佸璁′笌褰掓。淇濈暀锛夈€備慨鏀瑰涔嬪悗鏂板缓鐨勪换鍔＄敓鏁堬紝鐣岄潰瀹炴椂鏄剧ず褰撳墠浠诲姟鐨勬鏁般€佸伐鍏疯皟鐢ㄦ鏁般€佺敤鏃躲€乀oken 鐢ㄩ噺涓?Token 涓婇檺銆?/p>
+         <div class="field">
+           <label for="budget-max-steps">鍗曚换鍔℃渶澶фā鍨嬫鏁?/label>
+           <input id="budget-max-steps" type="number" min="4" max="30" step="1"
+@@ -380,6 +380,11 @@
+           <input id="budget-max-seconds" type="number" min="10" max="1800" step="10"
+               inputmode="numeric" placeholder="300">
+         </div>
++        <div class="field">
++          <label for="budget-max-tokens">鍗曚换鍔?Token 涓婇檺锛? 琛ㄧず涓嶉檺锛涙寜渚涘簲鍟嗚繑鍥炵殑 usage 缁熻锛?/label>
++          <input id="budget-max-tokens" type="number" min="0" max="1000000" step="1000"
++              inputmode="numeric" placeholder="0">
++        </div>
+         <div class="row wrap">
+           <button id="budget-save" type="button" class="primary">淇濆瓨棰勭畻</button>
+         </div>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index c7968591a67d5..0f2ef7c761338 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -188,6 +188,7 @@ interface AgentState {
+   max_seconds?: number;
+   tool_calls?: number;
+   elapsed_ms?: number;
++  max_tokens?: number;
+   task_prompt_tokens?: number;
+   task_completion_tokens?: number;
+   task_total_tokens?: number;
+@@ -251,6 +252,7 @@ interface AgentSettings {
+   policy_auto_allow_same_site?: boolean;
+   max_steps?: number;
+   max_seconds?: number;
++  max_tokens?: number;
+   onboarding_done?: boolean;
+   update_feed_url?: string;
+   notify_webhook_url?: string;
+@@ -564,6 +566,8 @@ function main() {
+       getRequiredElement<HTMLInputElement>('budget-max-steps');
+   const budgetMaxSecondsEl =
+       getRequiredElement<HTMLInputElement>('budget-max-seconds');
++  const budgetMaxTokensEl =
++      getRequiredElement<HTMLInputElement>('budget-max-tokens');
+   const budgetSaveEl = getRequiredElement<HTMLButtonElement>('budget-save');
+   const budgetStatusEl =
+       getRequiredElement<HTMLParagraphElement>('budget-status');
+@@ -1373,9 +1377,12 @@ let bgQueueClearedNotice = false;
+       const limit = live.max_seconds && live.max_seconds > 0 ?
+           ' / 涓婇檺 ' + formatDuration(live.max_seconds * 1000) :
+           '';
++      const tokenLimit = live.max_tokens && live.max_tokens > 0 ?
++          ` 路 Token ${live.task_total_tokens || 0}/涓婇檺 ${live.max_tokens}` :
++          '';
+       budgetText.textContent = `鎵ц杩涘害锛氭ā鍨嬫鏁?${live.step || 0}/${
+           live.max_steps || maxSteps} 路 宸ュ叿璋冪敤 ${live.tool_calls || 0} 娆?路 鐢ㄦ椂 ${
+-          formatDuration(elapsed)}${limit}`;
++          formatDuration(elapsed)}${limit}${tokenLimit}`;
+       // Token usage (Unreleased): provider-reported usage for this task and
+       // for the whole browser session; hidden when the provider reports none.
+       const taskTotal = live.task_total_tokens || 0;
+@@ -3053,6 +3060,7 @@ let bgQueueClearedNotice = false;
+               '寮€鍚?}`;
+     budgetMaxStepsEl.value = String(settings.max_steps || 14);
+     budgetMaxSecondsEl.value = String(settings.max_seconds || 300);
++    budgetMaxTokensEl.value = String(settings.max_tokens || 0);
+     autoExportEl.checked = settings.report_auto_export !== false;
+     reportExportDirEl.value = settings.report_export_dir || '';
+     extDisableEl.checked = settings.disable_extensions === true;
+@@ -3235,18 +3243,22 @@ let bgQueueClearedNotice = false;
+     }
+     const rawSteps = Number.parseInt(budgetMaxStepsEl.value, 10);
+     const rawSeconds = Number.parseInt(budgetMaxSecondsEl.value, 10);
+-    if (Number.isNaN(rawSteps) || Number.isNaN(rawSeconds)) {
++    const rawTokens = Number.parseInt(budgetMaxTokensEl.value, 10);
++    if (Number.isNaN(rawSteps) || Number.isNaN(rawSeconds) ||
++        Number.isNaN(rawTokens)) {
+       budgetStatusEl.textContent =
+-          '璇疯緭鍏ユ暣鏁帮紙姝ユ暟 4鈥?0锛屾椂闀?10鈥?800 绉掞級';
++          '璇疯緭鍏ユ暣鏁帮紙姝ユ暟 4鈥?0锛屾椂闀?10鈥?800 绉掞紝Token 涓婇檺 0鈥?000000锛?;
+       budgetStatusEl.classList.add('error');
+       return;
+     }
+     setSettingsBusy(true);
+     budgetStatusEl.textContent = '姝ｅ湪淇濆瓨棰勭畻鈥?;
+     budgetStatusEl.classList.remove('error');
+-    chrome.send('saveBudget', [
+-      {max_steps: rawSteps, max_seconds: rawSeconds},
+-    ]);
++    chrome.send('saveBudget', [{
++      max_steps: rawSteps,
++      max_seconds: rawSeconds,
++      max_tokens: rawTokens,
++    }]);
+   });
+ 
+   addWebUiListener('budget-saved', (result: SettingsSavedResult) => {
