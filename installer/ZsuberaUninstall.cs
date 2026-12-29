@@ -129,7 +129,7 @@ static class ZsuberaUninstall
         form.Font = new Font("Microsoft YaHei UI", 9f);
 
         Label title = new Label();
-        title.Text = "卸载 Zsubera 0.22.0";
+        title.Text = "卸载 Zsubera 0.23.0";
         title.Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold);
         title.SetBounds(20, 16, 430, 28);
         form.Controls.Add(title);

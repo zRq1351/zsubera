@@ -1,0 +1,254 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index c25e560d804b8..3188153d57e4d 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -2386,7 +2386,16 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   if (!profile_ || profile_->IsOffTheRecord()) {
+     return fail("鏃犵棔/涓存椂闅旂浼氳瘽涓笉淇濆瓨瀹氭椂浠诲姟");
+   }
+-  if (schedules_.size() >= 20) {
++  // Schedule editing (0.23.0): when `id` matches an existing schedule, update
++  // it in place (validated like a new one; id/created_at/enabled/run history
++  // are preserved and next_run_ms is recomputed).
++  const std::string edit_id(
++      base::TrimWhitespaceASCII(DictString(spec, "id"), base::TRIM_ALL));
++  base::DictValue* existing = edit_id.empty() ? nullptr : FindSchedule(edit_id);
++  if (!edit_id.empty() && !existing) {
++    return fail("瑕佺紪杈戠殑璁″垝涓嶅瓨鍦紙鍙兘宸茶鍒犻櫎锛?);
++  }
++  if (!existing && schedules_.size() >= 20) {
+     return fail("鏈€澶氫繚瀛?20 涓畾鏃朵换鍔℃垨椤甸潰鐩ⅱ");
+   }
+   const std::string kind =
+@@ -2481,11 +2490,25 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   }
+   name = ClipUtf8(name, 120);
+   const int64_t now = ScheduleNowMs();
+-  const std::string id =
+-      base::StrCat({"sched-", base::NumberToString(now), "-",
+-                    base::NumberToString(++schedule_seq_)});
+-  base::DictValue entry;
+-  entry.Set("id", id);
++  base::DictValue fresh_entry;
++  base::DictValue& entry = existing ? *existing : fresh_entry;
++  if (!existing) {
++    const std::string id =
++        base::StrCat({"sched-", base::NumberToString(now), "-",
++                      base::NumberToString(++schedule_seq_)});
++    entry.Set("id", id);
++    entry.Set("last_conclusion_hash", std::string());
++    entry.Set("enabled", true);
++    entry.Set("created_at", static_cast<double>(now));
++    entry.Set("last_run_ms", 0.0);
++    entry.Set("last_status", std::string());
++    entry.Set("last_conclusion", std::string());
++    entry.Set("last_error", std::string());
++    entry.Set("last_excerpt", std::string());
++    entry.Set("last_hash", std::string());
++    entry.Set("last_hit", false);
++    entry.Set("runs", base::ListValue());
++  }
+   entry.Set("name", name);
+   entry.Set("kind", kind);
+   entry.Set("url", url);
+@@ -2500,10 +2523,9 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   entry.Set("weekdays", std::move(weekdays_list));
+   entry.Set("only_on_change", only_on_change);
+   entry.Set("hold_confirm", hold_confirm);
+-  entry.Set("last_conclusion_hash", std::string());
+-  entry.Set("enabled", true);
+-  entry.Set("created_at", static_cast<double>(now));
+-  // First run: next daily occurrence, or one interval after creation
++  entry.Set("keyword", keyword_value);
++  entry.Set("condition", condition);
++  // Next run: next daily/weekly occurrence, or one interval from now
+   // (銆岀珛鍗宠繍琛屻€?triggers it right away).
+   const int64_t first_run =
+       schedule_mode == "daily"
+@@ -2512,17 +2534,9 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+                  ? NextWeeklyRunMs(daily_hour, daily_minute, weekdays, now)
+                  : now + interval_ms);
+   entry.Set("next_run_ms", static_cast<double>(first_run));
+-  entry.Set("last_run_ms", 0.0);
+-  entry.Set("last_status", std::string());
+-  entry.Set("last_conclusion", std::string());
+-  entry.Set("last_error", std::string());
+-  entry.Set("last_excerpt", std::string());
+-  entry.Set("last_hash", std::string());
+-  entry.Set("last_hit", false);
+-  entry.Set("keyword", keyword_value);
+-  entry.Set("condition", condition);
+-  entry.Set("runs", base::ListValue());
+-  schedules_.Append(std::move(entry));
++  if (!existing) {
++    schedules_.Append(std::move(fresh_entry));
++  }
+   SaveSchedules();
+   NotifyState();
+   if (error_out) {
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index c81e9f3f4b90f..c9f9763bf52e6 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.22.0";
++inline constexpr char kZsuberaVersion[] = "0.23.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index cfbb58dea72d6..b35c12115abb3 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -543,6 +543,8 @@
+ 
+         <div class="row wrap">
+           <button id="sched-add" type="button" class="primary">娣诲姞</button>
++          <button id="sched-cancel-edit" type="button" hidden>鍙栨秷缂栬緫</button>
++          <button id="sched-reset-form" type="button" hidden>娓呯┖琛ㄥ崟</button>
+         </div>
+         <p id="sched-status" class="muted" aria-live="polite"></p>
+       </section>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 6055e76485f9f..889573b595793 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -475,6 +475,10 @@ function main() {
+       getRequiredElement<HTMLElement>('sched-weekly-field');
+   const schedWeekdayEls = Array.from(
+       document.querySelectorAll<HTMLInputElement>('.sched-weekday'));
++  const schedCancelEditEl =
++      getRequiredElement<HTMLButtonElement>('sched-cancel-edit');
++  const schedResetFormEl =
++      getRequiredElement<HTMLButtonElement>('sched-reset-form');
+   const schedOnlyChangeField =
+       getRequiredElement<HTMLElement>('sched-only-change-field');
+   const schedOnlyChangeEl =
+@@ -1847,6 +1851,14 @@ let bgQueueClearedNotice = false;
+ 
+       const actions = document.createElement('div');
+       actions.className = 'row wrap sched-actions';
++      const edit = document.createElement('button');
++      edit.type = 'button';
++      edit.className = 'sched-edit';
++      edit.textContent = '缂栬緫';
++      edit.title = '鎶婅繖鏉¤鍒掔殑璁剧疆濉洖涓婃柟琛ㄥ崟锛屼慨鏀瑰悗鐐广€屼繚瀛樹慨鏀广€嶏紱璁″垝鐨勮繍琛屽巻鍙蹭笌鍚敤鐘舵€佷細淇濈暀';
++      edit.addEventListener('click', () => {
++        startEditSchedule(s);
++      });
+       const toggle = document.createElement('button');
+       toggle.type = 'button';
+       toggle.className = 'sched-toggle';
+@@ -1883,9 +1895,9 @@ let bgQueueClearedNotice = false;
+           intentEl.focus();
+           templateStatusEl.textContent = '';
+         });
+-        actions.append(toggle, runNow, follow, remove);
++        actions.append(edit, toggle, runNow, follow, remove);
+       } else {
+-        actions.append(toggle, runNow, remove);
++        actions.append(edit, toggle, runNow, remove);
+       }
+       li.appendChild(actions);
+       schedListEl.appendChild(li);
+@@ -2142,6 +2154,64 @@ let bgQueueClearedNotice = false;
+     schedWeeklyField.hidden = !weekly;
+   }
+ 
++  // Schedule editing (0.23.0): clicking 缂栬緫 on a card fills the form and turns
++  // 娣诲姞 into 淇濆瓨淇敼; saving sends the same payload plus `id`, and the
++  // service updates the entry in place (run history / enabled state kept).
++  let editingScheduleId: string | null = null;
++  let schedWasEditing = false;
++  function setSchedEditMode(id: string | null, label?: string) {
++    editingScheduleId = id;
++    schedAddEl.textContent = id ? '淇濆瓨淇敼' : '娣诲姞';
++    schedCancelEditEl.hidden = !id;
++    schedResetFormEl.hidden = !id;
++    if (id) {
++      schedStatusEl.classList.remove('error');
++      schedStatusEl.textContent =
++          `姝ｅ湪缂栬緫璁″垝锛?{label || ''}锛堜慨鏀瑰悗鐐瑰嚮銆屼繚瀛樹慨鏀广€嶏級`;
++    }
++  }
++  function resetSchedForm() {
++    schedNameEl.value = '';
++    schedUrlEl.value = '';
++    schedIntentEl.value = '';
++    schedKeywordEl.value = '';
++  }
++  function startEditSchedule(s: ScheduleItem) {
++    showTab('schedules');
++    editingScheduleId = s.id;
++    schedKindEl.value = s.kind === 'watch' ? 'watch' : 'task';
++    schedKindEl.dispatchEvent(new Event('change', {bubbles: true}));
++    schedNameEl.value = s.name || '';
++    schedUrlEl.value = s.url || '';
++    schedIntentEl.value = s.intent || '';
++    schedConditionEl.value = s.condition || 'changed';
++    schedKeywordEl.value = s.keyword || '';
++    schedIntervalEl.value =
++        String(Math.max(1, Math.round((s.interval_ms || 3600000) / 60000)));
++    const mode = s.schedule_mode === 'daily' || s.schedule_mode === 'weekly' ?
++        s.schedule_mode : 'interval';
++    schedModeEl.value = mode;
++    schedModeEl.dispatchEvent(new Event('change', {bubbles: true}));
++    schedDailyTimeEl.value = s.daily_time || '09:00';
++    const days = Array.isArray(s.weekdays) ? s.weekdays : [];
++    for (const el of schedWeekdayEls) {
++      el.checked = days.includes(Number(el.value));
++      el.dispatchEvent(new Event('change', {bubbles: true}));
++    }
++    schedOnlyChangeEl.checked = Boolean(s.only_on_change);
++    schedHoldConfirmEl.checked = Boolean(s.hold_confirm);
++    setSchedEditMode(s.id, s.name || s.id);
++  }
++  schedCancelEditEl.addEventListener('click', () => {
++    setSchedEditMode(null);
++    resetSchedForm();
++    schedStatusEl.classList.remove('error');
++    schedStatusEl.textContent = '宸插彇娑堢紪杈?;
++  });
++  schedResetFormEl.addEventListener('click', () => {
++    resetSchedForm();
++  });
++
+   schedKindEl.addEventListener('change', syncSchedKind);
+   syncSchedKind();
+   schedModeEl.addEventListener('change', syncSchedMode);
+@@ -2158,6 +2228,10 @@ let bgQueueClearedNotice = false;
+       url: schedUrlEl.value.trim(),
+       interval_ms: Math.round(minutes * 60000),
+     };
++    if (editingScheduleId) {
++      payload['id'] = editingScheduleId;
++    }
++    schedWasEditing = editingScheduleId !== null;
+     if (schedModeEl.value === 'daily') {
+       payload['schedule_mode'] = 'daily';
+       payload['daily_time'] = schedDailyTimeEl.value || '09:00';
+@@ -2190,14 +2264,15 @@ let bgQueueClearedNotice = false;
+ 
+   addWebUiListener('schedule-result', (result: ScheduleResult) => {
+     if (result.ok) {
+-      schedStatusEl.textContent = '宸叉坊鍔狅紝灏嗘寜璁″垝鍦ㄦ祻瑙堝櫒杩涚▼鍐呰嚜鍔ㄦ墽琛?;
++      schedStatusEl.textContent = schedWasEditing ?
++          '宸蹭繚瀛樹慨鏀癸紝灏嗘寜鏂扮殑璁″垝鍦ㄦ祻瑙堝櫒杩涚▼鍐呰嚜鍔ㄦ墽琛? :
++          '宸叉坊鍔狅紝灏嗘寜璁″垝鍦ㄦ祻瑙堝櫒杩涚▼鍐呰嚜鍔ㄦ墽琛?;
+       schedStatusEl.classList.remove('error');
+-      schedNameEl.value = '';
+-      schedUrlEl.value = '';
+-      schedIntentEl.value = '';
+-      schedKeywordEl.value = '';
++      setSchedEditMode(null);
++      schedWasEditing = false;
++      resetSchedForm();
+     } else {
+-      schedStatusEl.textContent = result.error || '娣诲姞澶辫触';
++      schedStatusEl.textContent = result.error || (schedWasEditing ? '淇濆瓨淇敼澶辫触' : '娣诲姞澶辫触');
+       schedStatusEl.classList.add('error');
+     }
+   });

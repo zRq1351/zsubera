@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.23.0 — 2026-12-29
+
+### 定时任务 / 页面盯梢支持编辑
+- **服务端**：`AddSchedule` 新增对 `spec.id` 的处理：`id` 非空且能在 `schedules_` 中找到已有计划时**就地更新**该条目（找不到返回「要编辑的计划不存在（可能已被删除）」；只有新建才受 20 条上限限制）。更新保留 `id / created_at / enabled / last_run_ms / last_status / last_conclusion / last_error / last_excerpt / last_hash / last_hit / last_conclusion_hash / runs`，重写全部可编辑字段（name / kind / url / intent / interval_ms / schedule_mode / daily_time / weekdays / only_on_change / hold_confirm / keyword / condition），并按新设置（interval / daily / weekly）重算 `next_run_ms`；校验与归一化规则与新建完全一致（含 weekly 排序去重与错误文案）。
+- **前端**：每张计划卡片操作区新增「编辑」（`.sched-edit`）。点击 `startEditSchedule(s)` 把该计划的类型 / 名称 / 网址 / 意图 / 盯梢条件 / 关键词 / 间隔分钟 / 执行模式 / 时刻 / 星期复选 / 仅变化 / 挂起确认回填表单（切换 kind/mode 以更新字段可见性）；提交按钮文案改为「保存修改」，显示「取消编辑」「清空表单」与状态「正在编辑计划：<名称>（修改后点击「保存修改」）」。点击「保存修改」时 payload 带 `id`；`schedule-result` 成功后退出编辑态（按钮恢复「添加」、隐藏取消/清空、状态「已保存修改，将按新的计划在浏览器进程内自动执行」）并清空表单；校验失败时保留编辑态与已填内容并显示错误；「取消编辑」退出编辑态、清空表单并提示「已取消编辑」，不改动存储。
+- **测试**：新增 `scripts/m8_schededit_e2e.mjs`（**6/6 PASS**：点编辑把每日任务「每日摘要」回填表单并切到「保存修改」/「取消编辑」；保存后改为每周任务「每日摘要改」`[2,4,6] 07:45`，同 id/created_at、next_run 在周二/四/六 07:45、卡片「每周二、四、六 07:45」；立即运行后再编辑仅把时刻改成 06:30，runs 数量 / last_status / last_conclusion 保留且 next_run 重排到周二/四/六 06:30（晚于 last_run）；把每周盯梢「周五盯梢」编辑为 condition=contains / keyword=有货 / `[1..5]` / 11:15，id 不变、卡片 pill「盯梢 · 出现关键词「有货」」与 meta「每周一、二、三、四、五 11:15」；清空任务意图的非法编辑报「定时任务必须填写任务意图」且仍停留编辑态，取消编辑后存储不变；对不存在 id 编辑返回「要编辑的计划不存在」且不创建）。最终全量回归 **74 个 E2E 套件 / 518 处断言 PASS（TOTAL 74/74，0 FAIL）**，`eval-summary.mjs` 已重新生成；0.23.0 下 `m8_update_e2e` PASS。
+- **真实模型冒烟（DeepSeek `deepseek-flash`，凭据金库默认 Key）**：`REAL 0.23.0 SMOKE: PASS`（3/3）——先建每周任务「真实编辑冒烟」（周一/三/五 09:30），通过界面「编辑」把名称改为「真实编辑冒烟改」、时刻改为 08:15、星期改为周二/四/六并「保存修改」：同 id/created_at 就地更新、weekdays [2,4,6]、next_run 在周二/四/六 08:15、卡片显示「每周二、四、六 08:15」；对新计划点「立即运行」，真实模型后台执行完成（结论「星视 27Q / ¥2,399」）；随后 next_run 重排到下一个周二/四/六 08:15（实测 36 小时后）。
+- **限制（如实说明）**：编辑复用「添加」接口并带 `id`，没有独立的修改历史/审计版本记录；编辑覆盖设置但保留运行历史；kind 在 task 与 watch 之间切换时旧的 `last_conclusion` / `last_excerpt` 等字段保留不清；不重置 `last_conclusion_hash`（仅变化提醒仍与上一次结论比较）；单 profile 单写者，无并发冲突处理；每周模式的编辑同样依赖本地时区墙钟时刻（无 DST 处理）。
+- Chromium 补丁新增 `chromium-patches/0023-zsubera-0.23.0.patch`（4 个文件，+121 / -30，相对 0.22.0 提交 `5de06c3b11e4d` 的增量；`chromium/src` 提交 `951e4cb202815`，含功能提交 `f53cd3b0274bb`）。
+
 ## 0.22.0 — 2026-12-29
 
 ### 定时任务新增「每周固定几天」模式
