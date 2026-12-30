@@ -23,6 +23,7 @@
 //   --out <path>       defaults to release/update.json
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {featureHeadingsForVersion} from './release-notes.mjs';
 
@@ -88,6 +89,42 @@ const feed = {
   notes,
   published_at: new Date().toISOString(),
 };
+
+// Ed25519 feed signature (0.29): signs
+//   "zsubera-update-v1\n<version>\n<sha256>\n<size>\n<url>"
+// with the release signing key. The matching public key is embedded in
+// chrome/browser/agent/agent_updater.cc (kUpdateSigningPublicKeyB64).
+// Key lookup order: --signing-key <pem> -> ZSUBERA_UPDATE_SIGNING_KEY ->
+// ~/.zsubera/update-signing-key.pem. Pass --no-sign to force an unsigned feed.
+function loadSigningKey() {
+  if (process.argv.includes('--no-sign')) {
+    return null;
+  }
+  const explicit = argValue('--signing-key');
+  const envKey = process.env.ZSUBERA_UPDATE_SIGNING_KEY || '';
+  const candidates = [];
+  if (explicit) candidates.push(explicit);
+  if (envKey) candidates.push(envKey);
+  candidates.push(path.join(os.homedir(), '.zsubera', 'update-signing-key.pem'));
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return {path: candidate, key: crypto.createPrivateKey(fs.readFileSync(candidate, 'utf8'))};
+    }
+  }
+  if (explicit || envKey) {
+    fail('signing key not found: ' + (explicit || envKey));
+  }
+  return null;
+}
+const signing = loadSigningKey();
+if (signing) {
+  const message = Buffer.from(`zsubera-update-v1\n${version}\n${sha256}\n${stat.size}\n${url}`, 'utf8');
+  const signature = crypto.sign(null, message, signing.key);
+  feed.sig_alg = 'ed25519';
+  feed.signature = signature.toString('base64');
+} else {
+  console.warn('[make-update-feed] WARN: no Ed25519 signing key found (pass --signing-key or place ~/.zsubera/update-signing-key.pem); writing an UNSIGNED feed');
+}
 fs.mkdirSync(path.dirname(outPath), {recursive: true});
 fs.writeFileSync(outPath, JSON.stringify(feed, null, 2) + '\n', 'utf8');
 console.log(`[make-update-feed] version ${version}`);
@@ -95,3 +132,4 @@ console.log(`[make-update-feed] url     ${url}`);
 console.log(`[make-update-feed] sha256  ${sha256}`);
 console.log(`[make-update-feed] size    ${stat.size}`);
 console.log(`[make-update-feed] feed    ${outPath}`);
+console.log(`[make-update-feed] signed  ${feed.signature ? 'yes (ed25519, key ' + signing.path + ')' : 'no'}`);

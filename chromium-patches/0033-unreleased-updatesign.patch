@@ -1,0 +1,371 @@
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index 4153f483d7fd3..192f4d2bcf7d4 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -90,6 +90,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+   registry->RegisterBooleanPref(kOnboardingDonePref, false);
+   registry->RegisterStringPref(kUpdateFeedUrlPref, std::string());
++  registry->RegisterBooleanPref(kUpdateRequireSignedPref, false);
+   registry->RegisterStringPref(kNotifyWebhookUrlPref, std::string());
+ }
+ 
+@@ -232,6 +233,20 @@ void SaveUpdateFeedUrl(Profile* profile, const std::string& url) {
+   profile->GetPrefs()->SetString(kUpdateFeedUrlPref, url);
+ }
+ 
++bool GetUpdateRequireSigned(Profile* profile) {
++  if (!profile) {
++    return false;
++  }
++  return profile->GetPrefs()->GetBoolean(kUpdateRequireSignedPref);
++}
++
++void SetUpdateRequireSigned(Profile* profile, bool require_signed) {
++  if (!profile) {
++    return;
++  }
++  profile->GetPrefs()->SetBoolean(kUpdateRequireSignedPref, require_signed);
++}
++
+ std::string GetNotifyWebhookUrl(Profile* profile) {
+   if (!profile) {
+     return std::string();
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 587b6637e69bb..f6dfd908d4511 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -102,6 +102,11 @@ inline constexpr char kReportExportDirPref[] =
+ // finishes or skips it (the "reopen onboarding" button resets it to false).
+ inline constexpr char kOnboardingDonePref[] = "zsubera.agent.onboarding_done";
+ inline constexpr char kUpdateFeedUrlPref[] = "zsubera.updater.feed_url";
++// When true, update feeds without a valid Ed25519 signature are rejected
++// (0.29). Default false: unsigned feeds still work but are reported as
++// unsigned in the update panel.
++inline constexpr char kUpdateRequireSignedPref[] =
++    "zsubera.updater.require_signed";
+ // Built-in update feed: the latest published GitHub Release's update.json.
+ // Used when no custom feed URL is saved in preferences.
+ inline constexpr char kDefaultUpdateFeedUrl[] =
+@@ -274,6 +279,8 @@ bool GetOnboardingDone(Profile* profile);
+ // Releases latest update.json) when no custom URL is saved.
+ std::string GetUpdateFeedUrl(Profile* profile);
+ void SaveUpdateFeedUrl(Profile* profile, const std::string& url);
++bool GetUpdateRequireSigned(Profile* profile);
++void SetUpdateRequireSigned(Profile* profile, bool require_signed);
+ void SaveOnboardingDone(Profile* profile, bool done);
+ 
+ }  // namespace zsubera
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index a655b39f18a49..e137aa2f104e9 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -107,6 +107,8 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("read_only", zsubera::GetReadOnlyMode(profile));
+   dict.Set("encrypt_local_data", zsubera::GetEncryptLocalData(profile));
+   dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
++  dict.Set("update_require_signed",
++           zsubera::GetUpdateRequireSigned(profile));
+   dict.Set("notify_webhook_url", zsubera::GetNotifyWebhookUrl(profile));
+   dict.Set("app_version", zsubera::AgentUpdater::CurrentVersion());
+   return dict;
+@@ -202,6 +204,10 @@ void AgentUIHandler::RegisterMessages() {
+       "clearApprovalMemory",
+       base::BindRepeating(&AgentUIHandler::HandleClearApprovalMemory,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setUpdateRequireSigned",
++      base::BindRepeating(&AgentUIHandler::HandleSetUpdateRequireSigned,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "resolvePlan", base::BindRepeating(&AgentUIHandler::HandleResolvePlan,
+                                          base::Unretained(this)));
+@@ -806,9 +812,24 @@ void AgentUIHandler::OnUpdateChecked(zsubera::AgentUpdateInfo info) {
+   result.Set("url", info.url);
+   result.Set("sha256", info.sha256);
+   result.Set("size", static_cast<double>(info.size));
++  result.Set("signed_feed", info.signed_feed);
+   FireWebUIListener("update-check-result", result);
+ }
+ 
++void AgentUIHandler::HandleSetUpdateRequireSigned(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  if (args.empty() || !args[0].is_bool()) {
++    FireWebUIListener("update-require-signed-saved",
++                      BuildSettingsResult(false, "无效的签名校验参数"));
++    return;
++  }
++  zsubera::SetUpdateRequireSigned(profile, args[0].GetBool());
++  FireWebUIListener("update-require-signed-saved",
++                    BuildSettingsResult(true, ""));
++  PushSettings();
++}
++
+ void AgentUIHandler::HandleCheckUpdate(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_updater.cc b/chrome/browser/agent/agent_updater.cc
+index 7f580d5513141..e2990e8338703 100644
+--- a/chrome/browser/agent/agent_updater.cc
++++ b/chrome/browser/agent/agent_updater.cc
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/base64.h"
+ #include "base/base_paths.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
+@@ -22,6 +23,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/version.h"
++#include "chrome/browser/agent/agent_settings.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "crypto/secure_hash.h"
+ #include "net/base/load_flags.h"
+@@ -31,6 +33,7 @@
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
++#include "third_party/boringssl/src/include/openssl/curve25519.h"
+ #include "url/gurl.h"
+ #include "url/url_constants.h"
+ 
+@@ -40,6 +43,44 @@ namespace {
+ 
+ constexpr size_t kMaxFeedBytes = 1024 * 1024;
+ 
++// Ed25519 update-feed signing (0.29). The public key is raw 32 bytes, base64.
++// Canonical signed message:
++//   "zsubera-update-v1\n<version>\n<sha256 lowercase>\n<size>\n<url>"
++// Generated by scripts/update-signing-key.mjs and signed by
++// scripts/make-update-feed.mjs when the private key file is available.
++constexpr char kUpdateSigningPublicKeyB64[] =
++    "5tEByfEcF87ZGa6W1jk+UC1BZwfch9yIRSczr1kM7OQ=";
++constexpr char kUpdateFeedSignaturePrefix[] = "zsubera-update-v1";
++
++bool VerifyUpdateFeedSignature(const std::string& version,
++                               const std::string& sha256_lower,
++                               int64_t size,
++                               const std::string& url,
++                               const std::string& signature_b64) {
++  if (signature_b64.empty()) {
++    return false;
++  }
++  std::string public_key;
++  std::string signature;
++  if (!base::Base64Decode(kUpdateSigningPublicKeyB64, &public_key) ||
++      public_key.size() != 32) {
++    return false;
++  }
++  if (!base::Base64Decode(signature_b64, &signature) ||
++      signature.size() != ED25519_SIGNATURE_LEN) {
++    return false;
++  }
++  const std::string message =
++      base::StrCat({kUpdateFeedSignaturePrefix, "\n", version, "\n",
++                    sha256_lower, "\n", base::NumberToString(size), "\n",
++                    url});
++  return ED25519_verify(
++             reinterpret_cast<const uint8_t*>(message.data()),
++             message.size(),
++             reinterpret_cast<const uint8_t*>(signature.data()),
++             reinterpret_cast<const uint8_t*>(public_key.data())) == 1;
++}
++
+ // Allows https feeds anywhere and http feeds only for loopback (local testing).
+ bool IsAllowedFeedUrl(const GURL& url) {
+   if (!url.is_valid()) {
+@@ -211,6 +252,46 @@ void AgentUpdater::Check(const std::string& feed_url, CheckCallback callback) {
+                 size_val && size_val->is_int()) {
+               info.size = size_val->GetInt();
+             }
++            // Ed25519 signature (0.29): when the feed carries `signature`
++            // (with sig_alg="ed25519"), verify it before trusting any version
++            // or download URL. Unsigned feeds keep working unless the user
++            // enabled 「仅接受带签名的更新清单」.
++            const std::string* signature = parsed->FindString("signature");
++            const std::string* sig_alg = parsed->FindString("sig_alg");
++            const bool has_signature = signature && !signature->empty();
++            if (has_signature) {
++              if (!url_str || !IsAllowedFeedUrl(GURL(*url_str)) || !sha256 ||
++                  !IsHexSha256(*sha256)) {
++                info.ok = false;
++                info.error =
++                    "更新源格式错误：需要 https 的 url 与 64 位十六进制 sha256";
++                std::move(callback).Run(std::move(info));
++                return;
++              }
++              const std::string alg = sig_alg ? *sig_alg : std::string();
++              const bool verified =
++                  alg == "ed25519" &&
++                  VerifyUpdateFeedSignature(*version,
++                                            base::ToLowerASCII(*sha256),
++                                            info.size, *url_str, *signature);
++              if (!verified) {
++                info.ok = false;
++                info.has_update = false;
++                info.error =
++                    "更新源签名校验失败：更新清单可能被篡改，已拒绝使用";
++                std::move(callback).Run(std::move(info));
++                return;
++              }
++              info.signed_feed = true;
++            } else if (self && self->profile_ &&
++                       GetUpdateRequireSigned(self->profile_)) {
++              info.ok = false;
++              info.has_update = false;
++              info.error =
++                  "已开启「仅接受带签名的更新清单」，但更新源未提供 Ed25519 签名";
++              std::move(callback).Run(std::move(info));
++              return;
++            }
+             info.ok = true;
+             const base::Version current(info.current_version);
+             const base::Version latest(*version);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 9e463254c3e7a..9de96a8adaf22 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -36,6 +36,9 @@ struct AgentUpdateInfo {
+   std::string url;
+   std::string sha256;
+   int64_t size = 0;
++  // True when the feed carried a valid Ed25519 signature (sig_alg="ed25519")
++  // verified with the embedded update signing public key (0.29).
++  bool signed_feed = false;
+ };
+ 
+ // Lightweight update checker/downloader for Zsubera.
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index b2653cc2e98f6..778ee6143ee05 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -662,17 +662,22 @@
+ 
+       <section class="panel" id="update-panel">
+         <h2>软件更新</h2>
+-        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256；当前构建尚未做代码签名，请只使用可信的更新源。</p>
++        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256。官方 update.json 带 Ed25519 签名（<code>sig_alg=ed25519</code> + <code>signature</code>，覆盖版本、SHA-256、大小与下载地址），客户端用内置公钥验签，验签失败会拒绝使用该清单；未签名清单默认仍接受但会在结果中标注，可勾选下方「仅接受带签名的更新清单」强制拒绝。当前安装包尚未做代码签名，请只使用可信的更新源。</p>
+         <div class="field">
+           <label for="update-feed-url">更新源地址（留空或使用默认即为 GitHub Releases 最新 update.json）</label>
+           <input id="update-feed-url" type="text" spellcheck="false"
+               placeholder="https://github.com/zRq1351/zsubera/releases/latest/download/update.json">
+         </div>
++        <label class="check">
++          <input id="update-require-signed" type="checkbox"> 仅接受带 Ed25519 签名的更新清单（拒绝未签名清单）
++        </label>
+         <div class="row wrap">
+           <button id="update-check" type="button">检查更新</button>
+           <button id="update-install" type="button" class="primary" hidden>下载并安装</button>
++          <button id="update-require-signed-save" type="button">保存签名校验设置</button>
+         </div>
+         <p id="update-status" class="muted" aria-live="polite"></p>
++        <p id="update-require-signed-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
+       <section class="panel" id="policy-panel">
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 78a84ec2dc145..aca6b67e1d3d6 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -314,6 +314,7 @@ interface AgentSettings {
+   completion_price_per_million?: number;
+   onboarding_done?: boolean;
+   update_feed_url?: string;
++  update_require_signed?: boolean;
+   notify_webhook_url?: string;
+   app_version?: string;
+   report_auto_export?: boolean;
+@@ -801,6 +802,12 @@ function main() {
+       getRequiredElement<HTMLButtonElement>('update-install');
+   const updateStatusEl =
+       getRequiredElement<HTMLParagraphElement>('update-status');
++  const updateRequireSignedEl =
++      getRequiredElement<HTMLInputElement>('update-require-signed');
++  const updateRequireSignedSaveEl =
++      getRequiredElement<HTMLButtonElement>('update-require-signed-save');
++  const updateRequireSignedStatusEl =
++      getRequiredElement<HTMLParagraphElement>('update-require-signed-status');
+ 
+   interface PendingUpdate {
+     version: string;
+@@ -4141,6 +4148,7 @@ let bgQueueClearedNotice = false;
+     encryptLocalSaveEl.disabled = busy;
+     notifySaveEl.disabled = busy;
+     costSaveEl.disabled = busy;
++    updateRequireSignedSaveEl.disabled = busy;
+   }
+ 
+   // Provider presets (Unreleased): fill the OpenAI-compatible Base URL and
+@@ -4243,6 +4251,7 @@ let bgQueueClearedNotice = false;
+   if (document.activeElement !== updateFeedUrlEl) {
+     updateFeedUrlEl.value = settings.update_feed_url || '';
+   }
++  updateRequireSignedEl.checked = settings.update_require_signed === true;
+   if (document.activeElement !== notifyWebhookEl) {
+     notifyWebhookEl.value = settings.notify_webhook_url || '';
+   }
+@@ -5169,10 +5178,37 @@ let bgQueueClearedNotice = false;
+     chrome.send('checkUpdate', [updateFeedUrlEl.value.trim()]);
+   });
+ 
++  updateRequireSignedSaveEl.addEventListener('click', () => {
++    if (settingsBusy) {
++      return;
++    }
++    setSettingsBusy(true);
++    updateRequireSignedStatusEl.textContent = '正在保存…';
++    updateRequireSignedStatusEl.classList.remove('error');
++    chrome.send('setUpdateRequireSigned', [updateRequireSignedEl.checked]);
++  });
++
++  addWebUiListener('update-require-signed-saved',
++                   (result: SettingsSavedResult) => {
++                     setSettingsBusy(false);
++                     if (result.ok) {
++                       updateRequireSignedStatusEl.textContent =
++                           updateRequireSignedEl.checked ?
++                           '更新签名校验设置已保存：仅接受带 Ed25519 签名的更新清单' :
++                           '更新签名校验设置已保存：接受未签名清单（仅提示）';
++                       updateRequireSignedStatusEl.classList.remove('error');
++                     } else {
++                       updateRequireSignedStatusEl.textContent =
++                           result.error || '保存签名校验设置失败';
++                       updateRequireSignedStatusEl.classList.add('error');
++                     }
++                     chrome.send('getSettings');
++                   });
++
+   addWebUiListener('update-check-result', (result: {
+     ok?: boolean; has_update?: boolean; error?: string;
+     current_version?: string; latest_version?: string; notes?: string;
+-    url?: string; sha256?: string; size?: number;
++    url?: string; sha256?: string; size?: number; signed_feed?: boolean;
+   }) => {
+     updaterBusy = false;
+     updateCheckEl.disabled = false;
+@@ -5187,7 +5223,8 @@ let bgQueueClearedNotice = false;
+     if (!result.has_update) {
+       updateStatusEl.classList.remove('error');
+       updateStatusEl.textContent =
+-          `已是最新版本（当前 ${result.current_version || ''}）`;
++          `已是最新版本（当前 ${result.current_version || ''}` +
++          `${result.signed_feed ? '，清单签名校验通过' : ''}）`;
+       return;
+     }
+     pendingUpdate = {
+@@ -5200,7 +5237,10 @@ let bgQueueClearedNotice = false;
+     updateStatusEl.classList.remove('error');
+     updateStatusEl.textContent =
+         `发现新版本 ${result.latest_version}（当前 ${result.current_version}${mb}）。` +
+-        (result.notes ? ` 更新说明：${result.notes}` : '');
++        (result.notes ? ` 更新说明：${result.notes}` : '') +
++        (result.signed_feed ?
++             ' 清单签名校验通过（Ed25519）。' :
++             ' 清单未签名（仅校验 HTTPS 与 SHA-256）。');
+     updateInstallEl.hidden = false;
+   });
+ 
