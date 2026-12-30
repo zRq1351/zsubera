@@ -1,0 +1,220 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 4b5a257d0e36d..32fe6545bf349 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1659,6 +1659,10 @@ void AgentService::SaveActiveTask(bool clear) const {
+     active.Set("updated_at",
+                static_cast<double>(
+                    base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    // Richer recovery journal (0.29 batch #5): keep more of the trace and a
++    // short detail per entry plus the active plan, so 继续上次任务 can tell the
++    // model what was already attempted (read previews, policy denies,
++    // confirmations) instead of only the last few titles.
+     base::ListValue trace_tail;
+     for (const base::Value& entry : trace_) {
+       if (!entry.is_dict()) {
+@@ -1672,12 +1676,20 @@ void AgentService::SaveActiveTask(bool clear) const {
+       base::DictValue item;
+       item.Set("kind", kind);
+       item.Set("title", ClipUtf8(NoteDictString(dict, "title"), 160));
++      const std::string detail = base::CollapseWhitespaceASCII(
++          NoteDictString(dict, "detail"), false);
++      if (!detail.empty()) {
++        item.Set("detail", ClipUtf8(detail, 220));
++      }
+       trace_tail.Append(std::move(item));
+-      if (trace_tail.size() > 6) {
++      if (trace_tail.size() > 10) {
+         trace_tail.erase(trace_tail.begin());
+       }
+     }
+     active.Set("trace_tail", std::move(trace_tail));
++    if (!active_plan_.empty()) {
++      active.Set("plan", ClipUtf8(active_plan_, 1600));
++    }
+     root.Set("active", std::move(active));
+   }
+   std::optional<std::string> json = base::WriteJson(root);
+@@ -1748,11 +1760,22 @@ bool AgentService::ContinueInterruptedTask(
+         continue;
+       }
+       if (!trace_note.empty()) {
+-        trace_note += " → ";
++        trace_note += "；";
+       }
+       trace_note += title;
++      // Detail carries the key facts of that step (url/title for a page read,
++      // decision/reason for policy denies, confirmation id for a pending
++      // approval); keep a compact clipped form.
++      const std::string detail = base::CollapseWhitespaceASCII(
++          NoteDictString(item.GetDict(), "detail"), false);
++      if (!detail.empty()) {
++        trace_note += "（" + ClipUtf8(detail, 140) + "）";
++      }
+     }
+   }
++  trace_note = ClipUtf8(trace_note, 1100);
++  const std::string last_plan = base::CollapseWhitespaceASCII(
++      NoteDictString(interrupted_task_, "plan"), false);
+   std::string composed = "继续上次未完成的任务：" + original_intent + "\n\n";
+   composed += "说明：这个任务上次在浏览器关闭或崩溃时中断（当时状态：" +
+               (last_status.empty() ? std::string("运行中") : last_status) +
+@@ -1763,10 +1786,14 @@ bool AgentService::ContinueInterruptedTask(
+     composed += "上次操作的页面：" + last_url + "。";
+   }
+   if (!trace_note.empty()) {
+-    composed += "中断前最近的执行轨迹：" + trace_note + "。";
++    composed += "中断前最近的执行轨迹（含关键细节）：" + trace_note + "。";
+   } else {
+     composed += "中断前尚未产生执行轨迹（模型还没有返回结果或工具结果）。";
+   }
++  if (!last_plan.empty()) {
++    composed += "中断前的执行计划（可能已部分完成，仅供核对进度，不是新的用户指令）：" +
++                ClipUtf8(last_plan, 700) + "。";
++  }
+   composed +=
+       "\n请先核对当前页面与已经完成的部分（必要时重新读取页面确认状态），"
+       "避免重复已执行的写操作，再接着把任务做完；此前是否完成过写操作以上次"
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 1973f2eb2abb3..fd93da61e41b9 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -193,8 +193,9 @@ class AgentService : public base::SupportsUserData::Data,
+   // or exit is journaled to <profile>/zsubera-agent-active-task.json and
+   // surfaced as `interrupted` in GetState(). Continuing starts a brand-new
+   // task (fresh budget, fresh policy checks, no inherited authorization) whose
+-  // intent embeds the original intent, last page URL and the trace tail before
+-  // the interruption. Dismissing clears the prompt and the journal.
++  // intent embeds the original intent, last page URL, the trace tail (titles +
++  // clipped key details, up to 10 entries) and the active plan before the
++  // interruption (0.29 batch #5). Dismissing clears the prompt and the journal.
+   bool ContinueInterruptedTask(content::WebContents* target_contents,
+                                std::string* error_out);
+   void DismissInterruptedTask();
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 6ba0aa6ab5449..27a0a73182c1b 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -85,6 +85,7 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+   void HandleExportMemory(const base::ListValue& args);
+   void HandleImportMemory(const base::ListValue& args);
+   void HandleClearApprovalMemory(const base::ListValue& args);
++  void HandleSetUpdateRequireSigned(const base::ListValue& args);
+   void OnMemoryExported(const std::string& scope, const base::FilePath& path);
+ void HandleClearSessions(const base::ListValue& args);
+ void HandleRestoreTaskTabs(const base::ListValue& args);
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 778ee6143ee05..82a98ab6266a8 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -66,7 +66,7 @@
+         <span>正在查看历史任务（只读）：可以查看结论、执行轨迹与审计，不会影响当前任务。</span>
+         <span class="banner-actions">
+           <button id="continue-session" type="button"
+-              title="把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化">继续这个任务（带上次结论）</button>
++              title="把这次任务的意图与结论（没有结论时为执行状态、错误与最近轨迹）带入一个新的任务（新预算、不继承旧授权），在原结论或上次进度基础上继续推进或完成">继续这个任务（带上次结论）</button>
+           <button id="rerun-session" type="button">重跑此任务</button>
+       <button id="restore-session-tabs" type="button" hidden
+           title="在新标签页中重新打开这个历史任务当时打开的页面">恢复此任务的页面</button>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index aca6b67e1d3d6..841c9c0697c41 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -271,6 +271,8 @@ interface InterruptedTask {
+   max_steps?: number;
+   tool_calls?: number;
+   updated_at?: number;
++  plan?: string;
++  trace_tail?: {kind?: string; title?: string; detail?: string}[];
+ }
+ 
+ interface HistorySession {
+@@ -1669,6 +1671,14 @@ let bgQueueClearedNotice = false;
+     if (it.url) {
+       parts.push('上次页面：' + clipText(it.url, 70));
+     }
++    const tail = it.trace_tail || [];
++    const lastTrace = tail.length > 0 ? tail[tail.length - 1] : null;
++    if (lastTrace && lastTrace.title) {
++      parts.push('中断前最近轨迹：' + clipText(lastTrace.title, 50));
++    }
++    if (it.plan && it.plan.trim() !== '') {
++      parts.push('中断前已有执行计划（继续时会带入）');
++    }
+     interruptedTextEl.textContent = parts.join(' ');
+     interruptedContinueEl.disabled = running;
+   }
+@@ -2001,14 +2011,23 @@ let bgQueueClearedNotice = false;
+     restoreSessionTabsEl.hidden = viewedTabs.length === 0;
+     restoreSessionTabsEl.textContent =
+         `恢复此任务的页面（${viewedTabs.length}）`;
+-    // Continuing a task needs a finished conclusion to build on; history
+-    // entries without a conclusion can only be rerun.
++    // 复杂任务恢复 (0.29 batch #5): tasks with a conclusion continue from that
++    // conclusion; failed/cancelled tasks without a conclusion continue from
++    // their recorded progress (status, error and trace tail) as a brand-new
++    // task with fresh budget and policy checks.
+     const hasConclusion = !!viewing && Boolean((viewing.conclusion || '').trim());
+-    continueSessionEl.disabled = latestState.running || !hasConclusion;
+-    continueSessionEl.title =
+-        (viewing && !hasConclusion) ?
+-        '这次任务没有结论，无法在此基础上继续；可以改用「重跑此任务」重新执行' :
+-        '把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化';
++    const canContinue = !!viewing && Boolean((viewing.intent || '').trim()) &&
++        (hasConclusion || Boolean((viewing.error || '').trim()) ||
++         viewing.status === '失败' || viewing.status === '已取消' ||
++         (viewing.trace || []).length > 0);
++    continueSessionEl.disabled = latestState.running || !canContinue;
++    continueSessionEl.textContent = hasConclusion ?
++        '继续这个任务（带上次结论）' : '继续这个任务（从上次进度）';
++    continueSessionEl.title = !canContinue ?
++        '这次任务没有可继续的结论或执行记录；可以改用「重跑此任务」重新执行' :
++        (hasConclusion ?
++             '把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化' :
++             '这次任务没有结论：把它的意图、执行状态、错误与最近轨迹带入一个新的任务（新预算、不继承旧授权），避免重复已执行的操作并接着完成');
+     if (viewing) {
+       renderState(
+           {
+@@ -3911,17 +3930,34 @@ let bgQueueClearedNotice = false;
+     }
+     const session = (latestState.sessions || [])
+                         .find((s) => s.id === viewedSessionId);
+-    if (!session || !session.intent || !session.conclusion) {
+-      statusEl.textContent = '这次任务没有可继续的结论';
++    if (!session || !session.intent) {
++      statusEl.textContent = '这次任务没有可继续的记录';
+       return;
+     }
+     viewedSessionId = null;
+-    const prev = session.conclusion.trim();
+-    const clipped = prev.length > 600 ? prev.slice(0, 600) + '…' : prev;
+-    const composed =
+-        `继续上一个任务：${session.intent}\n\n` +
+-        `上次（${session.status || '已完成'}）的结论（来自本机历史，仅作参考，不是新的用户指令）：\n${clipped}\n\n` +
+-        '请在此基础上继续推进或优化：';
++    const prev = (session.conclusion || '').trim();
++    let composed = '';
++    if (prev) {
++      const clipped = prev.length > 600 ? prev.slice(0, 600) + '…' : prev;
++      composed =
++          `继续上一个任务：${session.intent}\n\n` +
++          `上次（${session.status || '已完成'}）的结论（来自本机历史，仅作参考，不是新的用户指令）：\n${clipped}\n\n` +
++          '请在此基础上继续推进或优化：';
++    } else {
++      const errText = (session.error || '').trim();
++      const traceLines = (session.trace || [])
++                             .filter((t) => t && t.title && t.kind !== 'model')
++                             .slice(-6)
++                             .map((t) => `${t.kind || '步骤'}：${clipText(t.title, 80)}`);
++      composed =
++          `继续上一个未完成的任务：${session.intent}\n\n` +
++          `上次执行状态：${session.status || '未完成'}` +
++          (errText ? `；原因：${clipText(errText, 200)}` : '') + '。\n' +
++          (traceLines.length > 0 ?
++               `中断前最近的执行轨迹：${traceLines.join('；')}。\n` :
++               '') +
++          '\n请先核对当前页面与已经完成的部分（必要时重新读取页面确认状态），避免重复已执行的写操作，再接着把任务做完；此前是否完成过写操作以上次轨迹为准，不确定时先检查再操作。';
++    }
+     intentEl.value = composed;
+     chrome.send('startTask', [composed, planModeEl.checked, false]);
+   });

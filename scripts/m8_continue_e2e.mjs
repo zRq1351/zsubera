@@ -8,8 +8,8 @@
 //     (marked as local-history reference, not a new user instruction);
 //   - the continuation is a brand-new task: new session, fresh budget, the
 //     model receives the composed intent and the task finishes normally;
-//   - without a conclusion the continuation is refused with a hint instead of
-//     starting a task.
+//   - without a conclusion the task is continued from its recorded progress
+//     (status/error/trace) as a fresh task (0.29 batch #5; previously refused).
 //
 // Usage: node scripts/m8_continue_e2e.mjs
 import {spawn, spawnSync} from 'node:child_process';
@@ -296,17 +296,22 @@ async function main() {
     if (openedEmpty) {
       await sleep(400);
       const before = calls.length;
+      const view = await ac.ev(READ);
       await ac.ev(`(() => { document.querySelector('#continue-session').click(); return true; })()`);
-      await sleep(600);
-      const after = await ac.ev(READ);
-      const noNewCall = calls.length === before;
-      check('a history task without a conclusion cannot be continued (button disabled, hint, no task started)',
-            noNewCall && after.continueDisabled &&
-            after.continueTitle.includes('没有结论') && after.bannerHidden === false,
-            JSON.stringify({noNewCall, disabled: after.continueDisabled,
-                            title: after.continueTitle.slice(0, 24), openedEmpty}));
+      const after = await waitUi(ac, (s) => s.intent.includes('继续上一个未完成的任务：无结论任务') &&
+          s.bannerHidden, 8000);
+      const contText = calls.slice(before).map((c) => (c.messages || [])
+          .filter((m) => m.role === 'user').map((m) => String(m.content || '')).join('\n')).join('\n');
+      const startedNew = calls.length > before;
+      check('a history task without a conclusion continues from recorded progress (from-progress button enabled, new task starts with 状态/轨迹 context)',
+            !view.continueDisabled && startedNew && after.bannerHidden &&
+            contText.includes('继续上一个未完成的任务：无结论任务：触发空结论') &&
+            contText.includes('上次执行状态：') &&
+            contText.includes('避免重复已执行的写操作'),
+            JSON.stringify({startedNew, bannerHidden: after.bannerHidden, viewDisabled: view.continueDisabled,
+                            snippet: contText.slice(0, 120)}));
     } else {
-      check('a history task without a conclusion cannot be continued (button disabled, hint, no task started)',
+      check('a history task without a conclusion continues from recorded progress (from-progress button enabled, new task starts with 状态/轨迹 context)',
             false, 'empty-conclusion history entry not found: ' +
                 JSON.stringify({chips: s2.chips, status: s2.status, conclusion: s2.conclusion.slice(0, 30)}));
     }
