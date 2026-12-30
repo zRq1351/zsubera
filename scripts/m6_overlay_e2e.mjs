@@ -362,8 +362,10 @@ async function main() {
       ow: outerWidth, oh: outerHeight, iw: innerWidth, ih: innerHeight,
     })`));
     const contentTop = Math.round(geom.sy + Math.max(geom.oh - geom.ih, 80));
-    const insideX = Math.round(geom.sx + (geom.ow - geom.iw) + geom.iw - 120);
-    const insideY = Math.round(contentTop + 200);
+    const insideX = Math.round(geom.sx + (geom.ow - geom.iw) + geom.iw - 60);
+    // Click empty header space on the right of the overlay (non-interactive),
+    // not a fixed y inside the composer that may land on option checkboxes.
+    const insideY = Math.round(contentTop + 20);
     osClick(chrome.pid, insideX, insideY);
     await sleep(450);
     const stateAfterInside = await overlayCdp.evaluate('document.visibilityState');
@@ -407,6 +409,7 @@ async function main() {
       const el = document.querySelector('#intent');
       el.value = ${JSON.stringify(INTENT)};
       el.dispatchEvent(new Event('input', {bubbles: true}));
+      document.querySelector('#isolate-mode').checked = false;
       document.querySelector('#start').click();
       return true;
     })()`);

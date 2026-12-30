@@ -1,0 +1,1062 @@
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 330d18ddf3049..99b1d042aebff 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -511,6 +511,16 @@ void AgentUIHandler::HandleStartTask(const base::ListValue& args) {
+     Profile* profile = Profile::FromWebUI(web_ui());
+     zsubera::AgentService::GetForProfile(profile)->StartIsolatedTask(
+         intent, plan_first);
++    // Starting an isolated task from the floating overlay should also get the
++    // overlay out of the way, just like the normal start path below.
++    content::WebContents* contents = web_ui()->GetWebContents();
++    if (BrowserWindowInterface* owner =
++            webui::GetBrowserWindowInterface(contents)) {
++      if (auto* coordinator =
++              ZsuberaAgentSidePanelCoordinator::From(owner)) {
++        coordinator->HideOverlayIfShowing(contents);
++      }
++    }
+     return;
+   }
+   content::WebContents* web_contents = web_ui()->GetWebContents();
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index a701662d699aa..507d7945218b6 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.2";
++inline constexpr char kZsuberaVersion[] = "0.30.3";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 4b4030d9ba562..d321fbd0ffe02 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -33,6 +33,7 @@
+     </header>
+ 
+     <div id="view-task">
++
+       <section id="setup-banner" class="banner" hidden>
+         <span>尚未配置模型 API Key：完成一次新手引导（约 30 秒）即可开始使用；也可以继续依赖环境变量。</span>
+         <span class="banner-actions">
+@@ -132,173 +133,7 @@
+         </div>
+       </section>
+ 
+-      <section id="smart-suggestions" class="assist-card" aria-live="polite">
+-        <div class="assist-head">
+-          <h2>页面智能建议</h2>
+-          <span id="page-insights-summary" class="muted" aria-live="polite">正在分析当前页面…</span>
+-          <button id="page-insights-refresh" type="button"
+-              title="重新读取当前普通网页标签页的本地页面特征并生成建议（只读、不调用模型、不修改页面）">刷新建议</button>
+-        </div>
+-        <p class="muted assist-desc">根据当前页面的本地统计（文字量、标题、表格、价格、链接、表单、语言）推荐一键任务；只分析页面结构，不把页面内容发给模型，点击建议才会开始任务。</p>
+-        <div id="suggestion-chips" class="suggestion-chips" aria-live="polite"></div>
+-      </section>
+-
+-      <section id="research-board" class="assist-card" aria-live="polite">
+-        <div class="assist-head">
+-          <h2>多标签研究</h2>
+-          <span id="research-status" class="muted" aria-live="polite"></span>
+-          <button id="research-refresh-tabs" type="button"
+-              title="重新列出当前窗口中已打开的 http/https 网页标签页">刷新标签页</button>
+-          <button id="research-start" type="button" class="primary"
+-              title="把勾选的 2–5 个页面作为来源，生成一个带来源编号与 Markdown 对比表格要求的全新任务">开始对比研究</button>
+-        </div>
+-        <p class="muted assist-desc">勾选 2–5 个已打开的网页标签页，一键生成带来源编号与对比表格要求的研究任务；这里只列出页面标题与网址，页面内容由 Agent 通过只读工具读取，不会自动批准任何写操作。</p>
+-        <div id="research-tab-list" class="research-tab-list" aria-live="polite"></div>
+-      </section>
+-
+-      <div id="template-row" class="template-row">
+-        <span class="muted">任务模板：</span>
+-        <div id="template-list" class="template-list" aria-live="polite"></div>
+-        <button id="template-save" type="button"
+-            title="把输入框里当前的意图保存为模板，下次点一下即可填入（保存在当前浏览器配置文件中，重启后仍可用）">保存当前意图为模板</button>
+-        <span id="template-status" class="muted" aria-live="polite"></span>
+-      </div>
+-      <div id="template-fill" class="template-row" hidden>
+-        <span class="muted" id="template-fill-title">填写模板参数：</span>
+-        <div id="template-fill-fields" class="template-list"></div>
+-        <button id="template-fill-apply" type="button" class="primary">填入任务</button>
+-        <button id="template-fill-cancel" type="button">取消</button>
+-        <span id="template-fill-status" class="muted" aria-live="polite"></span>
+-      </div>
+-
+-      <div id="site-notes-row" class="template-row">
+-        <span class="muted">站点记忆：</span>
+-        <select id="site-notes-filter" hidden title="按站点筛选站点记忆"></select>
+-        <div id="site-notes-list" class="template-list" aria-live="polite"></div>
+-        <span id="site-note-status" class="muted" aria-live="polite"></span>
+-      </div>
+-      <div id="site-note-editor" class="template-row" hidden>
+-        <span class="muted">编辑站点记忆：</span>
+-        <input id="site-note-edit-input" type="text" maxlength="120" autocomplete="off"
+-            placeholder="修改这条站点偏好（最长约 100 个汉字）">
+-        <button id="site-note-save" type="button" class="primary">保存</button>
+-        <button id="site-note-cancel" type="button">取消</button>
+-      </div>
+-
+-      <div id="global-notes-row" class="template-row" hidden>
+-        <span class="muted">全局记忆（跨站点长期偏好，自动注入所有非隔离任务，最多 10 条）：</span>
+-        <div id="global-notes-list" class="template-list" aria-live="polite"></div>
+-        <span id="global-note-status" class="muted" aria-live="polite"></span>
+-      </div>
+-      <div id="global-note-add-row" class="template-row">
+-        <span class="muted">手动添加全局记忆：</span>
+-        <input id="global-note-input" type="text" maxlength="120" autocomplete="off"
+-            placeholder="输入长期偏好，例如：回答先给一句话结论">
+-        <button id="global-note-add" type="button">添加全局记忆</button>
+-      </div>
+-      <div id="global-note-editor" class="template-row" hidden>
+-        <input id="global-note-edit-input" type="text" maxlength="120" autocomplete="off"
+-            placeholder="修改这条全局记忆（最长约 100 个汉字）">
+-        <button id="global-note-save" type="button" class="primary">保存</button>
+-        <button id="global-note-cancel" type="button">取消</button>
+-      </div>
+-
+-      <div id="budget-row" hidden>
+-        <span id="budget-text" class="muted" aria-live="off"></span>
+-        <span id="usage-text" class="muted" aria-live="off" hidden></span>
+-      </div>
+-
+-      <section id="stream-card" hidden>
+-        <div class="stream-head"><span class="stream-dot" aria-hidden="true"></span>模型正在输出</div>
+-        <pre id="stream-text" class="stream-text"></pre>
+-      </section>
+-
+-      <section id="queue-row" hidden>
+-        <div class="row wrap">
+-          <span class="muted">任务队列（当前任务结束后按顺序自动开始，最多 5 个）：</span>
+-          <div id="queue-list" class="strip" aria-live="polite"></div>
+-        </div>
+-      </section>
+-
+-      <section id="steer-row" hidden>
+-        <label for="steer-input">给正在运行的任务补充指令（Agent 会在下一步模型调用时看到；不会绕过任何确认与策略护栏）</label>
+-        <div class="row">
+-          <input id="steer-input" type="text" autocomplete="off"
+-              placeholder="例如：只看黑色款，并把结论写成三点">
+-          <button id="steer-send" type="button">发送补充指令</button>
+-        </div>
+-        <p id="steer-status" class="muted" aria-live="polite"></p>
+-      </section>
+-
+-      <section id="background-card" hidden>
+-        <div class="bg-head">
+-          <h2>后台任务 <span id="bg-status" class="status-pill" aria-live="polite"></span></h2>
+-          <button id="bg-cancel" type="button" class="danger" hidden
+-              title="只取消后台任务，不影响前台任务">取消后台任务</button>
+-        </div>
+-        <p id="bg-intent" class="muted"></p>
+-        <p id="bg-budget" class="muted"></p>
+-        <div id="bg-queue-row" class="row wrap" hidden>
+-          <span id="bg-queue" class="muted"></span>
+-          <button id="bg-queue-clear" type="button" title="清空所有等待运行的后台任务">清空排队</button>
+-        </div>
+-        <div id="bg-stream-row" class="bg-stream" hidden>
+-          <span class="stream-dot" aria-hidden="true"></span>
+-          <span id="bg-stream-text"></span>
+-        </div>
+-        <div id="bg-confirm" hidden>
+-          <p id="bg-confirm-summary"></p>
+-          <div class="row">
+-            <button id="bg-approve" type="button" class="primary">允许执行</button>
+-            <button id="bg-reject" type="button">拒绝</button>
+-            <span id="bg-confirm-countdown" class="muted"></span>
+-          </div>
+-        </div>
+-        <div id="bg-takeover" hidden>
+-          <p id="bg-takeover-reason"></p>
+-          <p class="muted">后台任务需要人工处理（验证码 / 登录等）：请切换到它打开的后台标签页完成操作后点下方按钮继续。</p>
+-          <button id="bg-resume" type="button" class="primary">已处理，继续后台任务</button>
+-        </div>
+-        <div id="bg-conclusion-card" hidden>
+-          <div id="bg-conclusion" class="markdown"></div>
+-        </div>
+-        <details id="bg-trace-details" class="disclosure" hidden>
+-          <summary>后台任务执行轨迹 <span id="bg-trace-count" class="muted"></span>
+-            <span class="disclosure-hint">仅在需要时展开查看</span></summary>
+-          <ol id="bg-trace"></ol>
+-        </details>
+-      </section>
+-
+-      <section id="task-center" class="assist-card" aria-live="polite">
+-        <div class="assist-head">
+-          <h2>任务中心</h2>
+-          <span id="tc-summary" class="muted" aria-live="polite"></span>
+-        </div>
+-        <div class="tc-grid">
+-          <div class="tc-item" id="tc-foreground">
+-            <span class="tc-label">前台任务</span>
+-            <span id="tc-fg-text" class="muted">空闲</span>
+-            <button id="tc-fg-cancel" type="button" class="danger" hidden
+-                title="停止当前正在运行的前台任务（不会取消后台任务与排队任务）">停止前台</button>
+-          </div>
+-          <div class="tc-item" id="tc-background">
+-            <span class="tc-label">后台任务</span>
+-            <span id="tc-bg-text" class="muted">空闲</span>
+-            <button id="tc-bg-cancel" type="button" class="danger" hidden
+-                title="取消当前后台任务（不影响前台任务；若队列中还有任务会自动接着运行）">取消后台</button>
+-          </div>
+-          <div class="tc-item tc-item-wide" id="tc-queue">
+-            <span class="tc-label">后台排队</span>
+-            <div id="tc-queue-list" class="tc-queue-list" aria-live="polite"></div>
+-          </div>
+-          <div class="tc-item tc-item-wide" id="tc-schedules">
+-            <span class="tc-label">自动化</span>
+-            <span id="tc-automation-text" class="muted"></span>
+-          </div>
+-        </div>
+-      </section>
+-
+-      <section id="confirm-card" hidden>
++<section id="confirm-card" hidden>
+         <h2>需要你确认</h2>
+         <p id="confirm-summary"></p>
+         <ul id="confirm-fields"></ul>
+@@ -315,7 +150,7 @@
+         </div>
+       </section>
+ 
+-      <section id="takeover-card" hidden>
++<section id="takeover-card" hidden>
+         <h2>需要人工接管</h2>
+         <p id="takeover-reason"></p>
+         <p class="muted">请在该任务的受控标签页中手动完成验证码 / 登录 / 二次验证等操作，完成后点击下方按钮继续任务。等待期间任务暂停，不计入执行时长。</p>
+@@ -324,7 +159,7 @@
+         </div>
+       </section>
+ 
+-      <section id="plan-card" hidden>
++<section id="plan-card" hidden>
+         <h2>执行计划（待你审阅）</h2>
+         <div id="plan-content" class="markdown"></div>
+         <textarea id="plan-edit" rows="6" hidden
+@@ -336,7 +171,7 @@
+         </div>
+       </section>
+ 
+-      <section id="active-plan-card" hidden>
++<section id="active-plan-card" hidden>
+         <div class="active-plan-head">
+           <h2 id="active-plan-title">执行计划（执行中，模型可更新）</h2>
+           <span id="active-plan-progress" class="plan-progress-text" hidden></span>
+@@ -349,45 +184,245 @@
+         <div id="active-plan-content" class="markdown"></div>
+       </section>
+ 
+-      <section id="conclusion-card" hidden>
++<section id="queue-row" hidden>
++        <div class="row wrap">
++          <span class="muted">任务队列（当前任务结束后按顺序自动开始，最多 5 个）：</span>
++          <div id="queue-list" class="strip" aria-live="polite"></div>
++        </div>
++      </section>
++
++<section id="steer-row" hidden>
++        <label for="steer-input">给正在运行的任务补充指令（Agent 会在下一步模型调用时看到；不会绕过任何确认与策略护栏）</label>
++        <div class="row">
++          <input id="steer-input" type="text" autocomplete="off"
++              placeholder="例如：只看黑色款，并把结论写成三点">
++          <button id="steer-send" type="button">发送补充指令</button>
++        </div>
++        <p id="steer-status" class="muted" aria-live="polite"></p>
++      </section>
++
++<section id="stream-card" hidden>
++        <div class="stream-head"><span class="stream-dot" aria-hidden="true"></span>模型正在输出</div>
++        <pre id="stream-text" class="stream-text"></pre>
++      </section>
++
++<section id="conclusion-card" hidden>
+         <h2>结论</h2>
+         <div id="conclusion" class="markdown"></div>
+       </section>
+ 
+-      <div id="remember-conclusion-row" class="row wrap" hidden>
++<div id="remember-conclusion-row" class="row wrap" hidden>
+         <button id="remember-conclusion" type="button"
+             title="把本次任务的结论（摘要，最多约 280 字节）保存为当前网页所在站点的「站点记忆」；以后在该网站发起的任务会自动带入，可在上方「站点记忆」中编辑或删除">把结论记到当前站点</button>
+         <span class="muted">保存后出现在上方「站点记忆」，仅对同一网站生效</span>
+       </div>
+ 
+-      <section id="downloads-card" hidden>
++<div id="budget-row" hidden>
++        <span id="budget-text" class="muted" aria-live="off"></span>
++        <span id="usage-text" class="muted" aria-live="off" hidden></span>
++      </div>
++
++<section id="downloads-card" hidden>
+         <h2>本次下载</h2>
+         <ul id="downloads" class="downloads-list"></ul>
+       </section>
+ 
+-      <div id="export-row" class="row wrap" hidden>
++<div id="export-row" class="row wrap" hidden>
+         <button id="export-report" type="button">导出报告（Markdown）</button>
+         <button id="open-export-folder" type="button"
+             title="在资源管理器中打开最近一次报告的导出目录">打开所在文件夹</button>
+         <span id="export-status" class="muted" aria-live="polite"></span>
+       </div>
+ 
+-      <div id="undo-row" class="row wrap" hidden>
++<div id="undo-row" class="row wrap" hidden>
+         <button id="undo-write" type="button">撤销上一步写入</button>
+         <span class="muted undo-hint">回滚点：恢复刚填写的输入框/下拉选项（页面跳转或关闭后失效）</span>
+       </div>
+ 
+-      <details id="trace-section" class="disclosure" hidden>
++<details id="trace-section" class="disclosure" hidden>
+         <summary>执行轨迹 <span id="trace-count" class="muted"></span>
+           <span class="disclosure-hint">仅在需要时展开查看</span></summary>
+         <ol id="trace"></ol>
+       </details>
+ 
+-      <details id="audit-section" class="disclosure" hidden>
++<details id="audit-section" class="disclosure" hidden>
+         <summary>审计回放（agentd 权威链） <span id="audit-count" class="muted"></span>
+           <span class="disclosure-hint">仅在需要时展开查看</span></summary>
+         <ol id="audit"></ol>
+       </details>
++
++<section id="background-card" hidden>
++        <div class="bg-head">
++          <h2>后台任务 <span id="bg-status" class="status-pill" aria-live="polite"></span></h2>
++          <button id="bg-cancel" type="button" class="danger" hidden
++              title="只取消后台任务，不影响前台任务">取消后台任务</button>
++        </div>
++        <p id="bg-intent" class="muted"></p>
++        <p id="bg-budget" class="muted"></p>
++        <div id="bg-queue-row" class="row wrap" hidden>
++          <span id="bg-queue" class="muted"></span>
++          <button id="bg-queue-clear" type="button" title="清空所有等待运行的后台任务">清空排队</button>
++        </div>
++        <div id="bg-stream-row" class="bg-stream" hidden>
++          <span class="stream-dot" aria-hidden="true"></span>
++          <span id="bg-stream-text"></span>
++        </div>
++        <div id="bg-confirm" hidden>
++          <p id="bg-confirm-summary"></p>
++          <div class="row">
++            <button id="bg-approve" type="button" class="primary">允许执行</button>
++            <button id="bg-reject" type="button">拒绝</button>
++            <span id="bg-confirm-countdown" class="muted"></span>
++          </div>
++        </div>
++        <div id="bg-takeover" hidden>
++          <p id="bg-takeover-reason"></p>
++          <p class="muted">后台任务需要人工处理（验证码 / 登录等）：请切换到它打开的后台标签页完成操作后点下方按钮继续。</p>
++          <button id="bg-resume" type="button" class="primary">已处理，继续后台任务</button>
++        </div>
++        <div id="bg-conclusion-card" hidden>
++          <div id="bg-conclusion" class="markdown"></div>
++        </div>
++        <details id="bg-trace-details" class="disclosure" hidden>
++          <summary>后台任务执行轨迹 <span id="bg-trace-count" class="muted"></span>
++            <span class="disclosure-hint">仅在需要时展开查看</span></summary>
++          <ol id="bg-trace"></ol>
++        </details>
++      </section>
++
++      <section id="smart-suggestions" class="assist-card task-collapsible" data-default-collapsed-narrow="false" data-collapsed="false" aria-live="polite">
++        <div class="assist-head task-collapse-head">
++          <h2>页面智能建议</h2>
++          <span id="page-insights-summary" class="muted" aria-live="polite">正在分析当前页面…</span>
++          <span class="assist-head-actions">
++            <button id="page-insights-refresh" type="button"
++                title="重新读取当前普通网页标签页的本地页面特征并生成建议（只读、不调用模型、不修改页面）">刷新建议</button>
++          </span>
++          <button id="smart-suggestions-toggle" type="button" class="collapse-toggle"
++              aria-expanded="true" aria-controls="smart-suggestions-body"
++              aria-label="展开或收起页面智能建议" title="展开或收起"></button>
++        </div>
++        <div id="smart-suggestions-body" class="assist-body">
++          <p class="muted assist-desc">根据当前页面的本地统计（文字量、标题、表格、价格、链接、表单、语言）推荐一键任务；只分析页面结构，不把页面内容发给模型，点击建议才会开始任务。</p>
++          <div id="suggestion-chips" class="suggestion-chips" aria-live="polite"></div>
++        </div>
++      </section>
++
++      <section id="research-board" class="assist-card task-collapsible" data-default-collapsed-narrow="true" data-collapsed="false" aria-live="polite">
++        <div class="assist-head task-collapse-head">
++          <h2>多标签研究</h2>
++          <span id="research-status" class="muted" aria-live="polite"></span>
++          <span class="assist-head-actions">
++            <button id="research-refresh-tabs" type="button"
++                title="重新列出当前窗口中已打开的 http/https 网页标签页">刷新标签页</button>
++            <button id="research-start" type="button" class="primary"
++                title="把勾选的 2–5 个页面作为来源，生成一个带来源编号与 Markdown 对比表格要求的全新任务">开始对比研究</button>
++          </span>
++          <button id="research-board-toggle" type="button" class="collapse-toggle"
++              aria-expanded="true" aria-controls="research-board-body"
++              aria-label="展开或收起多标签研究" title="展开或收起"></button>
++        </div>
++        <div id="research-board-body" class="assist-body">
++          <p class="muted assist-desc">勾选 2–5 个已打开的网页标签页，一键生成带来源编号与对比表格要求的研究任务；这里只列出页面标题与网址，页面内容由 Agent 通过只读工具读取，不会自动批准任何写操作。</p>
++          <div id="research-tab-list" class="research-tab-list" aria-live="polite"></div>
++        </div>
++      </section>
++
++      <section id="template-memory-card" class="assist-card task-collapsible" data-default-collapsed-narrow="true" data-collapsed="false">
++        <div class="assist-head task-collapse-head">
++          <h2>模板与记忆</h2>
++          <span id="template-memory-summary" class="muted" aria-live="polite"></span>
++          <button id="template-memory-toggle" type="button" class="collapse-toggle"
++              aria-expanded="true" aria-controls="template-memory-body"
++              aria-label="展开或收起模板与记忆" title="展开或收起"></button>
++        </div>
++        <div id="template-memory-body" class="assist-body template-memory-body">
++          <div id="template-row" class="template-row">
++            <span class="muted">任务模板：</span>
++            <div id="template-list" class="template-list" aria-live="polite"></div>
++            <button id="template-save" type="button"
++                title="把输入框里当前的意图保存为模板，下次点一下即可填入（保存在当前浏览器配置文件中，重启后仍可用）">保存当前意图为模板</button>
++            <span id="template-status" class="muted" aria-live="polite"></span>
++          </div>
++
++          <div id="template-fill" class="template-row" hidden>
++            <span class="muted" id="template-fill-title">填写模板参数：</span>
++            <div id="template-fill-fields" class="template-list"></div>
++            <button id="template-fill-apply" type="button" class="primary">填入任务</button>
++            <button id="template-fill-cancel" type="button">取消</button>
++            <span id="template-fill-status" class="muted" aria-live="polite"></span>
++          </div>
++
++          <div id="site-notes-row" class="template-row">
++            <span class="muted">站点记忆：</span>
++            <select id="site-notes-filter" hidden title="按站点筛选站点记忆"></select>
++            <div id="site-notes-list" class="template-list" aria-live="polite"></div>
++            <span id="site-note-status" class="muted" aria-live="polite"></span>
++          </div>
++
++          <div id="site-note-editor" class="template-row" hidden>
++            <span class="muted">编辑站点记忆：</span>
++            <input id="site-note-edit-input" type="text" maxlength="120" autocomplete="off"
++                placeholder="修改这条站点偏好（最长约 100 个汉字）">
++            <button id="site-note-save" type="button" class="primary">保存</button>
++            <button id="site-note-cancel" type="button">取消</button>
++          </div>
++
++          <div id="global-notes-row" class="template-row" hidden>
++            <span class="muted">全局记忆（跨站点长期偏好，自动注入所有非隔离任务，最多 10 条）：</span>
++            <div id="global-notes-list" class="template-list" aria-live="polite"></div>
++            <span id="global-note-status" class="muted" aria-live="polite"></span>
++          </div>
++
++          <div id="global-note-add-row" class="template-row">
++            <span class="muted">手动添加全局记忆：</span>
++            <input id="global-note-input" type="text" maxlength="120" autocomplete="off"
++                placeholder="输入长期偏好，例如：回答先给一句话结论">
++            <button id="global-note-add" type="button">添加全局记忆</button>
++          </div>
++
++          <div id="global-note-editor" class="template-row" hidden>
++            <input id="global-note-edit-input" type="text" maxlength="120" autocomplete="off"
++                placeholder="修改这条全局记忆（最长约 100 个汉字）">
++            <button id="global-note-save" type="button" class="primary">保存</button>
++            <button id="global-note-cancel" type="button">取消</button>
++          </div>
++        </div>
++      </section>
++
++      <section id="task-center" class="assist-card task-collapsible" data-default-collapsed-narrow="true" data-collapsed="false" aria-live="polite">
++        <div class="assist-head task-collapse-head">
++          <h2>任务中心</h2>
++          <span id="tc-summary" class="muted" aria-live="polite"></span>
++          <button id="task-center-toggle" type="button" class="collapse-toggle"
++              aria-expanded="true" aria-controls="task-center-body"
++              aria-label="展开或收起任务中心" title="展开或收起"></button>
++        </div>
++        <div id="task-center-body" class="assist-body">
++          <div class="tc-grid">
++            <div class="tc-item" id="tc-foreground">
++              <span class="tc-label">前台任务</span>
++              <span id="tc-fg-text" class="muted">空闲</span>
++              <button id="tc-fg-cancel" type="button" class="danger" hidden
++                  title="停止当前正在运行的前台任务（不会取消后台任务与排队任务）">停止前台</button>
++            </div>
++            <div class="tc-item" id="tc-background">
++              <span class="tc-label">后台任务</span>
++              <span id="tc-bg-text" class="muted">空闲</span>
++              <button id="tc-bg-cancel" type="button" class="danger" hidden
++                  title="取消当前后台任务（不影响前台任务；若队列中还有任务会自动接着运行）">取消后台</button>
++            </div>
++            <div class="tc-item tc-item-wide" id="tc-queue">
++              <span class="tc-label">后台排队</span>
++              <div id="tc-queue-list" class="tc-queue-list" aria-live="polite"></div>
++            </div>
++            <div class="tc-item tc-item-wide" id="tc-schedules">
++              <span class="tc-label">自动化</span>
++              <span id="tc-automation-text" class="muted"></span>
++            </div>
++          </div>
++        </div>
++      </section>
+     </div>
+ 
+     <div id="view-settings" hidden>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index d9c642ad56611..251645c6afef9 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -887,29 +887,38 @@ input::placeholder {
+ /* ---- Budget, queue and steer --------------------------------------------- */
+ 
+ #budget-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px;
+   margin: 0;
+ }
+ 
+ #budget-text {
+   display: inline-block;
++  max-width: 100%;
+   padding: 4px 10px;
+   border-radius: 8px;
+   border: 1px solid var(--agent-border);
+   background: var(--agent-card);
+   font-size: 11.5px;
++  line-height: 1.5;
+   color: var(--agent-muted);
++  overflow-wrap: anywhere;
+ }
+ 
+ #usage-text {
+   display: inline-block;
+-  margin-left: 6px;
+-  margin-top: 4px;
++  max-width: 100%;
++  margin: 0;
+   padding: 4px 10px;
+   border-radius: 8px;
+   border: 1px solid var(--agent-border);
+   background: var(--agent-card);
+   font-size: 11.5px;
++  line-height: 1.5;
+   color: var(--agent-muted);
++  overflow-wrap: anywhere;
+ }
+ 
+ #usage-text[hidden] {
+@@ -2657,3 +2666,408 @@ code {
+   padding: 1px 6px;
+   font-size: 11px;
+ }
++
++/* ---- Collapsible secondary groups & narrow sidebar task layout (0.30.3) ---- */
++
++.task-collapsible {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++}
++
++.task-collapsible > .assist-body {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  min-width: 0;
++}
++
++.task-collapsible[data-collapsed='true'] > .assist-body {
++  display: none;
++}
++
++.task-collapsible .assist-head > .muted {
++  flex: 1 1 120px;
++  min-width: 0;
++}
++
++.assist-head-actions {
++  display: inline-flex;
++  flex: none;
++  align-items: center;
++  gap: 6px;
++  margin-left: auto;
++}
++
++.task-collapsible .assist-head-actions button:first-of-type {
++  margin-left: 0;
++}
++
++.collapse-toggle {
++  flex: none;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  width: 26px;
++  min-width: 26px;
++  min-height: 26px;
++  padding: 0;
++  border: none;
++  border-radius: 50%;
++  background: transparent;
++  color: var(--agent-muted);
++  cursor: pointer;
++}
++
++.collapse-toggle::before {
++  content: '\25b8';
++  font-size: 12px;
++  line-height: 1;
++  transform-origin: center;
++  transition: transform 100ms ease;
++}
++
++.collapse-toggle[aria-expanded='true']::before {
++  transform: rotate(90deg);
++}
++
++.collapse-toggle:hover:not(:disabled) {
++  background: var(--agent-input-bg);
++  color: var(--agent-fg);
++}
++
++.template-memory-body {
++  gap: 10px;
++}
++
++@media (max-width: 640px) {
++  /* The outer #app had 10px padding AND #view-task another 10px; keep one
++     slim gutter so cards get 344px out of a 360px sidebar. */
++  #app {
++    padding: 0 0 12px;
++    gap: 0;
++  }
++
++  header {
++    margin: 0;
++  }
++
++  #view-task {
++    padding: 8px 8px 20px;
++    gap: 8px;
++  }
++
++  .assist-card {
++    margin: 0;
++    padding: 8px 10px;
++  }
++
++  .task-collapsible {
++    padding: 8px 10px;
++    gap: 6px;
++  }
++
++  .task-collapsible .assist-head {
++    display: grid;
++    grid-template-columns: auto minmax(0, 1fr) auto;
++    align-items: center;
++    column-gap: 6px;
++    row-gap: 8px;
++    min-height: 26px;
++  }
++
++  .task-collapsible .assist-head h2 {
++    grid-column: 1;
++    grid-row: 1;
++    margin: 0;
++    font-size: 13px;
++    font-weight: 600;
++    line-height: 20px;
++    white-space: nowrap;
++  }
++
++  .task-collapsible .assist-head > .muted {
++    grid-column: 2;
++    grid-row: 1;
++    min-width: 0;
++    overflow: hidden;
++    text-overflow: ellipsis;
++    white-space: nowrap;
++    font-size: 11px;
++    line-height: 18px;
++  }
++
++  .task-collapsible .assist-head button:first-of-type,
++  .task-collapsible .assist-head-actions {
++    margin-left: 0;
++  }
++
++  .assist-head-actions {
++    grid-column: 1 / -1;
++    grid-row: 2;
++    justify-self: start;
++    gap: 6px;
++  }
++
++  .assist-head-actions button {
++    min-height: 25px;
++    padding: 2px 7px;
++    font-size: 11px;
++    border-radius: 6px;
++    white-space: nowrap;
++  }
++
++  .task-collapsible[data-collapsed='true'] .assist-head-actions {
++    display: none;
++  }
++
++  .task-collapsible .collapse-toggle {
++    grid-column: 3;
++    grid-row: 1;
++    width: 24px;
++    min-width: 24px;
++    min-height: 24px;
++  }
++
++  .task-collapsible .assist-desc {
++    display: none;
++  }
++
++  .composer {
++    padding: 10px;
++    gap: 8px;
++    border-radius: 10px;
++  }
++
++  .composer-sub {
++    display: none;
++  }
++
++  .composer-head label {
++    font-size: 13px;
++  }
++
++  #intent {
++    height: 60px;
++    min-height: 60px;
++    max-height: 200px;
++    padding: 8px 10px;
++    font-size: 13px;
++  }
++
++  .composer-actions .action-group button {
++    min-height: 30px;
++    padding: 4px 10px;
++    font-size: 12px;
++  }
++
++  .composer-options {
++    flex-direction: row;
++    flex-wrap: wrap;
++    align-items: center;
++    gap: 2px 12px;
++  }
++
++  .composer-options .check {
++    gap: 4px;
++    padding: 2px 0;
++    font-size: 11.5px;
++  }
++
++  .composer-options > button {
++    flex: 0 0 100%;
++    min-height: 24px;
++    font-size: 11.5px;
++    text-align: left;
++  }
++
++  #confirm-card,
++  #takeover-card,
++  #plan-card,
++  #active-plan-card {
++    padding: 10px;
++    border-radius: 10px;
++  }
++
++  #conclusion-card {
++    padding: 10px 11px;
++    gap: 6px;
++    border-radius: 10px;
++  }
++
++  #conclusion.markdown {
++    font-size: 13px;
++    line-height: 1.65;
++  }
++
++  .markdown h1,
++  .markdown h2,
++  .markdown h3,
++  .markdown h4 {
++    font-size: 13.5px;
++    line-height: 1.45;
++  }
++
++  .markdown a {
++    color: var(--agent-accent);
++    overflow-wrap: anywhere;
++  }
++
++  #budget-row {
++    font-size: 11px;
++    line-height: 1.5;
++  }
++
++  #budget-text {
++    padding: 3px 8px;
++    font-size: 11px;
++  }
++
++  .template-memory-body {
++    gap: 8px;
++  }
++
++  .template-memory-body .template-row {
++    gap: 5px;
++    padding-top: 6px;
++    border-top: 1px solid var(--agent-border);
++  }
++
++  .template-memory-body .template-row:first-child {
++    padding-top: 0;
++    border-top: none;
++  }
++
++  .template-memory-body .template-row > .muted:first-child {
++    font-size: 12px;
++  }
++
++  .template-memory-body .template-item {
++    max-width: 100%;
++  }
++
++  .template-memory-body .template-chip {
++    font-size: 11.5px;
++  }
++
++  #smart-suggestions .suggestion-chips {
++    gap: 6px;
++  }
++
++  #smart-suggestions .suggestion-chip {
++    flex-direction: row;
++    align-items: center;
++    padding: 4px 9px;
++    border-radius: 999px;
++  }
++
++  #smart-suggestions .suggestion-chip strong {
++    font-size: 12px;
++    font-weight: 500;
++  }
++
++  #smart-suggestions .suggestion-chip span {
++    display: none;
++  }
++
++  .research-tab-list {
++    gap: 4px;
++    max-height: 180px;
++  }
++
++  .research-tab {
++    flex-wrap: nowrap;
++    gap: 6px;
++    padding: 4px;
++  }
++
++  .research-tab-title {
++    flex: 1 1 auto;
++    overflow: hidden;
++    text-overflow: ellipsis;
++    white-space: nowrap;
++    font-size: 12px;
++  }
++
++  .research-tab-url {
++    display: none;
++  }
++
++  .tc-grid {
++    grid-template-columns: minmax(0, 1fr);
++    gap: 6px;
++    margin-top: 0;
++  }
++
++  .tc-item {
++    padding: 5px 7px;
++    font-size: 11.5px;
++  }
++
++  .markdown pre {
++    max-width: 100%;
++    overflow-x: auto;
++    font-size: 11.5px;
++  }
++
++  #trace,
++  #audit {
++    max-height: 260px;
++    overflow-y: auto;
++  }
++}
++
++/* In a 360px sidebar, a 4–6 column Markdown table crushes every column into
++   single-character columns. Render each row as a compact labelled card list
++   instead (keeps the <table> element in the DOM). */
++@media (max-width: 520px) {
++  .markdown table {
++    display: block;
++    width: 100%;
++    border: none;
++    background: transparent;
++    overflow: visible;
++  }
++
++  .markdown thead {
++    display: none;
++  }
++
++  .markdown tbody {
++    display: flex;
++    flex-direction: column;
++    gap: 6px;
++  }
++
++  .markdown tbody tr {
++    display: block;
++    padding: 6px 9px;
++    border: 1px solid var(--agent-border);
++    border-radius: 8px;
++    background: var(--agent-card);
++    break-inside: avoid;
++  }
++
++  .markdown tbody td {
++    display: block;
++    width: auto;
++    padding: 2px 0;
++    border: none;
++    background: transparent;
++    font-size: 12.5px;
++    line-height: 1.5;
++    overflow-wrap: anywhere;
++  }
++
++  .markdown tbody td[data-label]::before {
++    content: attr(data-label) ':\00a0';
++    color: var(--agent-muted);
++    font-size: 11.5px;
++    font-weight: 500;
++    margin-right: 2px;
++  }
++
++  .markdown tbody td:not([data-label])::before {
++    content: none;
++  }
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 81a342d1137b1..adf7e0b00bcaf 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -1530,7 +1530,8 @@ let bgQueueClearedNotice = false;
+         const table = document.createElement('table');
+         const thead = document.createElement('thead');
+         const headRow = document.createElement('tr');
+-        for (const cellText of parseRow(line)) {
++        const headerLabels = parseRow(line);
++        for (const cellText of headerLabels) {
+           const th = document.createElement('th');
+           appendInline(th, cellText);
+           headRow.append(th);
+@@ -1541,11 +1542,14 @@ let bgQueueClearedNotice = false;
+         const tbody = document.createElement('tbody');
+         while (i < lines.length && at(i).trim() && at(i).includes('|')) {
+           const tr = document.createElement('tr');
+-          for (const cellText of parseRow(at(i))) {
++          const rowCells = parseRow(at(i));
++          rowCells.forEach((cellText, cellIndex) => {
+             const td = document.createElement('td');
++            const label = (headerLabels[cellIndex] || '').trim();
++            if (label) td.dataset['label'] = label;
+             appendInline(td, cellText);
+             tr.append(td);
+-          }
++          });
+           tbody.append(tr);
+           i++;
+         }
+@@ -2298,6 +2302,7 @@ let bgQueueClearedNotice = false;
+       const urlEl = document.createElement('span');
+       urlEl.className = 'research-tab-url muted';
+       urlEl.textContent = tab.url;
++      label.title = `${titleEl.textContent || ''}\n${tab.url}`;
+       label.append(box, titleEl, urlEl);
+       researchTabListEl.appendChild(label);
+     }
+@@ -2459,6 +2464,67 @@ let bgQueueClearedNotice = false;
+     chrome.send('getState');
+   });
+ 
++  // Secondary task-page groups collapse into compact header rows (default
++  // collapsed in narrow sidebar mode, expanded on wide pages) so the composer
++  // and the live/conclusion cards stay reachable without a long scroll.
++  const taskCollapsibleCards = Array.from(
++      document.querySelectorAll<HTMLElement>('.task-collapsible'));
++  const setTaskCardCollapsed = (card: HTMLElement, collapsed: boolean) => {
++    card.dataset['collapsed'] = collapsed ? 'true' : 'false';
++    const toggle = card.querySelector<HTMLButtonElement>('.collapse-toggle');
++    if (toggle) {
++      toggle.setAttribute('aria-expanded', String(!collapsed));
++    }
++  };
++  for (const card of taskCollapsibleCards) {
++    const head = card.querySelector<HTMLElement>('.task-collapse-head');
++    const toggle = card.querySelector<HTMLButtonElement>('.collapse-toggle');
++    toggle?.addEventListener('click', (event) => {
++      event.stopPropagation();
++      setTaskCardCollapsed(card, card.dataset['collapsed'] !== 'true');
++    });
++    head?.addEventListener('click', (event) => {
++      const target = event.target as HTMLElement | null;
++      if (target?.closest('.assist-head-actions, button, input, select, a')) {
++        return;
++      }
++      setTaskCardCollapsed(card, card.dataset['collapsed'] !== 'true');
++    });
++  }
++  let lastNarrowCollapsible: boolean | null = null;
++  const syncTaskCollapsibleMode = () => {
++    const narrow = window.innerWidth <= 640;
++    if (narrow === lastNarrowCollapsible) return;
++    lastNarrowCollapsible = narrow;
++    for (const card of taskCollapsibleCards) {
++      const defaultCollapsed = narrow &&
++          card.dataset['defaultCollapsedNarrow'] === 'true';
++      setTaskCardCollapsed(card, defaultCollapsed);
++    }
++  };
++  syncTaskCollapsibleMode();
++  window.addEventListener('resize', syncTaskCollapsibleMode);
++
++  const templateMemorySummaryEl =
++      getRequiredElement<HTMLSpanElement>('template-memory-summary');
++  const updateTemplateMemorySummary = () => {
++    const countItems = (id: string) =>
++        document.getElementById(id)?.querySelectorAll('.template-item')
++            .length || 0;
++    templateMemorySummaryEl.textContent =
++        `模板 ${countItems('template-list')} · ` +
++        `站点 ${countItems('site-notes-list')} · ` +
++        `全局 ${countItems('global-notes-list')}`;
++  };
++  updateTemplateMemorySummary();
++  for (const id of ['template-list', 'site-notes-list', 'global-notes-list']) {
++    const list = document.getElementById(id);
++    if (list) {
++      new MutationObserver(updateTemplateMemorySummary)
++          .observe(list, {childList: true});
++    }
++  }
++
+   function renderSessions(state: AgentState) {
+     sessionStrip.replaceChildren();
+     const sessions = state.sessions || [];
