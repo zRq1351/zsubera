@@ -236,7 +236,7 @@ async function main() {
     const settingsOk = snap.viewSettingsShown && snap.settingsDisplay === 'grid' &&
         cols.length === 2 && cols[0] === '240px' && cols[1] === '680px' &&
         snap.settingsGap === '48px' && snap.navPosition === 'sticky' &&
-        snap.navRect[2] === 240 && snap.navCount === 11 &&
+        snap.navRect[2] === 240 && snap.navCount === 12 &&
         snap.chromeSettingsHref === 'chrome://settings' &&
         JSON.stringify(snap.navActive) === '["settings-llm"]' && snap.navFirstH === 40 &&
         snap.navActiveBg !== 'rgba(0, 0, 0, 0)' &&
