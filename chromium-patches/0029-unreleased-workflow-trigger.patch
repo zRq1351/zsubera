@@ -1,0 +1,467 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index c11f84c63b9dc..f51b17e313802 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -3160,10 +3160,14 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   if (!existing && schedules_.size() >= 20) {
+     return fail("最多保存 20 个定时任务或页面盯梢");
+   }
+-  const std::string kind =
+-      DictString(spec, "kind") == "watch" ? "watch" : "task";
++  const std::string kind_raw = DictString(spec, "kind");
++  const std::string kind = kind_raw == "watch"
++                               ? "watch"
++                               : (kind_raw == "workflow" ? "workflow" : "task");
+   const std::string url(
+       base::TrimWhitespaceASCII(DictString(spec, "url"), base::TRIM_ALL));
++  const std::string workflow_id(
++      base::TrimWhitespaceASCII(DictString(spec, "workflow_id"), base::TRIM_ALL));
+   const std::string intent(
+       base::TrimWhitespaceASCII(DictString(spec, "intent"), base::TRIM_ALL));
+   std::string name(
+@@ -3229,6 +3233,7 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   std::string intent_value;
+   std::string keyword_value;
+   std::string action_intent_value;
++  std::string workflow_name;
+   if (kind == "watch") {
+     if (url.empty()) {
+       return fail("页面盯梢必须填写 http/https 网址");
+@@ -3246,6 +3251,16 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+                                 ? ClipUtf8(action_intent_raw, 2000)
+                                 : action_intent_raw;
+     }
++  } else if (kind == "workflow") {
++    if (workflow_id.empty()) {
++      return fail("请选择一个自动化流程");
++    }
++    base::DictValue* wf = FindWorkflow(workflow_id);
++    const base::ListValue* steps = wf ? wf->FindList("steps") : nullptr;
++    if (!wf || !steps || steps->empty()) {
++      return fail("请选择一个存在的自动化流程（可在下方「自动化流程」中创建）");
++    }
++    workflow_name = DictString(*wf, "name");
+   } else {
+     if (intent.empty()) {
+       return fail("定时任务必须填写任务意图");
+@@ -3257,9 +3272,13 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+     }
+   }
+   if (name.empty()) {
+-    name = kind == "watch"
+-               ? base::StrCat({"盯梢 ", GURL(url).host()})
+-               : ClipUtf8(intent_value, 40);
++    if (kind == "watch") {
++      name = base::StrCat({"盯梢 ", GURL(url).host()});
++    } else if (kind == "workflow") {
++      name = base::StrCat({workflow_name, " 定时"});
++    } else {
++      name = ClipUtf8(intent_value, 40);
++    }
+   }
+   name = ClipUtf8(name, 120);
+   const int64_t now = ScheduleNowMs();
+@@ -3289,7 +3308,8 @@ bool AgentService::AddSchedule(const base::DictValue& spec,
+   }
+   entry.Set("name", name);
+   entry.Set("kind", kind);
+-  entry.Set("url", url);
++  entry.Set("url", kind == "workflow" ? std::string() : url);
++  entry.Set("workflow_id", kind == "workflow" ? workflow_id : std::string());
+   entry.Set("intent", intent_value);
+   entry.Set("interval_ms", static_cast<double>(interval_ms));
+   entry.Set("schedule_mode", schedule_mode);
+@@ -3450,6 +3470,12 @@ std::string AgentService::BuildWorkflowStepIntent(
+ 
+ bool AgentService::RunWorkflow(const std::string& id,
+                                std::string* error_out) {
++  return RunWorkflowInternal(id, std::string(), error_out);
++}
++
++bool AgentService::RunWorkflowInternal(const std::string& id,
++                                       const std::string& schedule_id,
++                                       std::string* error_out) {
+   auto fail = [&](const std::string& message) {
+     if (error_out) {
+       *error_out = message;
+@@ -3494,6 +3520,7 @@ bool AgentService::RunWorkflow(const std::string& id,
+   pending_schedule_from_watch_action_ = false;
+   pending_workflow_id_ = id;
+   pending_workflow_step_ = 0;
++  scheduled_workflow_schedule_id_ = schedule_id;
+   schedule_load_polls_ = 0;
+   wf->Set("last_status", std::string("正在运行"));
+   wf->Set("last_error", std::string());
+@@ -3628,10 +3655,16 @@ bool AgentService::AdvanceWorkflowAfterTask(const std::string& id,
+       }
+     }
+     wf->Set("runs", std::move(runs));
+-    AddAlert(id, name, "workflow",
+-             base::StrCat({"自动化流程失败：", name}), reason, url, false);
+-    SaveSchedules();
+-    NotifyState();
++    const std::string schedule_id = scheduled_workflow_schedule_id_;
++    scheduled_workflow_schedule_id_.clear();
++    if (!schedule_id.empty()) {
++      FinishWatch(schedule_id, false, "失败", reason, true, "");
++    } else {
++      AddAlert(id, name, "workflow",
++               base::StrCat({"自动化流程失败：", name}), reason, url, false);
++      SaveSchedules();
++      NotifyState();
++    }
+     return false;
+   }
+   const int64_t now = ScheduleNowMs();
+@@ -3662,20 +3695,32 @@ bool AgentService::AdvanceWorkflowAfterTask(const std::string& id,
+     }
+   }
+   wf->Set("runs", std::move(runs));
+-  AddAlert(id, name, "workflow",
+-           base::StrCat({final_ok ? "自动化流程完成：" : "自动化流程失败：", name}),
+-           detail, url, final_ok);
+-  SaveSchedules();
+-  NotifyState();
++  const std::string schedule_id = scheduled_workflow_schedule_id_;
++  scheduled_workflow_schedule_id_.clear();
++  if (!schedule_id.empty()) {
++    FinishWatch(schedule_id, final_ok, final_status, detail, true, "");
++  } else {
++    AddAlert(id, name, "workflow",
++             base::StrCat({final_ok ? "自动化流程完成：" : "自动化流程失败：", name}),
++             detail, url, final_ok);
++    SaveSchedules();
++    NotifyState();
++  }
+   return false;
+ }
+ 
+ void AgentService::FailWorkflowBeforeStart(const std::string& id,
+                                            const std::string& reason,
+                                            int step_index) {
++  const std::string schedule_id = scheduled_workflow_schedule_id_;
++  scheduled_workflow_schedule_id_.clear();
+   base::DictValue* wf = FindWorkflow(id);
+   if (!wf) {
+-    NotifyState();
++    if (!schedule_id.empty()) {
++      FinishWatch(schedule_id, false, "失败", reason, true, "");
++    } else {
++      NotifyState();
++    }
+     return;
+   }
+   const int64_t now = ScheduleNowMs();
+@@ -3702,10 +3747,14 @@ void AgentService::FailWorkflowBeforeStart(const std::string& id,
+     }
+   }
+   wf->Set("runs", std::move(runs));
+-  AddAlert(id, name, "workflow",
+-           base::StrCat({"自动化流程失败：", name}), reason, url, false);
+-  SaveSchedules();
+-  NotifyState();
++  if (!schedule_id.empty()) {
++    FinishWatch(schedule_id, false, "失败", reason, true, "");
++  } else {
++    AddAlert(id, name, "workflow",
++             base::StrCat({"自动化流程失败：", name}), reason, url, false);
++    SaveSchedules();
++    NotifyState();
++  }
+ }
+ 
+ void AgentService::RemoveSchedule(const std::string& id) {
+@@ -3779,7 +3828,9 @@ void AgentService::RunScheduleNow(const std::string& id) {
+   const std::string name = DictString(*schedule, "name");
+   const std::string kind = DictString(*schedule, "kind");
+   if (running_ || !watch_id_.empty()) {
+-    AddAlert(id, name, kind == "watch" ? "watch" : "task",
++    AddAlert(id, name,
++             kind == "watch" ? "watch"
++                             : (kind == "workflow" ? "workflow" : "task"),
+              "当前有任务正在运行，无法立即执行",
+              base::StrCat({"定时任务「", name, "」没有执行：请等当前任务结束后再试"}),
+              DictString(*schedule, "url"), false);
+@@ -4971,13 +5022,47 @@ void AgentService::TriggerSchedule(const std::string& id) {
+   if (!schedule) {
+     return;
+   }
+-  if (DictString(*schedule, "kind") == "watch") {
++  const std::string kind = DictString(*schedule, "kind");
++  if (kind == "watch") {
+     RunWatch(id);
++  } else if (kind == "workflow") {
++    RunScheduledWorkflow(id);
+   } else {
+     RunScheduledTask(id);
+   }
+ }
+ 
++void AgentService::RunScheduledWorkflow(const std::string& schedule_id) {
++  base::DictValue* schedule = FindSchedule(schedule_id);
++  if (!schedule) {
++    return;
++  }
++  const std::string workflow_id = DictString(*schedule, "workflow_id");
++  if (workflow_id.empty()) {
++    FinishWatch(schedule_id, false, "无法执行", "定时流程未绑定自动化流程",
++                true, "");
++    return;
++  }
++  std::string error;
++  if (RunWorkflowInternal(workflow_id, schedule_id, &error)) {
++    return;
++  }
++  base::DictValue* fresh = FindSchedule(schedule_id);
++  if (!fresh) {
++    return;
++  }
++  if (error.find("没有可用的浏览器窗口") != std::string::npos ||
++      error.find("正在运行") != std::string::npos ||
++      error.find("请稍后") != std::string::npos) {
++    // Transient busy/no-window: keep the schedule due and retry shortly.
++    fresh->Set("next_run_ms",
++               static_cast<double>(ScheduleNowMs() + 5000));
++    return;
++  }
++  FinishWatch(schedule_id, false, "无法执行",
++              error.empty() ? "启动流程失败" : error, true, "");
++}
++
+ void AgentService::RunScheduledTask(const std::string& id,
+                                     const std::string& intent_override,
+                                     bool from_watch_action) {
+@@ -5370,7 +5455,10 @@ void AgentService::FinishWatch(const std::string& id,
+     const std::string alert_title =
+         kind == "watch"
+             ? base::StrCat({"页面盯梢：", name, " · ", status})
+-            : base::StrCat({ok ? "定时任务完成：" : "定时任务失败：", name});
++            : (kind == "workflow"
++                   ? base::StrCat({ok ? "定时流程完成：" : "定时流程失败：", name})
++                   : base::StrCat(
++                         {ok ? "定时任务完成：" : "定时任务失败：", name}));
+     AddAlert(id, name, kind, alert_title, detail, url, ok);
+   }
+   SaveSchedules();
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 421e4220927ba..2b469cacf6c5e 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -145,6 +145,9 @@ class AgentService : public base::SupportsUserData::Data,
+   bool AddWorkflow(const base::DictValue& spec, std::string* error_out);
+   void RemoveWorkflow(const std::string& id);
+   bool RunWorkflow(const std::string& id, std::string* error_out);
++  // Runs a workflow on behalf of a kind="workflow" schedule: outcome updates
++  // the schedule's last_*/next_run_ms/runs and raises a 定时流程 alert.
++  void RunScheduledWorkflow(const std::string& schedule_id);
+ 
+   // Task templates (0.10.0): reusable task intents saved by the user,
+   // persisted to <profile>/zsubera-agent-templates.json (newest first, max 20).
+@@ -704,6 +707,9 @@ class AgentService : public base::SupportsUserData::Data,
+   void RecordScheduledTaskFinished(const std::string& id);
+   base::DictValue* FindSchedule(const std::string& id);
+   base::DictValue* FindWorkflow(const std::string& id);
++  bool RunWorkflowInternal(const std::string& id,
++                           const std::string& schedule_id,
++                           std::string* error_out);
+   void BeginWorkflowTask();
+   std::string BuildWorkflowStepIntent(const base::DictValue& wf,
+                                       int step_index,
+@@ -742,6 +748,9 @@ class AgentService : public base::SupportsUserData::Data,
+   int active_workflow_step_ = -1;
+   std::string pending_workflow_id_;
+   int pending_workflow_step_ = 0;
++  // Schedule id when the current workflow run was triggered by a
++  // kind="workflow" schedule (empty for manual 「运行流程」 runs).
++  std::string scheduled_workflow_schedule_id_;
+   // Task templates (0.10.0).
+   void LoadTemplates();
+   void OnTemplatesLoaded(std::string content);
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index a235ca5f11ca2..a573cd052a465 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -656,6 +656,7 @@
+           <select id="sched-kind">
+             <option value="task">定时任务（让 Agent 按计划在后台执行任务）</option>
+             <option value="watch">页面盯梢（检测内容变化 / 关键词，满足时提醒）</option>
++            <option value="workflow">自动化流程（按计划运行已保存的多步骤流程）</option>
+           </select>
+         </div>
+ 
+@@ -665,7 +666,7 @@
+               placeholder="例如：每日热榜摘要 / 商品到货提醒">
+         </div>
+ 
+-        <div class="field">
++        <div class="field" id="sched-url-field">
+           <label for="sched-url">目标网址（页面盯梢必填；定时任务可选，留空则在新标签页中执行）</label>
+           <input id="sched-url" type="url" autocomplete="off" spellcheck="false"
+               placeholder="https://example.com/page">
+@@ -677,6 +678,12 @@
+               placeholder="例如：总结这个页面今天的头条新闻，列出前 5 条"></textarea>
+         </div>
+ 
++        <div class="field" id="sched-workflow-field" hidden>
++          <label for="sched-workflow-id">选择自动化流程</label>
++          <select id="sched-workflow-id"></select>
++          <span class="muted">按上方执行时间在后台标签页顺序运行所选流程的各步骤（<code>{{prev}}</code> 自动带入上一步结论）；流程可在下方「自动化流程」面板中创建与手动运行。</span>
++        </div>
++
+         <div id="sched-watch-fields" hidden>
+           <div class="field">
+             <label for="sched-condition">盯梢条件</label>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 7fe24107cbbbb..a8cc6a3b4c491 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -131,6 +131,7 @@ interface ScheduleItem {
+   last_excerpt: string;
+   keyword: string;
+   condition: string;
++  workflow_id?: string;
+   runs?: ScheduleRun[];
+ }
+ 
+@@ -549,6 +550,11 @@ function main() {
+   const schedKindEl = getRequiredElement<HTMLSelectElement>('sched-kind');
+   const schedNameEl = getRequiredElement<HTMLInputElement>('sched-name');
+   const schedUrlEl = getRequiredElement<HTMLInputElement>('sched-url');
++  const schedUrlField = getRequiredElement<HTMLElement>('sched-url-field');
++  const schedWorkflowField =
++      getRequiredElement<HTMLElement>('sched-workflow-field');
++  const schedWorkflowIdEl =
++      getRequiredElement<HTMLSelectElement>('sched-workflow-id');
+   const schedIntentEl = getRequiredElement<HTMLTextAreaElement>('sched-intent');
+   const schedIntentField = getRequiredElement<HTMLElement>('sched-intent-field');
+   const schedWatchFields = getRequiredElement<HTMLElement>('sched-watch-fields');
+@@ -1942,6 +1948,9 @@ let bgQueueClearedNotice = false;
+       }
+       return '盯梢 · 页面内容变化';
+     }
++    if (s.kind === 'workflow') {
++      return '自动化流程 · 定时';
++    }
+     return '定时任务';
+   }
+ 
+@@ -2029,6 +2038,27 @@ let bgQueueClearedNotice = false;
+     }
+   }
+ 
++  function renderWorkflowSelect(workflows: WorkflowItem[]) {
++    const current = schedWorkflowIdEl.value;
++    schedWorkflowIdEl.replaceChildren();
++    if (workflows.length === 0) {
++      const opt = document.createElement('option');
++      opt.value = '';
++      opt.textContent = '暂无自动化流程，请先在下方创建';
++      schedWorkflowIdEl.appendChild(opt);
++      return;
++    }
++    for (const wf of workflows) {
++      const opt = document.createElement('option');
++      opt.value = wf.id;
++      opt.textContent = `${wf.name || wf.id}（${(wf.steps || []).length} 步）`;
++      schedWorkflowIdEl.appendChild(opt);
++    }
++    if (current && workflows.some((wf) => wf.id === current)) {
++      schedWorkflowIdEl.value = current;
++    }
++  }
++
+   function renderSchedules(state: AgentState) {
+     const schedules = state.schedules || [];
+     const alerts = state.alerts || [];
+@@ -2063,6 +2093,7 @@ let bgQueueClearedNotice = false;
+     }
+ 
+     renderWorkflows(workflows);
++    renderWorkflowSelect(workflows);
+     schedEmptyEl.hidden = schedules.length > 0;
+     schedListEl.replaceChildren();
+     for (const s of schedules) {
+@@ -2098,6 +2129,10 @@ let bgQueueClearedNotice = false;
+       if (s.hold_confirm) {
+         parts.push('需确认时挂起');
+       }
++      if (s.kind === 'workflow') {
++        const wf = (workflows || []).find((w) => w.id === s.workflow_id);
++        parts.push(`流程：${wf ? (wf.name || wf.id) : (s.workflow_id || '未绑定')}`);
++      }
+       if (s.kind === 'watch' && s.action_intent) {
+         parts.push('命中后自动执行任务');
+       }
+@@ -2638,11 +2673,14 @@ let bgQueueClearedNotice = false;
+                    });
+ 
+   function syncSchedKind() {
++    const workflow = schedKindEl.value === 'workflow';
+     const watch = schedKindEl.value === 'watch';
+-    schedIntentField.hidden = watch;
++    schedIntentField.hidden = watch || workflow;
++    schedUrlField.hidden = workflow;
+     schedWatchFields.hidden = !watch;
+-    schedOnlyChangeField.hidden = watch;
+-    schedHoldConfirmField.hidden = watch;
++    schedWorkflowField.hidden = !workflow;
++    schedOnlyChangeField.hidden = watch || workflow;
++    schedHoldConfirmField.hidden = watch || workflow;
+   }
+ 
+   function syncSchedMode() {
+@@ -2675,15 +2713,20 @@ let bgQueueClearedNotice = false;
+     schedIntentEl.value = '';
+     schedKeywordEl.value = '';
+     schedActionIntentEl.value = '';
++    schedWorkflowIdEl.value = '';
+   }
+   function startEditSchedule(s: ScheduleItem) {
+     showTab('schedules');
+     editingScheduleId = s.id;
+-    schedKindEl.value = s.kind === 'watch' ? 'watch' : 'task';
++    schedKindEl.value = s.kind === 'watch' ? 'watch' :
++        (s.kind === 'workflow' ? 'workflow' : 'task');
+     schedKindEl.dispatchEvent(new Event('change', {bubbles: true}));
+     schedNameEl.value = s.name || '';
+     schedUrlEl.value = s.url || '';
+     schedIntentEl.value = s.intent || '';
++    if (s.kind === 'workflow' && s.workflow_id) {
++      schedWorkflowIdEl.value = s.workflow_id;
++    }
+     schedConditionEl.value = s.condition || 'changed';
+     schedKeywordEl.value = s.keyword || '';
+     schedActionIntentEl.value = s.action_intent || '';
+@@ -2719,14 +2762,21 @@ let bgQueueClearedNotice = false;
+   syncSchedMode();
+ 
+   schedAddEl.addEventListener('click', () => {
+-    const kind = schedKindEl.value === 'watch' ? 'watch' : 'task';
++    const kind = schedKindEl.value === 'watch' ? 'watch' :
++        (schedKindEl.value === 'workflow' ? 'workflow' : 'task');
++    if (kind === 'workflow' && !schedWorkflowIdEl.value) {
++      schedStatusEl.textContent =
++          '请先选择一个自动化流程（可在下方「自动化流程」中创建）';
++      schedStatusEl.classList.add('error');
++      return;
++    }
+     const rawMinutes = Number(schedIntervalEl.value);
+     const minutes = Math.min(
+         10080, Math.max(1, Number.isFinite(rawMinutes) ? rawMinutes : 60));
+     const payload: {[key: string]: string|number|boolean|number[]} = {
+       kind,
+       name: schedNameEl.value.trim(),
+-      url: schedUrlEl.value.trim(),
++      url: kind === 'workflow' ? '' : schedUrlEl.value.trim(),
+       interval_ms: Math.round(minutes * 60000),
+     };
+     if (editingScheduleId) {
+@@ -2754,6 +2804,8 @@ let bgQueueClearedNotice = false;
+       payload['condition'] = schedConditionEl.value;
+       payload['keyword'] = schedKeywordEl.value.trim();
+       payload['action_intent'] = schedActionIntentEl.value.trim();
++    } else if (kind === 'workflow') {
++      payload['workflow_id'] = schedWorkflowIdEl.value;
+     } else {
+       payload['intent'] = schedIntentEl.value.trim();
+       payload['only_on_change'] = schedOnlyChangeEl.checked;
