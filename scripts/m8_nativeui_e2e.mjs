@@ -256,8 +256,8 @@ async function main() {
         snap.searchVisible === true &&
         cols.length === 2 && cols[0] === '266px' && cols[1] === '680px' &&
         snap.settingsGap === '92px' && snap.navPosition === 'sticky' &&
-        snap.navRect[0] === 0 && snap.navRect[2] === 266 && snap.navCount === 12 &&
-        snap.navIconCount === 13 &&
+        snap.navRect[0] === 0 && snap.navRect[2] === 266 && snap.navCount === 13 &&
+        snap.navIconCount === 14 &&
         snap.chromeSettingsHref === 'chrome://settings' &&
         JSON.stringify(snap.navActive) === '["settings-llm"]' && snap.navFirstH === 40 &&
         snap.navActiveBg !== 'rgba(0, 0, 0, 0)' &&
@@ -314,11 +314,11 @@ async function main() {
       window.scrollTo(0, 0);
       return true;
     })()`);
-    snap = await waitUi(c, (s) => s.visibleNavCount === 12 && s.visiblePanelCount === 12 &&
+    snap = await waitUi(c, (s) => s.visibleNavCount === 13 && s.visiblePanelCount === 13 &&
         s.settingsEmptyHidden === true && JSON.stringify(s.navActive) === '["settings-llm"]', 5000);
-    const clearOk = snap.visibleNavCount === 12 && snap.visiblePanelCount === 12 &&
+    const clearOk = snap.visibleNavCount === 13 && snap.visiblePanelCount === 13 &&
         snap.settingsEmptyHidden === true && JSON.stringify(snap.navActive) === '["settings-llm"]';
-    check('header search filters settings nav/panels (本地数据加密 → 1 match), shows 没有匹配的设置项 on no match, and clearing restores all 12 sections',
+    check('header search filters settings nav/panels (本地数据加密 → 1 match), shows 没有匹配的设置项 on no match, and clearing restores all 13 sections',
           filterOk && noMatchOk && clearOk,
           JSON.stringify({filterOk, noMatchOk, clearOk, navActive: snap.navActive}));
 
