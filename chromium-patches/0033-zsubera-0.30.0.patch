@@ -1,0 +1,1183 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index ee9de9ea7d698..a346020b46bd2 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -1407,6 +1407,62 @@ void AgentCdpSession::ReadPage(ResultCallback callback) {
+                              weak_factory_.GetWeakPtr(), std::move(callback)));
+ }
+ 
++// Smart page suggestions (0.30.0): local, read-only DOM statistics. Returns a
++// JSON string parsed by EvaluateJson; never includes page text itself.
++constexpr char kPageInsightsExpression[] = R"JS((function() {
++  try {
++    var doc = document;
++    var body = doc.body;
++    var raw = body ? (body.innerText || body.textContent || '') : '';
++    var text = String(raw).replace(/\s+/g, ' ').trim();
++    var sample = text.slice(0, 200000);
++    var prices = sample.match(/(?:[¥￥$€£]\s?\d[\d,.]*|\d[\d,.]*\s?(?:元|美元|欧元|英镑))/g) || [];
++    var links = doc.querySelectorAll('a[href]');
++    var tables = doc.querySelectorAll('table');
++    var maxRows = 0;
++    for (var i = 0; i < tables.length; i++) {
++      try {
++        if (tables[i].rows && tables[i].rows.length > maxRows) {
++          maxRows = tables[i].rows.length;
++        }
++      } catch (e) {}
++    }
++    var inputs = doc.querySelectorAll(
++        'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select, [contenteditable="true"]');
++    var selection = '';
++    try {
++      selection = window.getSelection ? String(window.getSelection()).trim() : '';
++    } catch (e) {}
++    var root = doc.documentElement;
++    return JSON.stringify({
++      ok: true,
++      url: location.href,
++      title: doc.title || '',
++      lang: String((root && root.getAttribute('lang')) || '').toLowerCase(),
++      text_chars: text.length,
++      paragraph_count: doc.querySelectorAll('p').length,
++      heading_count: doc.querySelectorAll('h1,h2,h3').length,
++      table_count: tables.length,
++      table_rows_max: maxRows,
++      link_count: links.length,
++      form_count: doc.querySelectorAll('form').length,
++      input_count: inputs.length,
++      button_count: doc.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]').length,
++      has_password: doc.querySelectorAll('input[type="password"]').length > 0,
++      code_blocks: doc.querySelectorAll('pre, code').length,
++      selection_chars: selection.length,
++      price_hits: prices.length,
++      has_shop_hint: /(加入购物车|立即购买|购物车|add to cart|buy now|order now|结算|checkout)/i.test(sample)
++    });
++  } catch (e) {
++    return JSON.stringify({ok: false, error: String((e && e.message) || e)});
++  }
++})())JS";
++
++void AgentCdpSession::GetPageInsights(ResultCallback callback) {
++  EvaluateJson(kPageInsightsExpression, std::move(callback));
++}
++
+ void AgentCdpSession::ShowHud(const std::string& status,
+                               const std::string& meta) {
+   if (!attached_) {
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index 3b3522b8cbbcd..df52164c20399 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -55,6 +55,15 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // Reads {url, title, ready, text} from the current page.
+   void ReadPage(ResultCallback callback);
+ 
++  // Smart page suggestions (0.30.0): read-only local page feature scan used to
++  // propose one-click tasks (summarize / extract table / analyze price /
++  // translate / extract links / fill form / remember). Returns {ok, url, title,
++  // lang, text_chars, paragraph_count, heading_count, table_count,
++  // table_rows_max, link_count, form_count, input_count, button_count,
++  // has_password, code_blocks, selection_chars, price_hits, has_shop_hint}.
++  // It never sends page text anywhere and never modifies the page.
++  void GetPageInsights(ResultCallback callback);
++
+   // Screenshot privacy (Unreleased): reports visible sensitive inputs
+   // (password / cc-* / one-time-code / password-like name or placeholder) as
+   // {viewportWidth, viewportHeight, rects:[{x,y,width,height,reason}]} so the
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 32fe6545bf349..84091dc50749b 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -5328,6 +5328,76 @@ void AgentService::ClearBackgroundQueue() {
+   NotifyState();
+ }
+ 
++bool AgentService::RemoveQueuedBackgroundTask(int index) {
++  if (is_background_worker_ || index < 0 ||
++      index >= static_cast<int>(bg_queue_.size())) {
++    return false;
++  }
++  bg_queue_.erase(bg_queue_.begin() + index);
++  SaveBackgroundQueue();
++  NotifyState();
++  return true;
++}
++
++void AgentService::AnalyzePage(content::WebContents* target_contents,
++                               PageInsightsCallback callback) {
++  if (is_background_worker_) {
++    std::move(callback).Run(false, "后台任务中不支持页面建议分析",
++                          base::DictValue());
++    return;
++  }
++  if (running_) {
++    std::move(callback).Run(false, "任务运行中，请完成或取消后再刷新页面建议",
++                          base::DictValue());
++    return;
++  }
++  if (!target_contents) {
++    std::move(callback).Run(
++        false, "没有可分析的普通网页标签页（请先打开一个 http/https 页面）",
++        base::DictValue());
++    return;
++  }
++  const GURL target_url = target_contents->GetLastCommittedURL();
++  if (!target_url.is_valid() || !target_url.SchemeIsHTTPOrHTTPS()) {
++    std::move(callback).Run(
++        false, "当前标签页不是普通网页（请切换到 http/https 页面后再试）",
++        base::DictValue());
++    return;
++  }
++  if (insights_cdp_) {
++    insights_cdp_->Detach();
++    insights_cdp_.reset();
++  }
++  insights_cdp_ = std::make_unique<AgentCdpSession>(target_contents);
++  if (!insights_cdp_->Attach()) {
++    insights_cdp_.reset();
++    std::move(callback).Run(false, "无法分析当前页面（CDP 连接失败）",
++                          base::DictValue());
++    return;
++  }
++  insights_cdp_->GetPageInsights(base::BindOnce(
++      [](base::WeakPtr<AgentService> self, PageInsightsCallback callback,
++         bool ok, const std::string& error, const base::DictValue& insights) {
++        if (self && self->insights_cdp_) {
++          self->insights_cdp_->Detach();
++          AgentCdpSession* old = self->insights_cdp_.release();
++          base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++              FROM_HERE, old);
++        }
++        if (ok && !insights.FindBool("ok").value_or(false)) {
++          const std::string* script_error = insights.FindString("error");
++          std::move(callback).Run(
++              false,
++              script_error && !script_error->empty() ? *script_error
++                                                     : "页面脚本无法分析",
++              base::DictValue());
++          return;
++        }
++        std::move(callback).Run(ok, error, insights);
++      },
++      weak_factory_.GetWeakPtr(), std::move(callback)));
++}
++
+ void AgentService::LoadBackgroundQueue() {
+   if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
+     return;
+@@ -6835,6 +6905,12 @@ void AgentService::StartTask(const std::string& intent,
+   if (running_) {
+     return;
+   }
++  // Stop a pending page-insights scan so its short-lived CDP session never
++  // competes with the task's own CDP session (0.30.0).
++  if (insights_cdp_) {
++    insights_cdp_->Detach();
++    insights_cdp_.reset();
++  }
+   // The new task's intent already carries (or deliberately omits) the cited
+   // page context; drop the pending citation so it is never re-applied to a
+   // later task, but keep a copy as `last_ask` so the panel can offer a
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index fd93da61e41b9..7c7ed508a949b 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -224,6 +224,19 @@ class AgentService : public base::SupportsUserData::Data,
+                            std::string* error_out,
+                            int* queue_position = nullptr);
+   void ClearBackgroundQueue();
++  // Task center (0.30.0): removes a single queued background intent by
++  // 0-based index (persists the queue and notifies observers). Returns false
++  // when the index is out of range.
++  bool RemoveQueuedBackgroundTask(int index);
++  // Smart page suggestions (0.30.0): runs a read-only local page feature scan
++  // on `target_contents` (a normal http/https tab) through a short-lived CDP
++  // attachment. No model call, no page mutation, no text leaves the browser.
++  using PageInsightsCallback = base::OnceCallback<void(
++      bool ok,
++      const std::string& error,
++      const base::DictValue& insights)>;
++  void AnalyzePage(content::WebContents* target_contents,
++                   PageInsightsCallback callback);
+   // Local data backup (Unreleased): export / import templates + site notes +
+   // archived sessions as a versioned JSON document (no API key, no schedules).
+   std::string BuildBackupJson() const;
+@@ -485,6 +498,9 @@ class AgentService : public base::SupportsUserData::Data,
+ 
+   raw_ptr<Profile> profile_;
+   std::unique_ptr<AgentCdpSession> cdp_;
++  // Short-lived CDP session for smart page suggestions (0.30.0); detached and
++  // deleted asynchronously after each AnalyzePage callback.
++  std::unique_ptr<AgentCdpSession> insights_cdp_;
+   std::unique_ptr<AgentLlmClient> llm_;
+   std::unique_ptr<AgentdClient> agentd_;
+   base::RepeatingCallbackList<void(const base::DictValue&)> observers_;
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index b6c293f3149b8..a0031a8238222 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -131,6 +131,50 @@ base::DictValue BuildReportResult(bool ok,
+   return result;
+ }
+ 
++bool IsZsuberaAgentPage(content::WebContents* contents) {
++  if (!contents) {
++    return false;
++  }
++  const GURL& url = contents->GetVisibleURL();
++  return url.SchemeIs(content::kChromeUIScheme) &&
++         url.host() == kZsuberaAgentHost;
++}
++
++// Picks the ordinary http/https tab a task or page analysis should target:
++// the active tab when it is a normal page, otherwise the first normal page in
++// the strip (never the chrome://agent tab itself). Used by page insights and
++// the open-tabs list for the multi-tab research board (0.30.0).
++content::WebContents* FindNormalWebTargetTab(
++    content::WebContents* ui_contents,
++    BrowserWindowInterface* browser) {
++  if (!browser) {
++    return nullptr;
++  }
++  auto usable = [ui_contents](content::WebContents* candidate) {
++    if (!candidate || candidate == ui_contents ||
++        IsZsuberaAgentPage(candidate)) {
++      return false;
++    }
++    const GURL url = candidate->GetLastCommittedURL();
++    return url.is_valid() && url.SchemeIsHTTPOrHTTPS();
++  };
++  if (tabs::TabInterface* tab = browser->GetActiveTabInterface()) {
++    content::WebContents* active = tab->GetContents();
++    if (usable(active)) {
++      return active;
++    }
++  }
++  if (TabStripModel* strip = browser->GetTabStripModel()) {
++    for (int i = 0; i < strip->count(); ++i) {
++      content::WebContents* candidate = strip->GetWebContentsAt(i);
++      if (usable(candidate)) {
++        return candidate;
++      }
++    }
++  }
++  return nullptr;
++}
++
+ }  // namespace
+ 
+ AgentUIConfig::AgentUIConfig()
+@@ -208,6 +252,18 @@ void AgentUIHandler::RegisterMessages() {
+       "setUpdateRequireSigned",
+       base::BindRepeating(&AgentUIHandler::HandleSetUpdateRequireSigned,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "analyzePage",
++      base::BindRepeating(&AgentUIHandler::HandleAnalyzePage,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "getOpenTabs",
++      base::BindRepeating(&AgentUIHandler::HandleGetOpenTabs,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "removeBackgroundQueue",
++      base::BindRepeating(&AgentUIHandler::HandleRemoveBackgroundQueue,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "resolvePlan", base::BindRepeating(&AgentUIHandler::HandleResolvePlan,
+                                          base::Unretained(this)));
+@@ -830,6 +886,105 @@ void AgentUIHandler::HandleSetUpdateRequireSigned(const base::ListValue& args) {
+   PushSettings();
+ }
+ 
++void AgentUIHandler::HandleAnalyzePage(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService* service =
++      zsubera::AgentService::GetForProfile(profile);
++  content::WebContents* ui_contents = web_ui()->GetWebContents();
++  BrowserWindowInterface* browser =
++      webui::GetBrowserWindowInterface(ui_contents);
++  content::WebContents* target =
++      FindNormalWebTargetTab(ui_contents, browser);
++  if (!service || !target) {
++    OnPageInsights(
++        false,
++        "没有可分析的普通网页标签页（请先打开一个 http/https 页面）",
++        base::DictValue());
++    return;
++  }
++  service->AnalyzePage(
++      target, base::BindOnce(&AgentUIHandler::OnPageInsights,
++                             weak_factory_.GetWeakPtr()));
++}
++
++void AgentUIHandler::OnPageInsights(bool ok,
++                                    const std::string& error,
++                                    const base::DictValue& insights) {
++  if (!IsJavascriptAllowed()) {
++    return;
++  }
++  base::DictValue result = insights.Clone();
++  result.Set("ok", ok);
++  result.Set("error", error);
++  FireWebUIListener("page-insights", result);
++}
++
++void AgentUIHandler::HandleGetOpenTabs(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  base::ListValue tabs;
++  content::WebContents* ui_contents = web_ui()->GetWebContents();
++  BrowserWindowInterface* browser =
++      webui::GetBrowserWindowInterface(ui_contents);
++  content::WebContents* active_contents = nullptr;
++  if (browser) {
++    if (tabs::TabInterface* active_tab = browser->GetActiveTabInterface()) {
++      active_contents = active_tab->GetContents();
++    }
++    if (TabStripModel* strip = browser->GetTabStripModel()) {
++      for (int i = 0; i < strip->count(); ++i) {
++        content::WebContents* candidate = strip->GetWebContentsAt(i);
++        if (!candidate || candidate == ui_contents ||
++            IsZsuberaAgentPage(candidate)) {
++          continue;
++        }
++        const GURL url = candidate->GetLastCommittedURL();
++        if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++          continue;
++        }
++        std::string title = base::UTF16ToUTF8(candidate->GetTitle());
++        if (title.empty()) {
++          title = url.host();
++        }
++        base::DictValue tab;
++        tab.Set("index", i);
++        tab.Set("title", title);
++        tab.Set("url", url.spec());
++        tab.Set("active", candidate == active_contents);
++        tabs.Append(std::move(tab));
++      }
++    }
++  }
++  result.Set("ok", true);
++  result.Set("error", std::string());
++  result.Set("tabs", std::move(tabs));
++  FireWebUIListener("open-tabs", result);
++}
++
++void AgentUIHandler::HandleRemoveBackgroundQueue(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue result;
++  result.Set("ok", false);
++  result.Set("index", -1);
++  result.Set("error", "无效的排队任务序号");
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService* service =
++      zsubera::AgentService::GetForProfile(profile);
++  const int index =
++      (!args.empty() && args[0].is_int()) ? args[0].GetInt() : -1;
++  if (service && index >= 0 &&
++      service->RemoveQueuedBackgroundTask(index)) {
++    result.Set("ok", true);
++    result.Set("index", index);
++    result.Set("error", std::string());
++  } else if (service && index >= 0) {
++    result.Set("index", index);
++    result.Set("error", "排队任务不存在或已被移除");
++  }
++  FireWebUIListener("background-queue-removed", result);
++}
++
+ void AgentUIHandler::HandleCheckUpdate(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index f8f2942a131d6..dc2fc37cae754 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -86,6 +86,12 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+   void HandleImportMemory(const base::ListValue& args);
+   void HandleClearApprovalMemory(const base::ListValue& args);
+   void HandleSetUpdateRequireSigned(const base::ListValue& args);
++  void HandleAnalyzePage(const base::ListValue& args);
++  void OnPageInsights(bool ok,
++                      const std::string& error,
++                      const base::DictValue& insights);
++  void HandleGetOpenTabs(const base::ListValue& args);
++  void HandleRemoveBackgroundQueue(const base::ListValue& args);
+   void OnMemoryExported(const std::string& scope, const base::FilePath& path);
+ void HandleClearSessions(const base::ListValue& args);
+ void HandleRestoreTaskTabs(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index ae536614466b2..2b7a1a084bf84 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.29.2";
++inline constexpr char kZsuberaVersion[] = "0.30.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index de525e4670d40..4b4030d9ba562 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -132,6 +132,30 @@
+         </div>
+       </section>
+ 
++      <section id="smart-suggestions" class="assist-card" aria-live="polite">
++        <div class="assist-head">
++          <h2>页面智能建议</h2>
++          <span id="page-insights-summary" class="muted" aria-live="polite">正在分析当前页面…</span>
++          <button id="page-insights-refresh" type="button"
++              title="重新读取当前普通网页标签页的本地页面特征并生成建议（只读、不调用模型、不修改页面）">刷新建议</button>
++        </div>
++        <p class="muted assist-desc">根据当前页面的本地统计（文字量、标题、表格、价格、链接、表单、语言）推荐一键任务；只分析页面结构，不把页面内容发给模型，点击建议才会开始任务。</p>
++        <div id="suggestion-chips" class="suggestion-chips" aria-live="polite"></div>
++      </section>
++
++      <section id="research-board" class="assist-card" aria-live="polite">
++        <div class="assist-head">
++          <h2>多标签研究</h2>
++          <span id="research-status" class="muted" aria-live="polite"></span>
++          <button id="research-refresh-tabs" type="button"
++              title="重新列出当前窗口中已打开的 http/https 网页标签页">刷新标签页</button>
++          <button id="research-start" type="button" class="primary"
++              title="把勾选的 2–5 个页面作为来源，生成一个带来源编号与 Markdown 对比表格要求的全新任务">开始对比研究</button>
++        </div>
++        <p class="muted assist-desc">勾选 2–5 个已打开的网页标签页，一键生成带来源编号与对比表格要求的研究任务；这里只列出页面标题与网址，页面内容由 Agent 通过只读工具读取，不会自动批准任何写操作。</p>
++        <div id="research-tab-list" class="research-tab-list" aria-live="polite"></div>
++      </section>
++
+       <div id="template-row" class="template-row">
+         <span class="muted">任务模板：</span>
+         <div id="template-list" class="template-list" aria-live="polite"></div>
+@@ -245,6 +269,35 @@
+         </details>
+       </section>
+ 
++      <section id="task-center" class="assist-card" aria-live="polite">
++        <div class="assist-head">
++          <h2>任务中心</h2>
++          <span id="tc-summary" class="muted" aria-live="polite"></span>
++        </div>
++        <div class="tc-grid">
++          <div class="tc-item" id="tc-foreground">
++            <span class="tc-label">前台任务</span>
++            <span id="tc-fg-text" class="muted">空闲</span>
++            <button id="tc-fg-cancel" type="button" class="danger" hidden
++                title="停止当前正在运行的前台任务（不会取消后台任务与排队任务）">停止前台</button>
++          </div>
++          <div class="tc-item" id="tc-background">
++            <span class="tc-label">后台任务</span>
++            <span id="tc-bg-text" class="muted">空闲</span>
++            <button id="tc-bg-cancel" type="button" class="danger" hidden
++                title="取消当前后台任务（不影响前台任务；若队列中还有任务会自动接着运行）">取消后台</button>
++          </div>
++          <div class="tc-item tc-item-wide" id="tc-queue">
++            <span class="tc-label">后台排队</span>
++            <div id="tc-queue-list" class="tc-queue-list" aria-live="polite"></div>
++          </div>
++          <div class="tc-item tc-item-wide" id="tc-schedules">
++            <span class="tc-label">自动化</span>
++            <span id="tc-automation-text" class="muted"></span>
++          </div>
++        </div>
++      </section>
++
+       <section id="confirm-card" hidden>
+         <h2>需要你确认</h2>
+         <p id="confirm-summary"></p>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 4ce9fff6353e5..d9c642ad56611 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -2495,3 +2495,165 @@ code {
+ .update-progress[data-phase='dry_run'] .update-progress-fill {
+   background: var(--agent-success);
+ }
++
++.assist-card {
++  margin: 10px 0;
++  padding: 10px 12px;
++  border: 1px solid var(--agent-border);
++  border-radius: 8px;
++  background: var(--agent-surface);
++}
++
++.assist-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px 10px;
++}
++
++.assist-head h2 {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++}
++
++.assist-head button:first-of-type {
++  margin-left: auto;
++}
++
++.assist-desc {
++  margin: 4px 0 8px;
++  font-size: 12px;
++  line-height: 1.5;
++}
++
++.suggestion-chips {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.suggestion-chip {
++  display: flex;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 2px;
++  max-width: 100%;
++  padding: 7px 10px;
++  border: 1px solid var(--agent-border);
++  border-radius: 8px;
++  background: var(--agent-input-bg);
++  color: inherit;
++  text-align: left;
++  cursor: pointer;
++}
++
++.suggestion-chip:hover {
++  border-color: var(--agent-accent);
++}
++
++.suggestion-chip strong {
++  font-size: 13px;
++  font-weight: 600;
++}
++
++.suggestion-chip span {
++  font-size: 11px;
++  color: var(--agent-muted);
++}
++
++.research-tab-list {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  max-height: 150px;
++  overflow-y: auto;
++  margin-top: 6px;
++}
++
++.research-tab {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 8px;
++  padding: 4px 6px;
++  border-radius: 6px;
++  font-size: 12px;
++  min-width: 0;
++}
++
++.research-tab input {
++  flex: none;
++}
++
++.research-tab-title {
++  font-weight: 500;
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++
++.research-tab-url {
++  font-size: 11px;
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++
++.tc-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
++  gap: 8px;
++  margin-top: 6px;
++}
++
++.tc-item {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 8px;
++  min-width: 0;
++  padding: 6px 8px;
++  border: 1px solid var(--agent-border);
++  border-radius: 6px;
++  font-size: 12px;
++}
++
++.tc-item-wide {
++  grid-column: 1 / -1;
++  align-items: flex-start;
++}
++
++.tc-label {
++  font-weight: 600;
++  flex: none;
++}
++
++.tc-item > .muted {
++  flex: 1 1 140px;
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++
++.tc-queue-list {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  flex: 1 1 200px;
++  min-width: 0;
++}
++
++.tc-queue-item {
++  display: inline-flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 6px;
++  padding: 2px 6px;
++  border: 1px solid var(--agent-border);
++  border-radius: 6px;
++  max-width: 100%;
++  overflow-wrap: anywhere;
++}
++
++.tc-queue-remove {
++  padding: 1px 6px;
++  font-size: 11px;
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 7954cef1147bd..81a342d1137b1 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -369,6 +369,45 @@ interface QueuedTask {
+   isolate: boolean;
+ }
+ 
++// Smart page suggestions (0.30.0): local page structure statistics returned by
++// the backend `page-insights` event (never page text).
++interface PageInsights {
++  ok?: boolean;
++  error?: string;
++  url?: string;
++  title?: string;
++  lang?: string;
++  text_chars?: number;
++  paragraph_count?: number;
++  heading_count?: number;
++  table_count?: number;
++  table_rows_max?: number;
++  link_count?: number;
++  form_count?: number;
++  input_count?: number;
++  button_count?: number;
++  has_password?: boolean;
++  code_blocks?: number;
++  selection_chars?: number;
++  price_hits?: number;
++  has_shop_hint?: boolean;
++}
++
++interface SmartSuggestion {
++  action: string;
++  label: string;
++  reason: string;
++  intent: string;
++}
++
++// Multi-tab research board (0.30.0): normal http/https tabs of this window.
++interface OpenTab {
++  index: number;
++  title: string;
++  url: string;
++  active?: boolean;
++}
++
+ function main() {
+   const setupBanner = getRequiredElement<HTMLElement>('setup-banner');
+   const openOnboardingBtn =
+@@ -420,6 +459,34 @@ function main() {
+   const askClearEl = getRequiredElement<HTMLButtonElement>('ask-context-clear');
+   const askQuickEl = getRequiredElement<HTMLElement>('ask-quick');
+   const askPageEl = getRequiredElement<HTMLButtonElement>('ask-page');
++
++  // Smart page suggestions (0.30.0).
++  const pageInsightsSummaryEl =
++      getRequiredElement<HTMLSpanElement>('page-insights-summary');
++  const pageInsightsRefreshEl =
++      getRequiredElement<HTMLButtonElement>('page-insights-refresh');
++  const suggestionChipsEl =
++      getRequiredElement<HTMLDivElement>('suggestion-chips');
++
++  // Multi-tab research board (0.30.0).
++  const researchStatusEl =
++      getRequiredElement<HTMLSpanElement>('research-status');
++  const researchRefreshEl =
++      getRequiredElement<HTMLButtonElement>('research-refresh-tabs');
++  const researchStartEl =
++      getRequiredElement<HTMLButtonElement>('research-start');
++  const researchTabListEl =
++      getRequiredElement<HTMLDivElement>('research-tab-list');
++
++  // Task center (0.30.0).
++  const tcSummaryEl = getRequiredElement<HTMLSpanElement>('tc-summary');
++  const tcFgTextEl = getRequiredElement<HTMLSpanElement>('tc-fg-text');
++  const tcFgCancelEl = getRequiredElement<HTMLButtonElement>('tc-fg-cancel');
++  const tcBgTextEl = getRequiredElement<HTMLSpanElement>('tc-bg-text');
++  const tcBgCancelEl = getRequiredElement<HTMLButtonElement>('tc-bg-cancel');
++  const tcQueueListEl = getRequiredElement<HTMLDivElement>('tc-queue-list');
++  const tcAutomationTextEl =
++      getRequiredElement<HTMLSpanElement>('tc-automation-text');
+   const planCard = getRequiredElement<HTMLElement>('plan-card');
+   const planContentEl = getRequiredElement<HTMLElement>('plan-content');
+   const activePlanCard = getRequiredElement<HTMLElement>('active-plan-card');
+@@ -1752,6 +1819,7 @@ let bgQueueClearedNotice = false;
+     const liveRunning = Boolean(latestState && latestState.running);
+     renderInterrupted(state.interrupted, liveRunning, viewingHistory);
+     renderApprovalMemory(state.approval_memory);
++    renderTaskCenter(state);
+     statusEl.textContent = state.status || (state.running ? '运行中' : '空闲');
+     if (bgQueueClearedNotice && !viewingHistory &&
+         !(state.background_queue && state.background_queue.length)) {
+@@ -1987,6 +2055,410 @@ let bgQueueClearedNotice = false;
+     });
+   }
+ 
++  // ---- Smart page suggestions (0.30.0) -------------------------------------
++  let pageInsightsRequestedAt = 0;
++
++  function formatInsightChars(n: number): string {
++    if (n >= 10000) {
++      return `${(n / 10000).toFixed(1)} 万字`;
++    }
++    if (n >= 1000) {
++      return `${(n / 1000).toFixed(1)} 千字`;
++    }
++    return `${n} 字`;
++  }
++
++  function buildSmartSuggestions(ins: PageInsights): SmartSuggestion[] {
++    const out: SmartSuggestion[] = [];
++    const textChars = ins.text_chars || 0;
++    const headings = ins.heading_count || 0;
++    const tables = ins.table_count || 0;
++    const links = ins.link_count || 0;
++    const inputs = ins.input_count || 0;
++    const lang = (ins.lang || '').toLowerCase();
++    const isZh = lang.startsWith('zh');
++    if (textChars >= 160 || headings >= 2) {
++      out.push({
++        action: 'summarize',
++        label: '总结此页',
++        reason: `约 ${formatInsightChars(textChars)}，${headings} 个标题`,
++        intent:
++            '请阅读当前页面并用不超过 5 条要点总结主要内容，保留关键数字、结论与重要限定条件。',
++      });
++    }
++    if (tables > 0) {
++      out.push({
++        action: 'extract_table',
++        label: '提取表格',
++        reason: `发现 ${tables} 个表格（最多 ${ins.table_rows_max || 0} 行）`,
++        intent:
++            '请提取当前页面中的表格数据，用 Markdown 表格整理关键行列，并指出最重要的 2–3 个发现。',
++      });
++    }
++    if ((ins.price_hits || 0) > 0 || ins.has_shop_hint) {
++      out.push({
++        action: 'analyze_price',
++        label: '分析价格',
++        reason: `检测到 ${ins.price_hits || 0} 处价格/商品信息`,
++        intent:
++            '请找出当前页面的商品与价格信息，分析性价比与注意事项，并给出是否值得购买的建议。',
++      });
++    }
++    if (lang && !isZh) {
++      out.push({
++        action: 'translate',
++        label: '翻译为中文',
++        reason: `页面语言：${ins.lang}`,
++        intent: '请将当前页面的主要内容翻译成中文，保留原有的标题层级与要点结构。',
++      });
++    }
++    if (links >= 5) {
++      out.push({
++        action: 'extract_links',
++        label: '整理链接',
++        reason: `发现 ${links} 个链接`,
++        intent:
++            '请提取当前页面上的主要链接，按用途分组列出（最多 20 条），并标注最值得查看的 3 个链接及原因。',
++      });
++    }
++    if (inputs > 0) {
++      out.push({
++        action: 'fill_form',
++        label: '填写表单',
++        reason: `发现 ${inputs} 个输入项` +
++            (ins.has_password ? '（含密码框，写操作会先确认）' : ''),
++        intent:
++            '请检查当前页面的表单字段并说明每个字段需要什么信息，先列出我还需要补充的内容；在我确认后再按安全策略填写。',
++      });
++    }
++    if (ins.url && /^https?:/i.test(ins.url)) {
++      out.push({
++        action: 'remember_site',
++        label: '记住本页要点',
++        reason: '保存到站点记忆',
++        intent:
++            '请总结当前页面的关键信息，并调用 remember_site_note 把不超过 200 字的要点保存为当前站点记忆（只保存客观、可复用的事实）。',
++      });
++    }
++    return out.slice(0, 4);
++  }
++
++  function renderPageInsights(result: PageInsights) {
++    suggestionChipsEl.replaceChildren();
++    if (!result.ok) {
++      pageInsightsSummaryEl.textContent =
++          result.error || '无法分析当前页面（请先打开一个普通网页标签页）';
++      return;
++    }
++    const parts: string[] = [];
++    parts.push(result.title ? clipText(result.title, 28) : '当前页面');
++    parts.push(formatInsightChars(result.text_chars || 0));
++    if (result.table_count) {
++      parts.push(`表格 ${result.table_count}`);
++    }
++    if (result.link_count) {
++      parts.push(`链接 ${result.link_count}`);
++    }
++    if (result.input_count) {
++      parts.push(`输入项 ${result.input_count}`);
++    }
++    if (result.price_hits) {
++      parts.push(`价格 ${result.price_hits}`);
++    }
++    if (result.lang) {
++      parts.push(`语言 ${result.lang}`);
++    }
++    pageInsightsSummaryEl.textContent = parts.join(' · ');
++    const suggestions = buildSmartSuggestions(result);
++    if (suggestions.length === 0) {
++      const empty = document.createElement('span');
++      empty.className = 'muted';
++      empty.textContent =
++          '这个页面没有明显可推荐的快捷任务，可以直接在输入框描述你的需求。';
++      suggestionChipsEl.appendChild(empty);
++      return;
++    }
++    for (const suggestion of suggestions) {
++      const chip = document.createElement('button');
++      chip.type = 'button';
++      chip.className = 'suggestion-chip';
++      chip.dataset['action'] = suggestion.action;
++      chip.title = suggestion.intent;
++      const strong = document.createElement('strong');
++      strong.textContent = suggestion.label;
++      const why = document.createElement('span');
++      why.textContent = suggestion.reason;
++      chip.append(strong, why);
++      chip.addEventListener('click', () => startFromSuggestion(suggestion));
++      suggestionChipsEl.appendChild(chip);
++    }
++  }
++
++  function requestPageInsights(force: boolean = true) {
++    const now = Date.now();
++    if (!force && now - pageInsightsRequestedAt < 4000) {
++      return;
++    }
++    if (latestState && latestState.running) {
++      // Do not attach a second CDP session while a task is running; the
++      // background button will refresh once the task ends.
++      pageInsightsSummaryEl.textContent =
++          '任务运行中，完成或取消后可刷新页面建议';
++      return;
++    }
++    pageInsightsRequestedAt = now;
++    pageInsightsSummaryEl.textContent = '正在分析当前页面…';
++    if (force) {
++      suggestionChipsEl.replaceChildren();
++    }
++    chrome.send('analyzePage');
++  }
++
++  function startComposedTask(composed: string): boolean {
++    if (latestState && latestState.running) {
++      intentEl.value = composed;
++      intentEl.dispatchEvent(new Event('input', {bubbles: true}));
++      statusEl.textContent =
++          '任务运行中：已把内容填入输入框，可等待完成后开始或加入队列';
++      return false;
++    }
++    intentEl.value = composed;
++    intentEl.dispatchEvent(new Event('input', {bubbles: true}));
++    chrome.send('startTask', [composed, planModeEl.checked, false]);
++    return true;
++  }
++
++  function startFromSuggestion(suggestion: SmartSuggestion) {
++    startComposedTask(suggestion.intent);
++  }
++
++  pageInsightsRefreshEl.addEventListener('click', () => {
++    requestPageInsights(true);
++  });
++
++  addWebUiListener('page-insights', (result: PageInsights) => {
++    renderPageInsights(result || {ok: false});
++  });
++
++  // ---- Multi-tab research board (0.30.0) -----------------------------------
++  let openTabs: OpenTab[] = [];
++  const selectedResearchUrls = new Set<string>();
++  const MAX_RESEARCH_TABS = 5;
++
++  function selectedResearchTabs(): OpenTab[] {
++    return openTabs.filter((tab) => selectedResearchUrls.has(tab.url));
++  }
++
++  function updateResearchStatus(extra?: string) {
++    if (extra) {
++      researchStatusEl.textContent = extra;
++      return;
++    }
++    researchStatusEl.textContent =
++        `已选 ${selectedResearchUrls.size}/${MAX_RESEARCH_TABS} 个页面（至少 2 个）`;
++  }
++
++  function renderResearchTabs() {
++    researchTabListEl.replaceChildren();
++    if (openTabs.length === 0) {
++      const empty = document.createElement('span');
++      empty.className = 'muted';
++      empty.textContent =
++          '当前窗口没有可研究的普通网页标签页（请先打开 2 个以上 http/https 页面）。';
++      researchTabListEl.appendChild(empty);
++      updateResearchStatus();
++      return;
++    }
++    for (const tab of openTabs) {
++      const label = document.createElement('label');
++      label.className = 'research-tab';
++      const box = document.createElement('input');
++      box.type = 'checkbox';
++      box.className = 'research-tab-checkbox';
++      box.dataset['url'] = tab.url;
++      box.dataset['title'] = tab.title;
++      box.checked = selectedResearchUrls.has(tab.url);
++      box.addEventListener('change', () => {
++        if (box.checked) {
++          if (selectedResearchUrls.size >= MAX_RESEARCH_TABS) {
++            box.checked = false;
++            updateResearchStatus(
++                `最多选择 ${MAX_RESEARCH_TABS} 个页面（已选满）`);
++            return;
++          }
++          selectedResearchUrls.add(tab.url);
++        } else {
++          selectedResearchUrls.delete(tab.url);
++        }
++        updateResearchStatus();
++      });
++      const titleEl = document.createElement('span');
++      titleEl.className = 'research-tab-title';
++      titleEl.textContent = tab.title || '（无标题）';
++      const urlEl = document.createElement('span');
++      urlEl.className = 'research-tab-url muted';
++      urlEl.textContent = tab.url;
++      label.append(box, titleEl, urlEl);
++      researchTabListEl.appendChild(label);
++    }
++    updateResearchStatus();
++  }
++
++  function requestOpenTabs() {
++    researchStatusEl.textContent = '正在读取标签页…';
++    chrome.send('getOpenTabs');
++  }
++
++  researchRefreshEl.addEventListener('click', () => requestOpenTabs());
++
++  addWebUiListener('open-tabs', (result: {
++    ok?: boolean; error?: string; tabs?: OpenTab[];
++  }) => {
++    if (!result.ok) {
++      openTabs = [];
++      renderResearchTabs();
++      researchStatusEl.textContent = result.error || '无法读取标签页';
++      return;
++    }
++    openTabs = result.tabs || [];
++    const valid = new Set(openTabs.map((t) => t.url));
++    for (const url of Array.from(selectedResearchUrls)) {
++      if (!valid.has(url)) {
++        selectedResearchUrls.delete(url);
++      }
++    }
++    renderResearchTabs();
++  });
++
++  researchStartEl.addEventListener('click', () => {
++    const selected = selectedResearchTabs();
++    if (selected.length < 2) {
++      updateResearchStatus(`至少选择 2 个页面（当前 ${selected.length} 个）`);
++      return;
++    }
++    if (selected.length > MAX_RESEARCH_TABS) {
++      updateResearchStatus(`最多选择 ${MAX_RESEARCH_TABS} 个页面`);
++      return;
++    }
++    const lines = selected.map(
++        (tab, i) => `[${i + 1}] 《${tab.title || '未命名页面'}》 ${tab.url}`);
++    const composed =
++        `请对以下 ${selected.length} 个页面做对比研究（这是研究者发起的多来源研究任务）：\n` +
++        lines.join('\n') + '\n\n' +
++        '要求：\n' +
++        '1. 逐一打开或切换并读取这些页面（使用 open_url/read_page/switch_tab 等只读工具），不要只凭网址猜测内容；\n' +
++        '2. 输出一个 Markdown 对比表格，按维度比较它们的核心信息、差异、优点与不足；\n' +
++        '3. 给出结论与建议，并为每条关键信息标注来源编号（如 [1]、[2]）；\n' +
++        '4. 如果某个页面无法读取或内容不足，请明确说明，不要编造。';
++    if (startComposedTask(composed)) {
++      updateResearchStatus(`已开始对比研究（${selected.length} 个来源）`);
++    }
++  });
++
++  // ---- Task center (0.30.0) ------------------------------------------------
++  function renderTaskCenter(state: AgentState) {
++    const running = state.running;
++    const fgParts: string[] = [];
++    if (running) {
++      fgParts.push('运行中');
++      if (state.status) {
++        fgParts.push(state.status);
++      }
++      if (state.step || state.max_steps) {
++        fgParts.push(`第 ${state.step || 0}/${state.max_steps || 0} 步`);
++      }
++      if (state.tool_calls) {
++        fgParts.push(`工具 ${state.tool_calls} 次`);
++      }
++      if (state.intent) {
++        fgParts.push(clipText(state.intent, 32));
++      }
++    }
++    tcFgTextEl.textContent =
++        fgParts.length ? fgParts.join(' · ') : '空闲（无运行中的前台任务）';
++    tcFgCancelEl.hidden = !running;
++
++    const bg = state.background || null;
++    const bgRunning = Boolean(bg && bg.running);
++    const bgParts: string[] = [];
++    if (bgRunning) {
++      bgParts.push('运行中');
++      if (bg!.status) {
++        bgParts.push(bg!.status);
++      }
++      if (bg!.step || bg!.max_steps) {
++        bgParts.push(`第 ${bg!.step || 0}/${bg!.max_steps || 0} 步`);
++      }
++      if (bg!.tool_calls) {
++        bgParts.push(`工具 ${bg!.tool_calls} 次`);
++      }
++      if (bg!.intent) {
++        bgParts.push(clipText(bg!.intent, 32));
++      }
++    }
++    tcBgTextEl.textContent =
++        bgParts.length ? bgParts.join(' · ') : '空闲（无运行中的后台任务）';
++    tcBgCancelEl.hidden = !bgRunning;
++
++    const queue = state.background_queue || [];
++    tcQueueListEl.replaceChildren();
++    if (queue.length === 0) {
++      const empty = document.createElement('span');
++      empty.className = 'muted';
++      empty.textContent = '无排队任务';
++      tcQueueListEl.appendChild(empty);
++    } else {
++      queue.forEach((item, index) => {
++        const row = document.createElement('span');
++        row.className = 'tc-queue-item';
++        row.dataset['index'] = String(index);
++        const text = document.createElement('span');
++        text.textContent = `${index + 1}. ${clipText(item.intent || '', 40)}`;
++        const remove = document.createElement('button');
++        remove.type = 'button';
++        remove.className = 'tc-queue-remove';
++        remove.dataset['index'] = String(index);
++        remove.textContent = '移除';
++        remove.title =
++            '只从后台排队中移除这一条任务，不影响正在运行的前台/后台任务';
++        remove.addEventListener('click', () => {
++          remove.disabled = true;
++          chrome.send('removeBackgroundQueue', [index]);
++        });
++        row.append(text, remove);
++        tcQueueListEl.appendChild(row);
++      });
++    }
++
++    const schedules = state.schedules || [];
++    const enabledSchedules =
++        schedules.filter((s) => s.enabled !== false).length;
++    const workflows = state.workflows || [];
++    const sessions = state.sessions || [];
++    tcAutomationTextEl.textContent =
++        `定时任务 ${schedules.length} 个（启用 ${enabledSchedules}） · 自动化流程 ${workflows.length} 个 · 历史任务 ${sessions.length} 条`;
++    tcSummaryEl.textContent = running && bgRunning ?
++        '前台与后台同时运行中' :
++        (queue.length > 0 ? `后台排队 ${queue.length} 条` : '');
++  }
++
++  tcFgCancelEl.addEventListener('click', () => {
++    tcFgCancelEl.disabled = true;
++    chrome.send('cancelTask');
++  });
++  tcBgCancelEl.addEventListener('click', () => {
++    tcBgCancelEl.disabled = true;
++    chrome.send('cancelBackgroundTask');
++  });
++  addWebUiListener('background-queue-removed', (result: {
++    ok?: boolean; index?: number; error?: string;
++  }) => {
++    tcSummaryEl.textContent = result.ok ?
++        `已移除后台排队任务 #${(result.index || 0) + 1}` :
++        (result.error || '移除排队任务失败');
++    chrome.send('getState');
++  });
++
+   function renderSessions(state: AgentState) {
+     sessionStrip.replaceChildren();
+     const sessions = state.sessions || [];
+@@ -4232,6 +4704,12 @@ let bgQueueClearedNotice = false;
+     if (showSchedules) {
+       chrome.send('getState');
+     }
++    if (showTask) {
++      // Refresh the proactive page suggestions (throttled) and the open-tab
++      // list for the research board whenever the task view becomes visible.
++      requestPageInsights(false);
++      requestOpenTabs();
++    }
+   }
+ 
+   function setSettingsStatus(text: string, isError: boolean = false) {

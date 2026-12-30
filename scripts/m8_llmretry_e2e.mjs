@@ -58,9 +58,10 @@ function startLlm(calls, counts) {
       if (req.method !== 'POST' || !req.url.endsWith('/chat/completions')) {
         res.writeHead(404); res.end(); return;
       }
-      let body = '';
-      req.on('data', (c) => { body += c; });
+      const chunks = [];
+      req.on('data', (c) => { chunks.push(c); });
       req.on('end', async () => {
+        const body = Buffer.concat(chunks).toString('utf8');
         let parsed = {};
         try { parsed = JSON.parse(body); } catch (e) {}
         const messages = parsed.messages || [];
