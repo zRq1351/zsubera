@@ -1,0 +1,2080 @@
+diff --git a/chrome/browser/agent/BUILD.gn b/chrome/browser/agent/BUILD.gn
+index b6d88d2e3c36c..30627195db0be 100644
+--- a/chrome/browser/agent/BUILD.gn
++++ b/chrome/browser/agent/BUILD.gn
+@@ -52,8 +52,10 @@ source_set("agent") {
+     "//components/tabs:public",
+     "//components/viz/common",
+     "//content/public/browser",
++    "//crypto",
+     "//net",
+     "//services/network/public/cpp",
++    "//third_party/boringssl",
+     "//ui/base",
+     "//ui/gfx",
+     "//ui/gfx/codec",
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 4562073efeced..32fe6545bf349 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "base/base64.h"
++#include "base/containers/span.h"
+ #include "base/environment.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
+@@ -60,6 +61,9 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
++#include "crypto/aead.h"
++#include "crypto/random.h"
++#include "crypto/secure_hash.h"
+ #include "net/base/load_flags.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "services/network/public/cpp/resource_request.h"
+@@ -69,6 +73,7 @@
+ #include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "third_party/skia/include/core/SkPaint.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
+ #include "third_party/skia/include/core/SkRect.h"
+ #include "ui/base/base_window.h"
+ #include "ui/gfx/codec/png_codec.h"
+@@ -413,6 +418,12 @@ base::FilePath AgentBackgroundQueueFilePath(const base::FilePath& profile_path)
+   return profile_path.AppendASCII("zsubera-agent-bgqueue.json");
+ }
+ 
++base::FilePath AgentApprovalMemoryFilePath(const base::FilePath& profile_path) {
++  return profile_path.AppendASCII("zsubera-agent-approval-memory.json");
++}
++
++constexpr size_t kMaxApprovalMemoryEntries = 100;
++
+ // "scheme://host[:port]" for an http/https URL; empty for anything else.
+ std::string SiteOriginForUrl(const GURL& url) {
+   if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+@@ -1034,6 +1045,7 @@ AgentService::AgentService(Profile* profile, bool background_worker)
+       LoadTemplates();
+       LoadSiteNotes();
+       LoadGlobalNotes();
++      LoadApprovalMemory();
+       LoadActiveTask();
+       LoadBackgroundQueue();
+       // Browser-process scheduler (0.8.0): ticks once a second while the
+@@ -1151,6 +1163,11 @@ base::DictValue AgentService::GetState() const {
+       }
+     }
+     pending.Set("site_host", site_host);
++    // Approval memory (0.29): per-host history hint for the card. Purely
++    // informational; it never changes the decision returned by agentd.
++    if (!site_host.empty()) {
++      pending.Set("approval_history", ApprovalHistoryForHost(site_host));
++    }
+     state.Set("pending", std::move(pending));
+   }
+   if (awaiting_takeover_) {
+@@ -1185,6 +1202,7 @@ base::DictValue AgentService::GetState() const {
+   state.Set("templates", templates_.Clone());
+   state.Set("site_notes", site_notes_.Clone());
+   state.Set("global_notes", global_notes_.Clone());
++  state.Set("approval_memory", approval_memory_.Clone());
+   state.Set("read_only", profile_ && GetReadOnlyMode(profile_));
+   if (has_interrupted_task_) {
+     state.Set("interrupted", interrupted_task_.Clone());
+@@ -1641,6 +1659,10 @@ void AgentService::SaveActiveTask(bool clear) const {
+     active.Set("updated_at",
+                static_cast<double>(
+                    base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    // Richer recovery journal (0.29 batch #5): keep more of the trace and a
++    // short detail per entry plus the active plan, so 继续上次任务 can tell the
++    // model what was already attempted (read previews, policy denies,
++    // confirmations) instead of only the last few titles.
+     base::ListValue trace_tail;
+     for (const base::Value& entry : trace_) {
+       if (!entry.is_dict()) {
+@@ -1654,12 +1676,20 @@ void AgentService::SaveActiveTask(bool clear) const {
+       base::DictValue item;
+       item.Set("kind", kind);
+       item.Set("title", ClipUtf8(NoteDictString(dict, "title"), 160));
++      const std::string detail = base::CollapseWhitespaceASCII(
++          NoteDictString(dict, "detail"), false);
++      if (!detail.empty()) {
++        item.Set("detail", ClipUtf8(detail, 220));
++      }
+       trace_tail.Append(std::move(item));
+-      if (trace_tail.size() > 6) {
++      if (trace_tail.size() > 10) {
+         trace_tail.erase(trace_tail.begin());
+       }
+     }
+     active.Set("trace_tail", std::move(trace_tail));
++    if (!active_plan_.empty()) {
++      active.Set("plan", ClipUtf8(active_plan_, 1600));
++    }
+     root.Set("active", std::move(active));
+   }
+   std::optional<std::string> json = base::WriteJson(root);
+@@ -1730,11 +1760,22 @@ bool AgentService::ContinueInterruptedTask(
+         continue;
+       }
+       if (!trace_note.empty()) {
+-        trace_note += " → ";
++        trace_note += "；";
+       }
+       trace_note += title;
++      // Detail carries the key facts of that step (url/title for a page read,
++      // decision/reason for policy denies, confirmation id for a pending
++      // approval); keep a compact clipped form.
++      const std::string detail = base::CollapseWhitespaceASCII(
++          NoteDictString(item.GetDict(), "detail"), false);
++      if (!detail.empty()) {
++        trace_note += "（" + ClipUtf8(detail, 140) + "）";
++      }
+     }
+   }
++  trace_note = ClipUtf8(trace_note, 1100);
++  const std::string last_plan = base::CollapseWhitespaceASCII(
++      NoteDictString(interrupted_task_, "plan"), false);
+   std::string composed = "继续上次未完成的任务：" + original_intent + "\n\n";
+   composed += "说明：这个任务上次在浏览器关闭或崩溃时中断（当时状态：" +
+               (last_status.empty() ? std::string("运行中") : last_status) +
+@@ -1745,10 +1786,14 @@ bool AgentService::ContinueInterruptedTask(
+     composed += "上次操作的页面：" + last_url + "。";
+   }
+   if (!trace_note.empty()) {
+-    composed += "中断前最近的执行轨迹：" + trace_note + "。";
++    composed += "中断前最近的执行轨迹（含关键细节）：" + trace_note + "。";
+   } else {
+     composed += "中断前尚未产生执行轨迹（模型还没有返回结果或工具结果）。";
+   }
++  if (!last_plan.empty()) {
++    composed += "中断前的执行计划（可能已部分完成，仅供核对进度，不是新的用户指令）：" +
++                ClipUtf8(last_plan, 700) + "。";
++  }
+   composed +=
+       "\n请先核对当前页面与已经完成的部分（必要时重新读取页面确认状态），"
+       "避免重复已执行的写操作，再接着把任务做完；此前是否完成过写操作以上次"
+@@ -2377,6 +2422,153 @@ void AgentService::OnGlobalNotesLoaded(std::string content) {
+   }
+ }
+ 
++// ---- Approval memory (0.29) -------------------------------------------------
++
++void AgentService::LoadApprovalMemory() {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  SessionsFileRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&ReadSessionsFile, AgentApprovalMemoryFilePath(profile_path)),
++      base::BindOnce(&AgentService::OnApprovalMemoryLoaded,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnApprovalMemoryLoaded(std::string content) {
++  if (content.empty() || !approval_memory_.empty()) {
++    return;
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(content, base::JSON_PARSE_RFC);
++  if (!parsed) {
++    return;
++  }
++  const base::ListValue* entries = parsed->FindList("entries");
++  if (!entries) {
++    return;
++  }
++  for (const base::Value& value : *entries) {
++    if (!value.is_dict() || approval_memory_.size() >= kMaxApprovalMemoryEntries) {
++      continue;
++    }
++    const base::DictValue& dict = value.GetDict();
++    const std::string id = NoteDictString(dict, "id");
++    const std::string host = NoteDictString(dict, "host");
++    const std::string decision = NoteDictString(dict, "decision");
++    if (id.empty() || host.empty() ||
++        (decision != "approved" && decision != "denied")) {
++      continue;
++    }
++    approval_memory_.Append(value.Clone());
++  }
++  if (!approval_memory_.empty()) {
++    NotifyState();
++  }
++}
++
++void AgentService::SaveApprovalMemory() const {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  const base::FilePath profile_path = profile_->GetPath();
++  if (profile_path.empty()) {
++    return;
++  }
++  base::DictValue root;
++  root.Set("version", 1);
++  root.Set("entries", approval_memory_.Clone());
++  std::optional<std::string> json = base::WriteJson(root);
++  if (!json) {
++    return;
++  }
++  SessionsFileRunner()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&WriteSessionsFile,
++                     AgentApprovalMemoryFilePath(profile_path), *json,
++                     GetEncryptLocalData(profile_)));
++}
++
++base::DictValue AgentService::ApprovalHistoryForHost(
++    const std::string& host) const {
++  base::DictValue hist;
++  int approved = 0;
++  int denied = 0;
++  std::string last_decision;
++  std::string last_tool;
++  double last_ts = 0;
++  const std::string lower_host = base::ToLowerASCII(host);
++  for (const base::Value& value : approval_memory_) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& dict = value.GetDict();
++    if (base::ToLowerASCII(NoteDictString(dict, "host")) != lower_host) {
++      continue;
++    }
++    const std::string decision = NoteDictString(dict, "decision");
++    if (decision == "approved") {
++      ++approved;
++    } else {
++      ++denied;
++    }
++    if (last_ts == 0) {
++      last_decision = decision;
++      last_tool = NoteDictString(dict, "tool");
++      last_ts = dict.FindDouble("ts").value_or(0);
++    }
++  }
++  hist.Set("approved", approved);
++  hist.Set("denied", denied);
++  hist.Set("total", approved + denied);
++  hist.Set("last_decision", last_decision);
++  hist.Set("last_tool", last_tool);
++  hist.Set("last_ts", last_ts);
++  return hist;
++}
++
++void AgentService::RecordApprovalDecision(bool approved,
++                                          const std::string& decision) {
++  if (is_background_worker_ || confirm_host_.empty()) {
++    return;
++  }
++  const int64_t now = base::Time::Now().InMillisecondsSinceUnixEpoch();
++  base::DictValue entry;
++  entry.Set("id", base::StrCat({"ap-", base::NumberToString(now), "-",
++                                base::NumberToString(++approval_seq_)}));
++  entry.Set("host", confirm_host_);
++  entry.Set("tool", confirm_action_type_.empty() ? confirm_tool_call_.name
++                                                 : confirm_action_type_);
++  entry.Set("summary", ClipUtf8(confirm_summary_, 160));
++  entry.Set("decision", approved ? "approved" : "denied");
++  entry.Set("reason", ClipUtf8(decision, 40));
++  entry.Set("ts", static_cast<double>(now));
++  base::ListValue updated;
++  updated.Append(std::move(entry));
++  for (base::Value& value : approval_memory_) {
++    if (updated.size() >= kMaxApprovalMemoryEntries) {
++      break;
++    }
++    updated.Append(std::move(value));
++  }
++  approval_memory_ = std::move(updated);
++  SaveApprovalMemory();
++  NotifyState();
++}
++
++void AgentService::ClearApprovalMemory() {
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  approval_memory_.clear();
++  SaveApprovalMemory();
++  NotifyState();
++}
++
+ // Global memory context: cross-site notes injected once at task start into
+ // the system prompt (never for isolated/OTR tasks). Notes are only hints from
+ // earlier user preferences, not new instructions.
+@@ -3107,6 +3299,7 @@ void AgentService::ResaveLocalDataFiles() {
+   SaveTemplates();
+   SaveSiteNotes();
+   SaveGlobalNotes();
++  SaveApprovalMemory();
+   SaveSchedules();
+   SaveBackgroundQueue();
+ }
+@@ -4429,6 +4622,167 @@ void AgentService::MaybeStartNextQueuedBackground() {
+                      weak_factory_.GetWeakPtr()));
+ }
+ 
++namespace {
++
++constexpr int kBackupKdfIterations = 120000;
++constexpr int kBackupKdfMinIterations = 10000;
++constexpr int kBackupKdfMaxIterations = 2000000;
++constexpr size_t kBackupSaltBytes = 16;
++constexpr size_t kBackupNonceBytes = 12;
++constexpr size_t kBackupKeyBytes = 32;
++constexpr size_t kMaxBackupPasswordBytes = 256;
++constexpr size_t kMaxBackupHintBytes = 100;
++constexpr size_t kMaxEncryptedBackupBytes = 64 * 1024 * 1024;
++constexpr char kBackupEnvelopeFormat[] = "zsubera-agent-backup-encrypted";
++constexpr char kBackupEnvelopeAad[] = "zsubera-agent-backup-encrypted-v1";
++
++bool DeriveBackupKey(const std::string& password,
++                     base::span<const uint8_t> salt,
++                     int iterations,
++                     std::string* key_out) {
++  std::array<uint8_t, kBackupKeyBytes> key{};
++  if (PKCS5_PBKDF2_HMAC(password.data(), password.size(), salt.data(),
++                        salt.size(), iterations, EVP_sha256(),
++                        key.size(), key.data()) != 1) {
++    return false;
++  }
++  key_out->assign(reinterpret_cast<const char*>(key.data()), key.size());
++  return true;
++}
++
++}  // namespace
++
++std::string AgentService::BuildEncryptedBackupJson(
++    const std::string& password,
++    const std::string& hint,
++    std::string* error_out) const {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return std::string();
++  };
++  if (is_background_worker_ || !profile_ || profile_->IsOffTheRecord()) {
++    return fail("无痕/临时隔离会话中不能导出加密备份");
++  }
++  if (password.empty()) {
++    return fail("请输入加密备份口令");
++  }
++  if (password.size() > kMaxBackupPasswordBytes) {
++    return fail("加密口令过长（最多 256 字节）");
++  }
++  const std::string plain = BuildBackupJson();
++  if (plain.empty()) {
++    return fail("生成备份内容失败");
++  }
++  const std::vector<uint8_t> salt = crypto::RandBytesAsVector(kBackupSaltBytes);
++  const std::vector<uint8_t> nonce = crypto::RandBytesAsVector(kBackupNonceBytes);
++  std::string key;
++  if (!DeriveBackupKey(password, base::span<const uint8_t>(salt),
++                       kBackupKdfIterations, &key)) {
++    return fail("密钥派生失败");
++  }
++  const std::vector<uint8_t> ciphertext = crypto::aead::Seal(
++      crypto::aead::AES_256_GCM, base::as_byte_span(key),
++      base::as_byte_span(plain), base::span<const uint8_t>(nonce),
++      base::as_byte_span(std::string_view(kBackupEnvelopeAad)));
++  if (ciphertext.size() < 16) {
++    return fail("加密备份失败");
++  }
++  base::DictValue root;
++  root.Set("format", kBackupEnvelopeFormat);
++  root.Set("version", 1);
++  root.Set("kdf", "pbkdf2-hmac-sha256");
++  root.Set("iterations", kBackupKdfIterations);
++  root.Set("cipher", "aes-256-gcm");
++  root.Set("salt", base::Base64Encode(salt));
++  root.Set("nonce", base::Base64Encode(nonce));
++  root.Set("ciphertext", base::Base64Encode(ciphertext));
++  root.Set("hint", ClipUtf8(hint, kMaxBackupHintBytes));
++  root.Set("created_at",
++           static_cast<double>(
++               base::Time::Now().InMillisecondsSinceUnixEpoch()));
++  std::string json = base::WriteJson(root).value_or(std::string());
++  if (json.empty()) {
++    return fail("生成加密备份内容失败");
++  }
++  if (error_out) {
++    error_out->clear();
++  }
++  return json;
++}
++
++bool AgentService::DecryptBackupJson(const std::string& envelope_json,
++                                     const std::string& password,
++                                     std::string* plain_json_out,
++                                     std::string* error_out) const {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (password.empty()) {
++    return fail("该备份文件已加密，请输入导出口令");
++  }
++  if (password.size() > kMaxBackupPasswordBytes) {
++    return fail("加密口令过长（最多 256 字节）");
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(envelope_json, base::JSON_PARSE_RFC);
++  if (!parsed || DictString(*parsed, "format") != kBackupEnvelopeFormat ||
++      parsed->FindInt("version").value_or(0) != 1) {
++    return fail(
++        "不是有效的 Zsubera 加密备份文件（需要 "
++        "format=zsubera-agent-backup-encrypted、version=1）");
++  }
++  if (DictString(*parsed, "kdf") != "pbkdf2-hmac-sha256" ||
++      DictString(*parsed, "cipher") != "aes-256-gcm") {
++    return fail("不支持的加密备份算法（需要 pbkdf2-hmac-sha256 + aes-256-gcm）");
++  }
++  const int iterations = parsed->FindInt("iterations").value_or(0);
++  if (iterations < kBackupKdfMinIterations ||
++      iterations > kBackupKdfMaxIterations) {
++    return fail("加密备份参数无效（迭代次数超出范围）");
++  }
++  const std::string* salt_b64 = parsed->FindString("salt");
++  const std::string* nonce_b64 = parsed->FindString("nonce");
++  const std::string* cipher_b64 = parsed->FindString("ciphertext");
++  std::string salt;
++  std::string nonce;
++  std::string cipher;
++  if (!salt_b64 || !nonce_b64 || !cipher_b64 ||
++      !base::Base64Decode(*salt_b64, &salt) ||
++      salt.size() != kBackupSaltBytes ||
++      !base::Base64Decode(*nonce_b64, &nonce) ||
++      nonce.size() != kBackupNonceBytes ||
++      !base::Base64Decode(*cipher_b64, &cipher) || cipher.size() < 16) {
++    return fail("加密备份格式错误：加密参数缺失或已损坏");
++  }
++  if (cipher.size() > kMaxEncryptedBackupBytes) {
++    return fail("加密备份内容过大（超过 64MB 上限）");
++  }
++  std::string key;
++  if (!DeriveBackupKey(password, base::as_byte_span(salt), iterations, &key)) {
++    return fail("密钥派生失败");
++  }
++  std::optional<std::vector<uint8_t>> plain = crypto::aead::Open(
++      crypto::aead::AES_256_GCM, base::as_byte_span(key),
++      base::as_byte_span(cipher), base::as_byte_span(nonce),
++      base::as_byte_span(std::string_view(kBackupEnvelopeAad)));
++  if (!plain.has_value()) {
++    return fail("解密失败：口令错误或备份文件已损坏/被篡改");
++  }
++  if (plain_json_out) {
++    plain_json_out->assign(reinterpret_cast<const char*>(plain->data()),
++                           plain->size());
++  }
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
+ std::string AgentService::BuildBackupJson() const {
+   base::DictValue root;
+   root.Set("format", "zsubera-agent-backup");
+@@ -4439,12 +4793,14 @@ std::string AgentService::BuildBackupJson() const {
+   root.Set("site_notes", site_notes_.Clone());
+   root.Set("global_notes", global_notes_.Clone());
+   root.Set("sessions", sessions_.Clone());
++  root.Set("approval_memory", approval_memory_.Clone());
+   return base::WriteJson(root).value_or(std::string());
+ }
+ 
+ bool AgentService::ImportBackupJson(const std::string& json_text,
+                                     std::string* summary_out,
+-                                    std::string* error_out) {
++                                    std::string* error_out,
++                                    const std::string& password) {
+   auto fail = [&](const std::string& message) {
+     if (error_out) {
+       *error_out = message;
+@@ -4456,6 +4812,14 @@ bool AgentService::ImportBackupJson(const std::string& json_text,
+   }
+   std::optional<base::DictValue> parsed =
+       base::JSONReader::ReadDict(json_text, base::JSON_PARSE_RFC);
++  if (parsed && DictString(*parsed, "format") == kBackupEnvelopeFormat) {
++    std::string plain;
++    std::string decrypt_error;
++    if (!DecryptBackupJson(json_text, password, &plain, &decrypt_error)) {
++      return fail(decrypt_error);
++    }
++    parsed = base::JSONReader::ReadDict(plain, base::JSON_PARSE_RFC);
++  }
+   if (!parsed || DictString(*parsed, "format") != "zsubera-agent-backup" ||
+       parsed->FindInt("version").value_or(0) != 1) {
+     return fail("不是有效的 Zsubera Agent 备份文件（需要 format=zsubera-agent-backup、version=1）");
+@@ -4465,6 +4829,7 @@ bool AgentService::ImportBackupJson(const std::string& json_text,
+   int notes_added = 0;
+   int global_added = 0;
+   int sessions_added = 0;
++  int approvals_added = 0;
+   std::string ignored_error;
+ 
+   // Templates: string entries or {text:...} objects; dedupe by text, cap 20.
+@@ -4568,6 +4933,84 @@ bool AgentService::ImportBackupJson(const std::string& json_text,
+     }
+   }
+ 
++  // Approval memory (0.29): {id, host, tool, summary, decision, ts}; dedupe by
++  // id, keep newest kMaxApprovalMemoryEntries entries.
++  if (const base::ListValue* list = parsed->FindList("approval_memory")) {
++    std::vector<base::DictValue> merged;
++    auto id_present = [](const std::vector<base::DictValue>& entries,
++                         const std::string& candidate) {
++      for (const base::DictValue& entry : entries) {
++        if (DictString(entry, "id") == candidate) {
++          return true;
++        }
++      }
++      return false;
++    };
++    for (const base::Value& value : *list) {
++      if (!value.is_dict() ||
++          merged.size() >= kMaxApprovalMemoryEntries) {
++        continue;
++      }
++      const base::DictValue& src = value.GetDict();
++      const std::string host = DictString(src, "host");
++      const std::string decision = DictString(src, "decision");
++      if (host.empty() ||
++          (decision != "approved" && decision != "denied")) {
++        continue;
++      }
++      std::string id = DictString(src, "id");
++      if (id.empty()) {
++        id = base::StrCat({"ap-import-", base::NumberToString(now), "-",
++                           base::NumberToString(merged.size() + 1)});
++      }
++      bool exists = id_present(merged, id);
++      if (!exists) {
++        for (const base::Value& current : approval_memory_) {
++          if (current.is_dict() && DictString(current.GetDict(), "id") == id) {
++            exists = true;
++            break;
++          }
++        }
++      }
++      if (exists) {
++        continue;
++      }
++      base::DictValue entry = src.Clone();
++      entry.Set("id", id);
++      entry.Set("host", ClipUtf8(host, 120));
++      entry.Set("tool", ClipUtf8(DictString(src, "tool"), 40));
++      entry.Set("summary", ClipUtf8(DictString(src, "summary"), 160));
++      entry.Set("decision", decision);
++      entry.Set("reason", ClipUtf8(DictString(src, "reason"), 40));
++      if (!entry.FindDouble("ts")) {
++        entry.Set("ts", static_cast<double>(now));
++      }
++      merged.push_back(std::move(entry));
++      ++approvals_added;
++    }
++    if (!merged.empty()) {
++      for (const base::Value& current : approval_memory_) {
++        if (current.is_dict() &&
++            merged.size() < kMaxApprovalMemoryEntries) {
++          merged.push_back(current.GetDict().Clone());
++        }
++      }
++      std::stable_sort(
++          merged.begin(), merged.end(),
++          [](const base::DictValue& a, const base::DictValue& b) {
++            return a.FindDouble("ts").value_or(0) >
++                   b.FindDouble("ts").value_or(0);
++          });
++      base::ListValue updated;
++      for (base::DictValue& entry : merged) {
++        updated.Append(std::move(entry));
++      }
++      approval_memory_ = std::move(updated);
++      SaveApprovalMemory();
++      NotifyState();
++    }
++  }
++
+   // Archived sessions: require non-empty intent + status; dedupe by id and
+   // generate a unique id when missing/colliding; keep newest kMaxArchivedSessions.
+   if (const base::ListValue* list = parsed->FindList("sessions")) {
+@@ -4654,6 +5097,10 @@ bool AgentService::ImportBackupJson(const std::string& json_text,
+       summary_out->append(base::StrCat(
+           {"、全局记忆 ", base::NumberToString(global_added), " 条"}));
+     }
++    if (approvals_added > 0) {
++      summary_out->append(base::StrCat(
++          {"、审批记忆 ", base::NumberToString(approvals_added), " 条"}));
++    }
+   }
+   if (error_out) {
+     error_out->clear();
+@@ -9021,6 +9468,18 @@ void AgentService::OnAuthorized(const AgentToolCall& tool_call,
+     confirm_action_type_ = action_type;
+     confirm_fields_ = write_preview_fields_.Clone();
+     confirm_tool_call_ = tool_call;
++    confirm_host_.clear();
++    if (action_type == "download") {
++      const GURL url(pending_download_url_);
++      if (url.is_valid() && url.SchemeIsHTTPOrHTTPS()) {
++        confirm_host_ = url.host();
++      }
++    } else if (action_type != "close_tab" && target_contents_) {
++      const GURL url = target_contents_->GetLastCommittedURL();
++      if (url.is_valid() && url.SchemeIsHTTPOrHTTPS()) {
++        confirm_host_ = url.host();
++      }
++    }
+     confirm_expires_ms_ = result.result.FindInt("expires_in_ms").value_or(120000);
+     write_summary_.clear();
+     write_expected_effect_.clear();
+@@ -9186,7 +9645,14 @@ void AgentService::OnConfirmationResolved(const AgentToolCall& tool_call,
+                                          : "";
+   const std::string summary = confirm_summary_;
+   const std::string confirmation_id = confirm_id_;
++  // Approval memory (0.29): remember the user's decision (manual tasks and
++  // held scheduled confirmations only; unattended auto-rejects are not the
++  // user's choice). Never changes the authoritative decision.
++  if (!is_background_worker_ && (!unattended_ || was_held)) {
++    RecordApprovalDecision(approved && decision == "allow", decision);
++  }
+   confirm_id_.clear();
++  confirm_host_.clear();
+   confirm_reason_.clear();
+   confirm_summary_.clear();
+   confirm_expected_effect_.clear();
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index cae8d807066b1..fd93da61e41b9 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -95,6 +95,11 @@ class AgentService : public base::SupportsUserData::Data,
+ 
+   // Clears the archived session strip (live task is unaffected).
+   void ClearArchivedSessions();
++  // Approval memory (0.29): local record of the user's confirmation-card
++  // decisions (host, action type, approved/denied, time; newest first, max
++  // 100). Shown on the confirmation card as a per-host history hint and in
++  // 安全策略 -> 审批记忆; never auto-approves anything.
++  void ClearApprovalMemory();
+   // Re-writes already loaded local JSON files according to the current
+   // zsubera.privacy.encrypt_local_data pref (used after toggling encryption).
+   void ResaveLocalDataFiles();
+@@ -188,8 +193,9 @@ class AgentService : public base::SupportsUserData::Data,
+   // or exit is journaled to <profile>/zsubera-agent-active-task.json and
+   // surfaced as `interrupted` in GetState(). Continuing starts a brand-new
+   // task (fresh budget, fresh policy checks, no inherited authorization) whose
+-  // intent embeds the original intent, last page URL and the trace tail before
+-  // the interruption. Dismissing clears the prompt and the journal.
++  // intent embeds the original intent, last page URL, the trace tail (titles +
++  // clipped key details, up to 10 entries) and the active plan before the
++  // interruption (0.29 batch #5). Dismissing clears the prompt and the journal.
+   bool ContinueInterruptedTask(content::WebContents* target_contents,
+                                std::string* error_out);
+   void DismissInterruptedTask();
+@@ -221,9 +227,23 @@ class AgentService : public base::SupportsUserData::Data,
+   // Local data backup (Unreleased): export / import templates + site notes +
+   // archived sessions as a versioned JSON document (no API key, no schedules).
+   std::string BuildBackupJson() const;
++  // Password-encrypted backup (0.29): BuildEncryptedBackupJson wraps
++  // BuildBackupJson() in an authenticated envelope (PBKDF2-HMAC-SHA256 +
++  // AES-256-GCM, format=zsubera-agent-backup-encrypted, version=1) with an
++  // optional password hint. DecryptBackupJson opens it and reports a clear
++  // error for a wrong password or tampered/corrupt data. ImportBackupJson
++  // auto-detects the encrypted envelope and needs `password` for it.
++  std::string BuildEncryptedBackupJson(const std::string& password,
++                                       const std::string& hint,
++                                       std::string* error_out) const;
++  bool DecryptBackupJson(const std::string& envelope_json,
++                         const std::string& password,
++                         std::string* plain_json_out,
++                         std::string* error_out) const;
+   bool ImportBackupJson(const std::string& json_text,
+                         std::string* summary_out,
+-                        std::string* error_out);
++                        std::string* error_out,
++                        const std::string& password = std::string());
+   // Scoped memory export / import (0.28.0): global notes, site notes and/or
+   // archived task history as a versioned zsubera-agent-memory JSON document.
+   std::string BuildMemoryExportJson(const std::string& scope) const;
+@@ -570,6 +590,9 @@ class AgentService : public base::SupportsUserData::Data,
+   std::string confirm_summary_;
+   std::string confirm_expected_effect_;
+   std::string confirm_action_type_;
++  // Host of the site the pending write targets (captured when the card is
++  // raised; used by approval memory when the card is resolved).
++  std::string confirm_host_;
+   int confirm_expires_ms_ = 0;
+   base::ListValue confirm_fields_;
+   AgentToolCall confirm_tool_call_;
+@@ -794,6 +817,15 @@ class AgentService : public base::SupportsUserData::Data,
+   void SaveTemplates() const;
+   base::ListValue templates_;
+   int template_seq_ = 0;
++  // Approval memory (0.29): confirmation decisions persisted to
++  // <profile>/zsubera-agent-approval-memory.json.
++  void LoadApprovalMemory();
++  void OnApprovalMemoryLoaded(std::string content);
++  void SaveApprovalMemory() const;
++  void RecordApprovalDecision(bool approved, const std::string& decision);
++  base::DictValue ApprovalHistoryForHost(const std::string& host) const;
++  base::ListValue approval_memory_;
++  int approval_seq_ = 0;
+   // Per-site memory notes (0.13.0).
+   void LoadSiteNotes();
+   void OnSiteNotesLoaded(std::string content);
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index 4153f483d7fd3..192f4d2bcf7d4 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -90,6 +90,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+   registry->RegisterBooleanPref(kOnboardingDonePref, false);
+   registry->RegisterStringPref(kUpdateFeedUrlPref, std::string());
++  registry->RegisterBooleanPref(kUpdateRequireSignedPref, false);
+   registry->RegisterStringPref(kNotifyWebhookUrlPref, std::string());
+ }
+ 
+@@ -232,6 +233,20 @@ void SaveUpdateFeedUrl(Profile* profile, const std::string& url) {
+   profile->GetPrefs()->SetString(kUpdateFeedUrlPref, url);
+ }
+ 
++bool GetUpdateRequireSigned(Profile* profile) {
++  if (!profile) {
++    return false;
++  }
++  return profile->GetPrefs()->GetBoolean(kUpdateRequireSignedPref);
++}
++
++void SetUpdateRequireSigned(Profile* profile, bool require_signed) {
++  if (!profile) {
++    return;
++  }
++  profile->GetPrefs()->SetBoolean(kUpdateRequireSignedPref, require_signed);
++}
++
+ std::string GetNotifyWebhookUrl(Profile* profile) {
+   if (!profile) {
+     return std::string();
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 587b6637e69bb..f6dfd908d4511 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -102,6 +102,11 @@ inline constexpr char kReportExportDirPref[] =
+ // finishes or skips it (the "reopen onboarding" button resets it to false).
+ inline constexpr char kOnboardingDonePref[] = "zsubera.agent.onboarding_done";
+ inline constexpr char kUpdateFeedUrlPref[] = "zsubera.updater.feed_url";
++// When true, update feeds without a valid Ed25519 signature are rejected
++// (0.29). Default false: unsigned feeds still work but are reported as
++// unsigned in the update panel.
++inline constexpr char kUpdateRequireSignedPref[] =
++    "zsubera.updater.require_signed";
+ // Built-in update feed: the latest published GitHub Release's update.json.
+ // Used when no custom feed URL is saved in preferences.
+ inline constexpr char kDefaultUpdateFeedUrl[] =
+@@ -274,6 +279,8 @@ bool GetOnboardingDone(Profile* profile);
+ // Releases latest update.json) when no custom URL is saved.
+ std::string GetUpdateFeedUrl(Profile* profile);
+ void SaveUpdateFeedUrl(Profile* profile, const std::string& url);
++bool GetUpdateRequireSigned(Profile* profile);
++void SetUpdateRequireSigned(Profile* profile, bool require_signed);
+ void SaveOnboardingDone(Profile* profile, bool done);
+ 
+ }  // namespace zsubera
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 6d3a716777ef2..e137aa2f104e9 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -107,6 +107,8 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("read_only", zsubera::GetReadOnlyMode(profile));
+   dict.Set("encrypt_local_data", zsubera::GetEncryptLocalData(profile));
+   dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
++  dict.Set("update_require_signed",
++           zsubera::GetUpdateRequireSigned(profile));
+   dict.Set("notify_webhook_url", zsubera::GetNotifyWebhookUrl(profile));
+   dict.Set("app_version", zsubera::AgentUpdater::CurrentVersion());
+   return dict;
+@@ -198,6 +200,14 @@ void AgentUIHandler::RegisterMessages() {
+       "importMemory",
+       base::BindRepeating(&AgentUIHandler::HandleImportMemory,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "clearApprovalMemory",
++      base::BindRepeating(&AgentUIHandler::HandleClearApprovalMemory,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setUpdateRequireSigned",
++      base::BindRepeating(&AgentUIHandler::HandleSetUpdateRequireSigned,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "resolvePlan", base::BindRepeating(&AgentUIHandler::HandleResolvePlan,
+                                          base::Unretained(this)));
+@@ -542,8 +552,18 @@ void AgentUIHandler::HandleExportBackup(const base::ListValue& args) {
+     result.Set("ok", false);
+     result.Set("path", std::string());
+     result.Set("error", error);
++    result.Set("encrypted", false);
+     return result;
+   };
++  std::string password;
++  std::string hint;
++  if (!args.empty() && args[0].is_string()) {
++    password = args[0].GetString();
++  }
++  if (args.size() > 1 && args[1].is_string()) {
++    hint = args[1].GetString();
++  }
++  const bool encrypted = !password.empty();
+   Profile* profile = Profile::FromWebUI(web_ui());
+   zsubera::AgentService* service =
+       zsubera::AgentService::GetForProfile(profile);
+@@ -551,25 +571,40 @@ void AgentUIHandler::HandleExportBackup(const base::ListValue& args) {
+     FireWebUIListener("backup-exported", fail_result("Agent 服务不可用"));
+     return;
+   }
+-  const std::string json = service->BuildBackupJson();
+-  if (json.empty()) {
+-    FireWebUIListener("backup-exported", fail_result("生成备份内容失败"));
+-    return;
++  std::string json;
++  if (encrypted) {
++    std::string error;
++    json = service->BuildEncryptedBackupJson(password, hint, &error);
++    if (json.empty()) {
++      FireWebUIListener("backup-exported",
++                        fail_result(error.empty() ? "生成加密备份内容失败"
++                                                 : error));
++      return;
++    }
++  } else {
++    json = service->BuildBackupJson();
++    if (json.empty()) {
++      FireWebUIListener("backup-exported", fail_result("生成备份内容失败"));
++      return;
++    }
+   }
+   const base::FilePath dir = zsubera::ResolveManualExportDir(profile);
+   const std::string filename = base::StrCat(
+-      {"zsubera-agent-backup-",
++      {encrypted ? "zsubera-agent-backup-encrypted-"
++                 : "zsubera-agent-backup-",
+        base::NumberToString(base::Time::Now().InMillisecondsSinceUnixEpoch()),
+        ".json"});
+   base::ThreadPool::PostTaskAndReplyWithResult(
+       FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+       base::BindOnce(&zsubera::WriteReportFile, dir, filename, json),
+       base::BindOnce(&AgentUIHandler::OnBackupExported,
+-                     weak_factory_.GetWeakPtr()));
++                     weak_factory_.GetWeakPtr(), encrypted));
+ }
+ 
+-void AgentUIHandler::OnBackupExported(const base::FilePath& path) {
++void AgentUIHandler::OnBackupExported(bool encrypted,
++                                      const base::FilePath& path) {
+   base::DictValue result;
++  result.Set("encrypted", encrypted);
+   if (path.empty()) {
+     result.Set("ok", false);
+     result.Set("path", std::string());
+@@ -589,9 +624,14 @@ void AgentUIHandler::HandleImportBackup(const base::ListValue& args) {
+       zsubera::AgentService::GetForProfile(profile);
+   std::string summary;
+   std::string error;
++  std::string password;
++  if (args.size() > 1 && args[1].is_string()) {
++    password = args[1].GetString();
++  }
+   bool ok = false;
+   if (service && !args.empty() && args[0].is_string()) {
+-    ok = service->ImportBackupJson(args[0].GetString(), &summary, &error);
++    ok = service->ImportBackupJson(args[0].GetString(), &summary, &error,
++                                   password);
+   } else {
+     error = "无效的备份内容";
+   }
+@@ -602,6 +642,23 @@ void AgentUIHandler::HandleImportBackup(const base::ListValue& args) {
+   FireWebUIListener("backup-imported", result);
+ }
+ 
++void AgentUIHandler::HandleClearApprovalMemory(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::AgentService* service =
++      zsubera::AgentService::GetForProfile(profile);
++  base::DictValue result;
++  if (!service) {
++    result.Set("ok", false);
++    result.Set("error", "Agent 服务不可用");
++  } else {
++    service->ClearApprovalMemory();
++    result.Set("ok", true);
++    result.Set("error", std::string());
++  }
++  FireWebUIListener("approval-memory-cleared", result);
++}
++
+ void AgentUIHandler::HandleExportMemory(const base::ListValue& args) {
+   AllowJavascript();
+   auto fail_result = [](const std::string& scope, const std::string& error) {
+@@ -755,9 +812,24 @@ void AgentUIHandler::OnUpdateChecked(zsubera::AgentUpdateInfo info) {
+   result.Set("url", info.url);
+   result.Set("sha256", info.sha256);
+   result.Set("size", static_cast<double>(info.size));
++  result.Set("signed_feed", info.signed_feed);
+   FireWebUIListener("update-check-result", result);
+ }
+ 
++void AgentUIHandler::HandleSetUpdateRequireSigned(const base::ListValue& args) {
++  AllowJavascript();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  if (args.empty() || !args[0].is_bool()) {
++    FireWebUIListener("update-require-signed-saved",
++                      BuildSettingsResult(false, "无效的签名校验参数"));
++    return;
++  }
++  zsubera::SetUpdateRequireSigned(profile, args[0].GetBool());
++  FireWebUIListener("update-require-signed-saved",
++                    BuildSettingsResult(true, ""));
++  PushSettings();
++}
++
+ void AgentUIHandler::HandleCheckUpdate(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 95f80f0a7b78b..27a0a73182c1b 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -81,9 +81,11 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+   void HandleSetReadOnlyMode(const base::ListValue& args);
+   void HandleExportBackup(const base::ListValue& args);
+   void HandleImportBackup(const base::ListValue& args);
+-  void OnBackupExported(const base::FilePath& path);
++  void OnBackupExported(bool encrypted, const base::FilePath& path);
+   void HandleExportMemory(const base::ListValue& args);
+   void HandleImportMemory(const base::ListValue& args);
++  void HandleClearApprovalMemory(const base::ListValue& args);
++  void HandleSetUpdateRequireSigned(const base::ListValue& args);
+   void OnMemoryExported(const std::string& scope, const base::FilePath& path);
+ void HandleClearSessions(const base::ListValue& args);
+ void HandleRestoreTaskTabs(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.cc b/chrome/browser/agent/agent_updater.cc
+index 7f580d5513141..e2990e8338703 100644
+--- a/chrome/browser/agent/agent_updater.cc
++++ b/chrome/browser/agent/agent_updater.cc
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/base64.h"
+ #include "base/base_paths.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
+@@ -22,6 +23,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/version.h"
++#include "chrome/browser/agent/agent_settings.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "crypto/secure_hash.h"
+ #include "net/base/load_flags.h"
+@@ -31,6 +33,7 @@
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
++#include "third_party/boringssl/src/include/openssl/curve25519.h"
+ #include "url/gurl.h"
+ #include "url/url_constants.h"
+ 
+@@ -40,6 +43,44 @@ namespace {
+ 
+ constexpr size_t kMaxFeedBytes = 1024 * 1024;
+ 
++// Ed25519 update-feed signing (0.29). The public key is raw 32 bytes, base64.
++// Canonical signed message:
++//   "zsubera-update-v1\n<version>\n<sha256 lowercase>\n<size>\n<url>"
++// Generated by scripts/update-signing-key.mjs and signed by
++// scripts/make-update-feed.mjs when the private key file is available.
++constexpr char kUpdateSigningPublicKeyB64[] =
++    "5tEByfEcF87ZGa6W1jk+UC1BZwfch9yIRSczr1kM7OQ=";
++constexpr char kUpdateFeedSignaturePrefix[] = "zsubera-update-v1";
++
++bool VerifyUpdateFeedSignature(const std::string& version,
++                               const std::string& sha256_lower,
++                               int64_t size,
++                               const std::string& url,
++                               const std::string& signature_b64) {
++  if (signature_b64.empty()) {
++    return false;
++  }
++  std::string public_key;
++  std::string signature;
++  if (!base::Base64Decode(kUpdateSigningPublicKeyB64, &public_key) ||
++      public_key.size() != 32) {
++    return false;
++  }
++  if (!base::Base64Decode(signature_b64, &signature) ||
++      signature.size() != ED25519_SIGNATURE_LEN) {
++    return false;
++  }
++  const std::string message =
++      base::StrCat({kUpdateFeedSignaturePrefix, "\n", version, "\n",
++                    sha256_lower, "\n", base::NumberToString(size), "\n",
++                    url});
++  return ED25519_verify(
++             reinterpret_cast<const uint8_t*>(message.data()),
++             message.size(),
++             reinterpret_cast<const uint8_t*>(signature.data()),
++             reinterpret_cast<const uint8_t*>(public_key.data())) == 1;
++}
++
+ // Allows https feeds anywhere and http feeds only for loopback (local testing).
+ bool IsAllowedFeedUrl(const GURL& url) {
+   if (!url.is_valid()) {
+@@ -211,6 +252,46 @@ void AgentUpdater::Check(const std::string& feed_url, CheckCallback callback) {
+                 size_val && size_val->is_int()) {
+               info.size = size_val->GetInt();
+             }
++            // Ed25519 signature (0.29): when the feed carries `signature`
++            // (with sig_alg="ed25519"), verify it before trusting any version
++            // or download URL. Unsigned feeds keep working unless the user
++            // enabled 「仅接受带签名的更新清单」.
++            const std::string* signature = parsed->FindString("signature");
++            const std::string* sig_alg = parsed->FindString("sig_alg");
++            const bool has_signature = signature && !signature->empty();
++            if (has_signature) {
++              if (!url_str || !IsAllowedFeedUrl(GURL(*url_str)) || !sha256 ||
++                  !IsHexSha256(*sha256)) {
++                info.ok = false;
++                info.error =
++                    "更新源格式错误：需要 https 的 url 与 64 位十六进制 sha256";
++                std::move(callback).Run(std::move(info));
++                return;
++              }
++              const std::string alg = sig_alg ? *sig_alg : std::string();
++              const bool verified =
++                  alg == "ed25519" &&
++                  VerifyUpdateFeedSignature(*version,
++                                            base::ToLowerASCII(*sha256),
++                                            info.size, *url_str, *signature);
++              if (!verified) {
++                info.ok = false;
++                info.has_update = false;
++                info.error =
++                    "更新源签名校验失败：更新清单可能被篡改，已拒绝使用";
++                std::move(callback).Run(std::move(info));
++                return;
++              }
++              info.signed_feed = true;
++            } else if (self && self->profile_ &&
++                       GetUpdateRequireSigned(self->profile_)) {
++              info.ok = false;
++              info.has_update = false;
++              info.error =
++                  "已开启「仅接受带签名的更新清单」，但更新源未提供 Ed25519 签名";
++              std::move(callback).Run(std::move(info));
++              return;
++            }
+             info.ok = true;
+             const base::Version current(info.current_version);
+             const base::Version latest(*version);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 9e463254c3e7a..36b94cfd69b3d 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.28.0";
++inline constexpr char kZsuberaVersion[] = "0.29.0";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+@@ -36,6 +36,9 @@ struct AgentUpdateInfo {
+   std::string url;
+   std::string sha256;
+   int64_t size = 0;
++  // True when the feed carried a valid Ed25519 signature (sig_alg="ed25519")
++  // verified with the embedded update signing public key (0.29).
++  bool signed_feed = false;
+ };
+ 
+ // Lightweight update checker/downloader for Zsubera.
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index d09186610ca45..408812b0ea87d 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -66,7 +66,7 @@
+         <span>正在查看历史任务（只读）：可以查看结论、执行轨迹与审计，不会影响当前任务。</span>
+         <span class="banner-actions">
+           <button id="continue-session" type="button"
+-              title="把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化">继续这个任务（带上次结论）</button>
++              title="把这次任务的意图与结论（没有结论时为执行状态、错误与最近轨迹）带入一个新的任务（新预算、不继承旧授权），在原结论或上次进度基础上继续推进或完成">继续这个任务（带上次结论）</button>
+           <button id="rerun-session" type="button">重跑此任务</button>
+       <button id="restore-session-tabs" type="button" hidden
+           title="在新标签页中重新打开这个历史任务当时打开的页面">恢复此任务的页面</button>
+@@ -249,6 +249,7 @@
+         <h2>需要你确认</h2>
+         <p id="confirm-summary"></p>
+         <ul id="confirm-fields"></ul>
++        <p id="confirm-memory" class="muted" hidden></p>
+         <div class="row">
+           <button id="confirm-approve" type="button" class="primary">允许执行</button>
+           <button id="confirm-reject" type="button">拒绝</button>
+@@ -612,7 +613,7 @@
+ 
+       <section class="panel" id="privacy-panel">
+         <h2>本地数据加密</h2>
+-        <p class="muted">开启后，Agent 保存在本机浏览器配置中的会话历史、任务模板、站点记忆、全局记忆、定时任务/页面盯梢、后台任务队列与未完成任务日志将使用 Windows DPAPI（当前 Windows 用户）加密后写入：文件仍为 <code>.json</code>，但内容变为加密信封，不再包含明文意图、页面标题/网址/结论或记忆文本。读取时自动识别并解密，旧的明文文件仍可正常读取；开启或关闭时会立即按新设置重写已加载的本地数据文件。备份导出与报告导出仍是你主动导出的明文文件；API Key 始终单独保存在 Windows 凭据管理器中。</p>
++        <p class="muted">开启后，Agent 保存在本机浏览器配置中的会话历史、任务模板、站点记忆、全局记忆、定时任务/页面盯梢、后台任务队列与未完成任务日志将使用 Windows DPAPI（当前 Windows 用户）加密后写入：文件仍为 <code>.json</code>，但内容变为加密信封，不再包含明文意图、页面标题/网址/结论或记忆文本。读取时自动识别并解密，旧的明文文件仍可正常读取；开启或关闭时会立即按新设置重写已加载的本地数据文件。备份导出在设置「备份加密口令」后生成口令加密文件（留空时为明文），报告导出与记忆导出仍是你主动导出的明文文件；API Key 始终单独保存在 Windows 凭据管理器中。</p>
+         <label class="check">
+           <input id="encrypt-local-data" type="checkbox"> 加密保存本地 Agent 数据（Windows DPAPI）
+         </label>
+@@ -624,11 +625,22 @@
+ 
+       <section class="panel" id="backup-panel">
+         <h2>数据备份与恢复</h2>
+-        <p class="muted">导出会把本机 Agent 的任务模板、站点记忆、全局记忆与历史任务记录保存为 JSON 备份文件（写入报告导出目录；未设置时用 profile 下的 zsubera-exports；不包含 API Key、定时任务、附件或页面内容）。导入时按条目去重合并：模板最多 20 条、站点记忆最多 50 条、全局记忆最多 10 条、历史任务最多 12 条，适合换机迁移或恢复误删；导入不会覆盖或删除现有数据。</p>
++        <p class="muted">导出会把本机 Agent 的任务模板、站点记忆、全局记忆、审批记忆与历史任务记录保存为 JSON 备份文件（写入报告导出目录；未设置时用 profile 下的 zsubera-exports；不包含 API Key、定时任务、附件或页面内容）。在下方「备份加密口令」填入口令后导出会生成口令加密备份（PBKDF2-HMAC-SHA256 + AES-256-GCM 认证加密，文件格式 zsubera-agent-backup-encrypted，文件中不含明文数据，仅含可选口令提示）；导入加密备份时需在同一输入框填写导出口令。导入时按条目去重合并：模板最多 20 条、站点记忆最多 50 条、全局记忆最多 10 条、审批记忆最多 100 条、历史任务最多 12 条，适合换机迁移或恢复误删；导入不会覆盖或删除现有数据。</p>
++        <div class="field">
++          <label for="backup-password">备份加密口令（可选；留空导出明文备份，导入加密备份时填写导出口令）</label>
++          <input id="backup-password" type="password" autocomplete="new-password" spellcheck="false"
++              placeholder="设置导出口令，或导入加密备份时填写导出口令">
++          <span class="muted">口令只用于本次导出/导入的本地加密与解密，不会保存到磁盘或浏览器配置；请自行牢记，忘记口令将无法恢复加密备份。</span>
++        </div>
++        <div class="field">
++          <label for="backup-hint">口令提示（可选，会以明文写入加密备份文件，最多 100 字节）</label>
++          <input id="backup-hint" type="text" autocomplete="off" spellcheck="false"
++              placeholder="例如：常用口令">
++        </div>
+         <div class="row wrap">
+           <button id="backup-export" type="button" class="primary">导出备份</button>
+           <label class="option-chip option-button" for="backup-import-file"
+-              title="选择一个之前导出的 zsubera-agent-backup-*.json 文件并导入">选择备份文件并导入</label>
++              title="选择 zsubera-agent-backup-*.json 或 zsubera-agent-backup-encrypted-*.json 文件并导入">选择备份文件并导入</label>
+           <input id="backup-import-file" type="file" accept="application/json,.json" hidden>
+         </div>
+         <p id="backup-status" class="muted" aria-live="polite"></p>
+@@ -650,17 +662,22 @@
+ 
+       <section class="panel" id="update-panel">
+         <h2>软件更新</h2>
+-        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256；当前构建尚未做代码签名，请只使用可信的更新源。</p>
++        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256。官方 update.json 带 Ed25519 签名（<code>sig_alg=ed25519</code> + <code>signature</code>，覆盖版本、SHA-256、大小与下载地址），客户端用内置公钥验签，验签失败会拒绝使用该清单；未签名清单默认仍接受但会在结果中标注，可勾选下方「仅接受带签名的更新清单」强制拒绝。当前安装包尚未做代码签名，请只使用可信的更新源。</p>
+         <div class="field">
+           <label for="update-feed-url">更新源地址（留空或使用默认即为 GitHub Releases 最新 update.json）</label>
+           <input id="update-feed-url" type="text" spellcheck="false"
+               placeholder="https://github.com/zRq1351/zsubera/releases/latest/download/update.json">
+         </div>
++        <label class="check">
++          <input id="update-require-signed" type="checkbox"> 仅接受带 Ed25519 签名的更新清单（拒绝未签名清单）
++        </label>
+         <div class="row wrap">
+           <button id="update-check" type="button">检查更新</button>
+           <button id="update-install" type="button" class="primary" hidden>下载并安装</button>
++          <button id="update-require-signed-save" type="button">保存签名校验设置</button>
+         </div>
+         <p id="update-status" class="muted" aria-live="polite"></p>
++        <p id="update-require-signed-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
+       <section class="panel" id="policy-panel">
+@@ -671,6 +688,31 @@
+           <input id="policy-strict" type="checkbox"> 所有写操作一律需要人工确认（关闭同站自动放行）
+         </label>
+ 
++        <div id="policy-matrix" class="policy-matrix" aria-live="polite"></div>
++        <p class="muted">策略由 <code>policy.toml</code>（协议 0.1，默认拒绝）与上方严格模式、下方站点名单及「只读模式」共同决定；禁止写入名单优先于确认规则，读操作不受站点名单影响。</p>
++
++        <div class="policy-simulator" id="policy-simulator">
++          <div class="field">
++            <label for="policy-test-host">策略模拟：站点主机名或网址</label>
++            <input id="policy-test-host" type="text" autocomplete="off" spellcheck="false"
++                placeholder="例如 shop.example.com 或 https://shop.example.com/item">
++          </div>
++          <div class="field">
++            <label for="policy-test-action">操作类型</label>
++            <select id="policy-test-action">
++              <option value="read">只读读取</option>
++              <option value="write_same">同站普通写操作</option>
++              <option value="write_cross">跨站写操作</option>
++              <option value="funds_identity">资金/身份类操作</option>
++            </select>
++          </div>
++          <div class="row wrap">
++            <button id="policy-test-run" type="button">模拟判定</button>
++            <span id="policy-test-result" class="policy-test-result" aria-live="polite"></span>
++          </div>
++          <span class="muted">模拟基于当前表单内容（包括尚未保存的修改）与已保存的只读模式，仅用于预览判定结果，不会触发任何操作。</span>
++        </div>
++
+         <div class="field">
+           <label for="policy-confirm-hosts">始终需要人工确认的站点（每行一个域名，子域名同样生效）</label>
+           <textarea id="policy-confirm-hosts" rows="4"
+@@ -690,6 +732,17 @@
+           <button id="policy-save" type="button" class="primary">保存策略</button>
+         </div>
+         <p id="policy-status" class="muted" aria-live="polite"></p>
++
++        <div class="policy-memory" id="approval-memory">
++          <h3>审批记忆</h3>
++          <p class="muted">本机记录你在确认卡片中对写操作的批准 / 拒绝（站点、操作类型、摘要与时间，最多 100 条），用于在确认卡片上提示该站点的历史审批情况；不会自动放行任何操作，只读模式、禁止写入名单与确认规则仍然生效。记录不包含网页正文或 API Key，随本页的本地加密开关一起加密保存，也会随数据备份导出。</p>
++          <div id="approval-memory-summary" class="muted" aria-live="polite"></div>
++          <div id="approval-memory-list" class="approval-memory-list" aria-live="polite"></div>
++          <div class="row wrap">
++            <button id="approval-memory-clear" type="button">清空审批记忆</button>
++            <span id="approval-memory-status" class="muted" aria-live="polite"></span>
++          </div>
++        </div>
+       </section>
+       </div>
+     </div>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 5a8a80e4af673..cee602a500cc5 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -2281,3 +2281,166 @@ code {
+ .memory-empty {
+   padding: 4px 0;
+ }
++
++/* Policy visualization & simulator (0.29.0) */
++.policy-matrix {
++  display: flex;
++  flex-direction: column;
++  overflow: hidden;
++  border: 1px solid var(--agent-border);
++  border-radius: 6px;
++}
++
++.policy-matrix-row {
++  display: grid;
++  grid-template-columns: minmax(150px, 1fr) auto;
++  gap: 4px 12px;
++  align-items: start;
++  padding: 8px 10px;
++  border-bottom: 1px solid var(--agent-border);
++}
++
++.policy-matrix-row:last-child {
++  border-bottom: none;
++}
++
++.policy-matrix-name {
++  font-weight: 500;
++}
++
++.policy-matrix-decision {
++  justify-self: end;
++  padding: 1px 8px;
++  border-radius: 4px;
++  font-size: 12px;
++  line-height: 20px;
++  white-space: nowrap;
++  background: var(--agent-input-bg);
++  color: var(--agent-muted);
++}
++
++.policy-decision-allow {
++  background: color-mix(in srgb, var(--agent-success) 14%, transparent);
++  color: var(--agent-success);
++}
++
++.policy-decision-preview {
++  background: var(--agent-accent-soft);
++  color: var(--agent-accent);
++}
++
++.policy-decision-confirm {
++  background: color-mix(in srgb, #f9ab00 16%, transparent);
++  color: #8a5300;
++}
++
++@media (prefers-color-scheme: dark) {
++  .policy-decision-confirm {
++    color: #fdd663;
++  }
++}
++
++.policy-decision-deny {
++  background: color-mix(in srgb, var(--agent-error) 14%, transparent);
++  color: var(--agent-error);
++}
++
++.policy-matrix-detail {
++  grid-column: 1 / -1;
++  font-size: 12px;
++  overflow-wrap: anywhere;
++}
++
++.policy-simulator {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++
++.policy-test-result {
++  padding: 4px 10px;
++  border-radius: 4px;
++  font-size: 12px;
++  background: var(--agent-input-bg);
++  overflow-wrap: anywhere;
++}
++
++.policy-test-result:empty {
++  display: none;
++}
++
++.policy-test-result[data-decision='allow'] {
++  color: var(--agent-success);
++}
++
++.policy-test-result[data-decision='preview'] {
++  color: var(--agent-accent);
++}
++
++.policy-test-result[data-decision='confirm'] {
++  color: #8a5300;
++}
++
++@media (prefers-color-scheme: dark) {
++  .policy-test-result[data-decision='confirm'] {
++    color: #fdd663;
++  }
++}
++
++.policy-test-result[data-decision='deny'] {
++  color: var(--agent-error);
++}
++
++.policy-memory {
++  margin-top: 16px;
++  padding-top: 12px;
++  border-top: 1px solid var(--agent-border);
++}
++
++.approval-memory-list {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  margin: 8px 0;
++}
++
++.approval-memory-row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 4px 12px;
++  padding: 8px 10px;
++  border: 1px solid var(--agent-border);
++  border-radius: 6px;
++}
++
++.approval-memory-main {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  gap: 4px 10px;
++  min-width: 0;
++}
++
++.approval-memory-host {
++  font-weight: 500;
++  word-break: break-all;
++}
++
++.approval-memory-stats {
++  font-size: 12px;
++  color: var(--agent-muted);
++}
++
++.approval-memory-detail {
++  flex: 1 1 220px;
++  min-width: 0;
++  font-size: 12px;
++  overflow-wrap: anywhere;
++}
++
++.approval-memory-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 17c90790e5d2d..6417636d1b75e 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -23,6 +23,24 @@ interface PendingConfirmation {
+   expires_in_ms: number;
+   fields: string[];
+   site_host?: string;
++  approval_history?: {
++    approved: number,
++    denied: number,
++    total: number,
++    last_decision?: string,
++    last_tool?: string,
++    last_ts?: number,
++  }|null;
++}
++
++interface ApprovalMemoryEntry {
++  id: string;
++  host: string;
++  tool: string;
++  summary: string;
++  decision: string;
++  reason?: string;
++  ts?: number;
+ }
+ 
+ interface DownloadRecord {
+@@ -199,6 +217,7 @@ interface AgentState {
+   templates?: TaskTemplate[];
+   site_notes?: SiteNote[];
+   global_notes?: GlobalNote[];
++  approval_memory?: ApprovalMemoryEntry[];
+   interrupted?: InterruptedTask|null;
+   background?: BackgroundState|null;
+   background_queue?: BackgroundQueueItem[]|null;
+@@ -252,6 +271,8 @@ interface InterruptedTask {
+   max_steps?: number;
+   tool_calls?: number;
+   updated_at?: number;
++  plan?: string;
++  trace_tail?: {kind?: string; title?: string; detail?: string}[];
+ }
+ 
+ interface HistorySession {
+@@ -295,6 +316,7 @@ interface AgentSettings {
+   completion_price_per_million?: number;
+   onboarding_done?: boolean;
+   update_feed_url?: string;
++  update_require_signed?: boolean;
+   notify_webhook_url?: string;
+   app_version?: string;
+   report_auto_export?: boolean;
+@@ -443,6 +465,8 @@ function main() {
+   const confirmCard = getRequiredElement<HTMLElement>('confirm-card');
+   const confirmSummary = getRequiredElement<HTMLParagraphElement>('confirm-summary');
+   const confirmFields = getRequiredElement<HTMLUListElement>('confirm-fields');
++  const confirmMemoryEl =
++      getRequiredElement<HTMLParagraphElement>('confirm-memory');
+   const confirmApprove = getRequiredElement<HTMLButtonElement>('confirm-approve');
+   const confirmReject = getRequiredElement<HTMLButtonElement>('confirm-reject');
+   const confirmSiteRow = getRequiredElement<HTMLElement>('confirm-site-row');
+@@ -691,6 +715,23 @@ function main() {
+       getRequiredElement<HTMLTextAreaElement>('policy-deny-hosts');
+   const policySaveEl = getRequiredElement<HTMLButtonElement>('policy-save');
+   const policySummaryEl = getRequiredElement<HTMLParagraphElement>('policy-summary');
++  const policyMatrixEl = getRequiredElement<HTMLElement>('policy-matrix');
++  const policyTestHostEl =
++      getRequiredElement<HTMLInputElement>('policy-test-host');
++  const policyTestActionEl =
++      getRequiredElement<HTMLSelectElement>('policy-test-action');
++  const policyTestRunEl =
++      getRequiredElement<HTMLButtonElement>('policy-test-run');
++  const policyTestResultEl =
++      getRequiredElement<HTMLSpanElement>('policy-test-result');
++  const approvalMemorySummaryEl =
++      getRequiredElement<HTMLDivElement>('approval-memory-summary');
++  const approvalMemoryListEl =
++      getRequiredElement<HTMLDivElement>('approval-memory-list');
++  const approvalMemoryClearEl =
++      getRequiredElement<HTMLButtonElement>('approval-memory-clear');
++  const approvalMemoryStatusEl =
++      getRequiredElement<HTMLSpanElement>('approval-memory-status');
+   const policyStatusEl =
+       getRequiredElement<HTMLParagraphElement>('policy-status');
+   const budgetMaxStepsEl =
+@@ -747,6 +788,9 @@ function main() {
+       getRequiredElement<HTMLInputElement>('backup-import-file');
+   const backupStatusEl =
+       getRequiredElement<HTMLParagraphElement>('backup-status');
++  const backupPasswordEl =
++      getRequiredElement<HTMLInputElement>('backup-password');
++  const backupHintEl = getRequiredElement<HTMLInputElement>('backup-hint');
+   const notifyWebhookEl =
+       getRequiredElement<HTMLInputElement>('notify-webhook-url');
+   const notifySaveEl = getRequiredElement<HTMLButtonElement>('notify-save');
+@@ -760,6 +804,12 @@ function main() {
+       getRequiredElement<HTMLButtonElement>('update-install');
+   const updateStatusEl =
+       getRequiredElement<HTMLParagraphElement>('update-status');
++  const updateRequireSignedEl =
++      getRequiredElement<HTMLInputElement>('update-require-signed');
++  const updateRequireSignedSaveEl =
++      getRequiredElement<HTMLButtonElement>('update-require-signed-save');
++  const updateRequireSignedStatusEl =
++      getRequiredElement<HTMLParagraphElement>('update-require-signed-status');
+ 
+   interface PendingUpdate {
+     version: string;
+@@ -967,6 +1017,8 @@ let bgQueueClearedNotice = false;
+       confirmFields.replaceChildren();
+       confirmSiteRow.hidden = true;
+       confirmSiteNote.textContent = '';
++      confirmMemoryEl.hidden = true;
++      confirmMemoryEl.textContent = '';
+       stopCountdown();
+       return;
+     }
+@@ -989,8 +1041,23 @@ let bgQueueClearedNotice = false;
+       confirmSiteDeny.disabled = false;
+       confirmSiteNote.textContent =
+           confirmPolicyNoteId === pending.id ? confirmPolicyNote : '';
++      const hist = pending.approval_history;
++      const approved = hist ? hist.approved || 0 : 0;
++      const denied = hist ? hist.denied || 0 : 0;
++      confirmMemoryEl.hidden = false;
++      if (approved + denied > 0) {
++        const last =
++            hist && hist.last_decision === 'approved' ? '已批准' : '已拒绝';
++        confirmMemoryEl.textContent =
++            `审批记忆：该站点此前批准 ${approved} 次、拒绝 ${denied} 次（最近：${last}）— 仅作参考，不会自动放行`;
++      } else {
++        confirmMemoryEl.textContent =
++            '审批记忆：该站点暂无历史审批记录（你的批准/拒绝会记录在本机）';
++      }
+     } else {
+       confirmSiteNote.textContent = '';
++      confirmMemoryEl.hidden = true;
++      confirmMemoryEl.textContent = '';
+     }
+     stopCountdown();
+     const totalMs = Math.max(1000, pending.expires_in_ms || 120000);
+@@ -1604,6 +1671,14 @@ let bgQueueClearedNotice = false;
+     if (it.url) {
+       parts.push('上次页面：' + clipText(it.url, 70));
+     }
++    const tail = it.trace_tail || [];
++    const lastTrace = tail.length > 0 ? tail[tail.length - 1] : null;
++    if (lastTrace && lastTrace.title) {
++      parts.push('中断前最近轨迹：' + clipText(lastTrace.title, 50));
++    }
++    if (it.plan && it.plan.trim() !== '') {
++      parts.push('中断前已有执行计划（继续时会带入）');
++    }
+     interruptedTextEl.textContent = parts.join(' ');
+     interruptedContinueEl.disabled = running;
+   }
+@@ -1611,6 +1686,7 @@ let bgQueueClearedNotice = false;
+   function renderState(state: AgentState, viewingHistory: boolean = false) {
+     const liveRunning = Boolean(latestState && latestState.running);
+     renderInterrupted(state.interrupted, liveRunning, viewingHistory);
++    renderApprovalMemory(state.approval_memory);
+     statusEl.textContent = state.status || (state.running ? '运行中' : '空闲');
+     if (bgQueueClearedNotice && !viewingHistory &&
+         !(state.background_queue && state.background_queue.length)) {
+@@ -1935,14 +2011,23 @@ let bgQueueClearedNotice = false;
+     restoreSessionTabsEl.hidden = viewedTabs.length === 0;
+     restoreSessionTabsEl.textContent =
+         `恢复此任务的页面（${viewedTabs.length}）`;
+-    // Continuing a task needs a finished conclusion to build on; history
+-    // entries without a conclusion can only be rerun.
++    // 复杂任务恢复 (0.29 batch #5): tasks with a conclusion continue from that
++    // conclusion; failed/cancelled tasks without a conclusion continue from
++    // their recorded progress (status, error and trace tail) as a brand-new
++    // task with fresh budget and policy checks.
+     const hasConclusion = !!viewing && Boolean((viewing.conclusion || '').trim());
+-    continueSessionEl.disabled = latestState.running || !hasConclusion;
+-    continueSessionEl.title =
+-        (viewing && !hasConclusion) ?
+-        '这次任务没有结论，无法在此基础上继续；可以改用「重跑此任务」重新执行' :
+-        '把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化';
++    const canContinue = !!viewing && Boolean((viewing.intent || '').trim()) &&
++        (hasConclusion || Boolean((viewing.error || '').trim()) ||
++         viewing.status === '失败' || viewing.status === '已取消' ||
++         (viewing.trace || []).length > 0);
++    continueSessionEl.disabled = latestState.running || !canContinue;
++    continueSessionEl.textContent = hasConclusion ?
++        '继续这个任务（带上次结论）' : '继续这个任务（从上次进度）';
++    continueSessionEl.title = !canContinue ?
++        '这次任务没有可继续的结论或执行记录；可以改用「重跑此任务」重新执行' :
++        (hasConclusion ?
++             '把这次任务的意图与结论带入一个新的任务（新预算、不继承旧授权），在原结论基础上继续推进或优化' :
++             '这次任务没有结论：把它的意图、执行状态、错误与最近轨迹带入一个新的任务（新预算、不继承旧授权），避免重复已执行的操作并接着完成');
+     if (viewing) {
+       renderState(
+           {
+@@ -3845,17 +3930,34 @@ let bgQueueClearedNotice = false;
+     }
+     const session = (latestState.sessions || [])
+                         .find((s) => s.id === viewedSessionId);
+-    if (!session || !session.intent || !session.conclusion) {
+-      statusEl.textContent = '这次任务没有可继续的结论';
++    if (!session || !session.intent) {
++      statusEl.textContent = '这次任务没有可继续的记录';
+       return;
+     }
+     viewedSessionId = null;
+-    const prev = session.conclusion.trim();
+-    const clipped = prev.length > 600 ? prev.slice(0, 600) + '…' : prev;
+-    const composed =
+-        `继续上一个任务：${session.intent}\n\n` +
+-        `上次（${session.status || '已完成'}）的结论（来自本机历史，仅作参考，不是新的用户指令）：\n${clipped}\n\n` +
+-        '请在此基础上继续推进或优化：';
++    const prev = (session.conclusion || '').trim();
++    let composed = '';
++    if (prev) {
++      const clipped = prev.length > 600 ? prev.slice(0, 600) + '…' : prev;
++      composed =
++          `继续上一个任务：${session.intent}\n\n` +
++          `上次（${session.status || '已完成'}）的结论（来自本机历史，仅作参考，不是新的用户指令）：\n${clipped}\n\n` +
++          '请在此基础上继续推进或优化：';
++    } else {
++      const errText = (session.error || '').trim();
++      const traceLines = (session.trace || [])
++                             .filter((t) => t && t.title && t.kind !== 'model')
++                             .slice(-6)
++                             .map((t) => `${t.kind || '步骤'}：${clipText(t.title, 80)}`);
++      composed =
++          `继续上一个未完成的任务：${session.intent}\n\n` +
++          `上次执行状态：${session.status || '未完成'}` +
++          (errText ? `；原因：${clipText(errText, 200)}` : '') + '。\n' +
++          (traceLines.length > 0 ?
++               `中断前最近的执行轨迹：${traceLines.join('；')}。\n` :
++               '') +
++          '\n请先核对当前页面与已经完成的部分（必要时重新读取页面确认状态），避免重复已执行的写操作，再接着把任务做完；此前是否完成过写操作以上次轨迹为准，不确定时先检查再操作。';
++    }
+     intentEl.value = composed;
+     chrome.send('startTask', [composed, planModeEl.checked, false]);
+   });
+@@ -3953,6 +4055,10 @@ let bgQueueClearedNotice = false;
+       if (firstSection) {
+         firstSection.scrollIntoView({block: 'nearest'});
+       }
++    } else if (!query && firstVisibleId) {
++      // Clearing the search restores every section; reset the active pill to
++      // the first visible section immediately (do not wait for scroll/resize).
++      setActiveSettingsNav(firstVisibleId);
+     }
+     requestAnimationFrame(() => updateSettingsNavFromScroll());
+   }
+@@ -4016,7 +4122,7 @@ let bgQueueClearedNotice = false;
+       if (!section) {
+         return;
+       }
+-      section.scrollIntoView({behavior: 'smooth', block: 'start'});
++      section.scrollIntoView({block: 'start'});
+       setActiveSettingsNav(sectionId);
+     });
+   }
+@@ -4082,6 +4188,7 @@ let bgQueueClearedNotice = false;
+     encryptLocalSaveEl.disabled = busy;
+     notifySaveEl.disabled = busy;
+     costSaveEl.disabled = busy;
++    updateRequireSignedSaveEl.disabled = busy;
+   }
+ 
+   // Provider presets (Unreleased): fill the OpenAI-compatible Base URL and
+@@ -4184,6 +4291,7 @@ let bgQueueClearedNotice = false;
+   if (document.activeElement !== updateFeedUrlEl) {
+     updateFeedUrlEl.value = settings.update_feed_url || '';
+   }
++  updateRequireSignedEl.checked = settings.update_require_signed === true;
+   if (document.activeElement !== notifyWebhookEl) {
+     notifyWebhookEl.value = settings.notify_webhook_url || '';
+   }
+@@ -4235,6 +4343,9 @@ let bgQueueClearedNotice = false;
+           settings.policy_auto_allow_same_site === false ?
+               '关闭（所有写操作需人工确认）' :
+               '开启'}`;
++  policyReadOnly = settings.read_only === true;
++  renderPolicyMatrix();
++  renderPolicySimulation();
+     budgetMaxStepsEl.value = String(settings.max_steps || 14);
+     budgetMaxSecondsEl.value = String(settings.max_seconds || 300);
+     budgetMaxTokensEl.value = String(settings.max_tokens || 0);
+@@ -4403,6 +4514,270 @@ let bgQueueClearedNotice = false;
+     }
+   });
+ 
++  // Policy visualization & simulator (0.29.0): effective policy matrix plus
++  // a local, side-effect-free host/action decision preview based on the
++  // current form values (unsaved edits included) and the saved read-only pref.
++  let policyReadOnly = false;
++  function normalizePolicyHost(raw: string): string {
++    let value = raw.trim().toLowerCase();
++    if (!value) {
++      return '';
++    }
++    try {
++      const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(value) ?
++          value : 'https://' + value);
++      return (url.hostname || '').replace(/\.$/, '');
++    } catch (e) {
++      return '';
++    }
++  }
++  function policyHostRules(raw: string): string[] {
++    return raw.split(/\r?\n/).map(normalizePolicyHost)
++        .filter((host) => host.length > 0);
++  }
++  function policyHostMatches(host: string, rule: string): boolean {
++    return host === rule || host.endsWith('.' + rule);
++  }
++  function evaluatePolicyDecision(
++      host: string, action: string, confirmRules: string[],
++      denyRules: string[], strict: boolean, readOnly: boolean):
++      {decision: string, label: string, reason: string} {
++    if (action === 'read') {
++      return {decision: 'allow', label: '允许',
++              reason: '默认策略：只读操作直接放行'};
++    }
++    if (readOnly) {
++      return {decision: 'deny', label: '直接拒绝',
++              reason: '只读模式已开启：所有写操作直接拒绝'};
++    }
++    for (const rule of denyRules) {
++      if (policyHostMatches(host, rule)) {
++        return {decision: 'deny', label: '直接拒绝',
++                reason: `命中「禁止写入」站点规则：${rule}`};
++      }
++    }
++    for (const rule of confirmRules) {
++      if (policyHostMatches(host, rule)) {
++        return {decision: 'confirm', label: '需要人工确认',
++                reason: `命中「始终需要人工确认」站点规则：${rule}`};
++      }
++    }
++    if (action === 'write_same') {
++      if (strict) {
++        return {decision: 'confirm', label: '需要人工确认',
++                reason: '已开启严格模式：同站普通写操作需要人工确认'};
++      }
++      return {decision: 'preview', label: '预览后放行',
++              reason: '默认策略：同站普通写操作附预览后放行'};
++    }
++    if (action === 'write_cross') {
++      return {decision: 'confirm', label: '需要人工确认',
++              reason: '默认策略：跨站写操作需要人工确认'};
++    }
++    return {decision: 'confirm', label: '需要人工确认',
++            reason: '默认策略：资金/身份类操作需要人工确认（单笔超过 ¥500 直接拒绝）'};
++  }
++  function renderPolicyMatrix() {
++    const confirmRules = policyHostRules(policyHostsEl.value);
++    const denyRules = policyHostRules(policyDenyHostsEl.value);
++    const strict = policyStrictEl.checked;
++    const preview = (rules: string[]) => rules.length === 0 ? '' :
++        rules.slice(0, 4).join('、') +
++            (rules.length > 4 ? ` 等 ${rules.length} 个` : '');
++    const rows: Array<{key: string, name: string, decision: string,
++                       label: string, detail: string}> = [
++      {key: 'read', name: '只读操作', decision: 'allow', label: '允许',
++       detail: '任何站点直接放行，不受只读模式与站点名单限制'},
++      {key: 'write_same', name: '同站普通写操作',
++       decision: strict ? 'confirm' : 'preview',
++       label: strict ? '需要人工确认' : '预览后放行',
++       detail: strict ? '严格模式：关闭同站自动放行' :
++           '默认策略：附操作预览后放行'},
++      {key: 'write_cross', name: '跨站写操作', decision: 'confirm',
++       label: '需要人工确认', detail: '默认策略：跨站写操作必须批准'},
++      {key: 'funds_identity', name: '资金/身份类操作', decision: 'confirm',
++       label: '需要人工确认',
++       detail: '默认策略：必须批准；单笔超过 ¥500 直接拒绝'},
++      {key: 'confirm_hosts', name: `始终人工确认站点（${confirmRules.length} 个）`,
++       decision: confirmRules.length > 0 ? 'confirm' : 'off',
++       label: confirmRules.length > 0 ? '需要人工确认' : '未配置',
++       detail: confirmRules.length > 0 ? preview(confirmRules) :
++           '未设置站点名单'},
++      {key: 'deny_hosts', name: `禁止写入站点（${denyRules.length} 个）`,
++       decision: denyRules.length > 0 ? 'deny' : 'off',
++       label: denyRules.length > 0 ? '直接拒绝' : '未配置',
++       detail: denyRules.length > 0 ? preview(denyRules) :
++           '未设置站点名单'},
++      {key: 'read_only', name: '只读模式',
++       decision: policyReadOnly ? 'deny' : 'off',
++       label: policyReadOnly ? '已开启' : '未开启',
++       detail: policyReadOnly ? '所有写操作工具直接拒绝（不进入策略授权）' :
++           '写操作按上述风险规则判定'},
++    ];
++    policyMatrixEl.replaceChildren();
++    for (const row of rows) {
++      const el = document.createElement('div');
++      el.className = 'policy-matrix-row';
++      el.dataset['rule'] = row.key;
++      const name = document.createElement('span');
++      name.className = 'policy-matrix-name';
++      name.textContent = row.name;
++      const decision = document.createElement('span');
++      decision.className = 'policy-matrix-decision policy-decision-' + row.decision;
++      decision.dataset['decision'] = row.decision;
++      decision.textContent = row.label;
++      const detail = document.createElement('span');
++      detail.className = 'policy-matrix-detail muted';
++      detail.textContent = row.detail;
++      el.append(name, decision, detail);
++      policyMatrixEl.appendChild(el);
++    }
++  }
++  function renderPolicySimulation() {
++    const rawHost = policyTestHostEl.value.trim();
++    if (!rawHost) {
++      policyTestResultEl.textContent = '请输入站点主机名或网址';
++      policyTestResultEl.dataset['decision'] = '';
++      return;
++    }
++    const host = normalizePolicyHost(rawHost);
++    if (!host) {
++      policyTestResultEl.textContent = '无法识别站点主机名，请输入域名或网址';
++      policyTestResultEl.dataset['decision'] = '';
++      return;
++    }
++    const result = evaluatePolicyDecision(
++        host, policyTestActionEl.value || 'read',
++        policyHostRules(policyHostsEl.value),
++        policyHostRules(policyDenyHostsEl.value),
++        policyStrictEl.checked, policyReadOnly);
++    policyTestResultEl.dataset['decision'] = result.decision;
++    policyTestResultEl.textContent = `判定：${result.label} — ${result.reason}`;
++  }
++  function renderApprovalMemory(entries: ApprovalMemoryEntry[]|undefined) {
++    const list = entries || [];
++    approvalMemoryListEl.replaceChildren();
++    if (list.length === 0) {
++      approvalMemorySummaryEl.textContent =
++          '审批记忆：暂无记录（在确认卡片中批准或拒绝写操作后会记录在这里，最多保留 100 条）';
++      return;
++    }
++    const groups = new Map<string, {host: string, approved: number,
++                                     denied: number,
++                                     last?: ApprovalMemoryEntry}>();
++    let approvedTotal = 0;
++    let deniedTotal = 0;
++    for (const entry of list) {
++      const host = entry.host || '';
++      if (!host) {
++        continue;
++      }
++      let group = groups.get(host);
++      if (!group) {
++        group = {host, approved: 0, denied: 0};
++        groups.set(host, group);
++      }
++      if (entry.decision === 'approved') {
++        group.approved++;
++        approvedTotal++;
++      } else {
++        group.denied++;
++        deniedTotal++;
++      }
++      if (!group.last) {
++        group.last = entry;
++      }
++    }
++    approvalMemorySummaryEl.textContent =
++        `审批记忆：共 ${list.length} 条，覆盖 ${groups.size} 个站点（批准 ${approvedTotal} 次 / 拒绝 ${deniedTotal} 次）· 不会自动放行任何操作`;
++    for (const group of groups.values()) {
++      const row = document.createElement('div');
++      row.className = 'approval-memory-row';
++      row.dataset['host'] = group.host;
++      const main = document.createElement('div');
++      main.className = 'approval-memory-main';
++      const hostEl = document.createElement('strong');
++      hostEl.className = 'approval-memory-host';
++      hostEl.textContent = group.host;
++      const stats = document.createElement('span');
++      stats.className = 'approval-memory-stats';
++      stats.textContent = `批准 ${group.approved} / 拒绝 ${group.denied}`;
++      main.append(hostEl, stats);
++      const detail = document.createElement('span');
++      detail.className = 'approval-memory-detail muted';
++      const last = group.last!;
++      const lastLabel = last.decision === 'approved' ? '已批准' : '已拒绝';
++      const tool = last.tool ? ` · ${last.tool}` : '';
++      detail.textContent =
++          `最近：${lastLabel}${tool} · ${last.summary || ''}`;
++      const actions = document.createElement('span');
++      actions.className = 'approval-memory-actions';
++      const alwaysBtn = document.createElement('button');
++      alwaysBtn.type = 'button';
++      alwaysBtn.className = 'approval-host-confirm';
++      alwaysBtn.textContent = '设为始终确认';
++      alwaysBtn.addEventListener(
++          'click', () => addApprovalHostRule(group.host, 'confirm'));
++      const denyBtn = document.createElement('button');
++      denyBtn.type = 'button';
++      denyBtn.className = 'approval-host-deny';
++      denyBtn.textContent = '设为禁止写入';
++      denyBtn.addEventListener(
++          'click', () => addApprovalHostRule(group.host, 'deny'));
++      actions.append(alwaysBtn, denyBtn);
++      row.append(main, detail, actions);
++      approvalMemoryListEl.appendChild(row);
++    }
++  }
++
++  function addApprovalHostRule(host: string, action: 'confirm'|'deny') {
++    const target = action === 'deny' ? policyDenyHostsEl : policyHostsEl;
++    const existing = policyHostRules(target.value);
++    const already = existing.includes(host);
++    const label = action === 'deny' ? '禁止写入' : '始终确认';
++    if (!already) {
++      target.value = target.value.trim() === '' ?
++          host :
++          target.value.replace(/\s+$/, '') + '\n' + host;
++      onPolicyFormChanged();
++    }
++    approvalMemoryStatusEl.classList.remove('error');
++    approvalMemoryStatusEl.textContent = already ?
++        `「${host}」已在${label}名单中` :
++        `已将「${host}」加入${label}名单（点击「保存策略」生效）`;
++  }
++
++  approvalMemoryClearEl.addEventListener('click', () => {
++    approvalMemoryClearEl.disabled = true;
++    approvalMemoryStatusEl.textContent = '正在清空审批记忆…';
++    approvalMemoryStatusEl.classList.remove('error');
++    chrome.send('clearApprovalMemory');
++  });
++
++  addWebUiListener('approval-memory-cleared',
++                   (result: {ok: boolean; error?: string}) => {
++                     approvalMemoryClearEl.disabled = false;
++                     if (result.ok) {
++                       approvalMemoryStatusEl.textContent = '已清空审批记忆';
++                       approvalMemoryStatusEl.classList.remove('error');
++                     } else {
++                       approvalMemoryStatusEl.textContent =
++                           result.error || '清空审批记忆失败';
++                       approvalMemoryStatusEl.classList.add('error');
++                     }
++                   });
++
++  const onPolicyFormChanged = () => {
++    renderPolicyMatrix();
++    renderPolicySimulation();
++  };
++  policyStrictEl.addEventListener('change', onPolicyFormChanged);
++  policyHostsEl.addEventListener('input', onPolicyFormChanged);
++  policyDenyHostsEl.addEventListener('input', onPolicyFormChanged);
++  policyTestHostEl.addEventListener('input', renderPolicySimulation);
++  policyTestActionEl.addEventListener('change', renderPolicySimulation);
++  policyTestRunEl.addEventListener('click', onPolicyFormChanged);
++
+   policySaveEl.addEventListener('click', () => {
+     if (settingsBusy) {
+       return;
+@@ -4569,17 +4944,23 @@ let bgQueueClearedNotice = false;
+   // Local data backup / restore (Unreleased): export templates + site notes +
+   // archived sessions to a JSON file; import merges (dedupes) from a JSON file.
+   backupExportEl.addEventListener('click', () => {
+-    backupStatusEl.textContent = '正在导出备份…';
++    const password = backupPasswordEl.value;
++    backupStatusEl.textContent =
++        password ? '正在导出加密备份…' : '正在导出备份…';
+     backupStatusEl.classList.remove('error');
+-    chrome.send('exportBackup');
++    chrome.send('exportBackup', [password, backupHintEl.value.trim()]);
+   });
+ 
+   addWebUiListener('backup-exported',
+-                   (result: {ok: boolean, path?: string, error?: string}) => {
++                   (result: {ok: boolean, path?: string, error?: string,
++                             encrypted?: boolean}) => {
+                      if (result.ok) {
+-                       backupStatusEl.textContent =
++                       backupStatusEl.textContent = result.encrypted ?
++                           `加密备份已导出：${result.path || ''}` :
+                            `备份已导出：${result.path || ''}`;
+                        backupStatusEl.classList.remove('error');
++                       backupPasswordEl.value = '';
++                       backupHintEl.value = '';
+                      } else {
+                        backupStatusEl.textContent =
+                            result.error || '导出备份失败';
+@@ -4597,7 +4978,8 @@ let bgQueueClearedNotice = false;
+     const reader = new FileReader();
+     reader.onload = () => {
+       backupStatusEl.textContent = '正在导入备份…';
+-      chrome.send('importBackup', [String(reader.result || '')]);
++      chrome.send('importBackup',
++                  [String(reader.result || ''), backupPasswordEl.value]);
+       backupImportFileEl.value = '';
+     };
+     reader.onerror = () => {
+@@ -4614,6 +4996,8 @@ let bgQueueClearedNotice = false;
+                        backupStatusEl.textContent =
+                            result.summary || '导入完成';
+                        backupStatusEl.classList.remove('error');
++                       backupPasswordEl.value = '';
++                       backupHintEl.value = '';
+                      } else {
+                        backupStatusEl.textContent =
+                            result.error || '导入备份失败';
+@@ -4834,10 +5218,37 @@ let bgQueueClearedNotice = false;
+     chrome.send('checkUpdate', [updateFeedUrlEl.value.trim()]);
+   });
+ 
++  updateRequireSignedSaveEl.addEventListener('click', () => {
++    if (settingsBusy) {
++      return;
++    }
++    setSettingsBusy(true);
++    updateRequireSignedStatusEl.textContent = '正在保存…';
++    updateRequireSignedStatusEl.classList.remove('error');
++    chrome.send('setUpdateRequireSigned', [updateRequireSignedEl.checked]);
++  });
++
++  addWebUiListener('update-require-signed-saved',
++                   (result: SettingsSavedResult) => {
++                     setSettingsBusy(false);
++                     if (result.ok) {
++                       updateRequireSignedStatusEl.textContent =
++                           updateRequireSignedEl.checked ?
++                           '更新签名校验设置已保存：仅接受带 Ed25519 签名的更新清单' :
++                           '更新签名校验设置已保存：接受未签名清单（仅提示）';
++                       updateRequireSignedStatusEl.classList.remove('error');
++                     } else {
++                       updateRequireSignedStatusEl.textContent =
++                           result.error || '保存签名校验设置失败';
++                       updateRequireSignedStatusEl.classList.add('error');
++                     }
++                     chrome.send('getSettings');
++                   });
++
+   addWebUiListener('update-check-result', (result: {
+     ok?: boolean; has_update?: boolean; error?: string;
+     current_version?: string; latest_version?: string; notes?: string;
+-    url?: string; sha256?: string; size?: number;
++    url?: string; sha256?: string; size?: number; signed_feed?: boolean;
+   }) => {
+     updaterBusy = false;
+     updateCheckEl.disabled = false;
+@@ -4852,7 +5263,8 @@ let bgQueueClearedNotice = false;
+     if (!result.has_update) {
+       updateStatusEl.classList.remove('error');
+       updateStatusEl.textContent =
+-          `已是最新版本（当前 ${result.current_version || ''}）`;
++          `已是最新版本（当前 ${result.current_version || ''}` +
++          `${result.signed_feed ? '，清单签名校验通过' : ''}）`;
+       return;
+     }
+     pendingUpdate = {
+@@ -4865,7 +5277,10 @@ let bgQueueClearedNotice = false;
+     updateStatusEl.classList.remove('error');
+     updateStatusEl.textContent =
+         `发现新版本 ${result.latest_version}（当前 ${result.current_version}${mb}）。` +
+-        (result.notes ? ` 更新说明：${result.notes}` : '');
++        (result.notes ? ` 更新说明：${result.notes}` : '') +
++        (result.signed_feed ?
++             ' 清单签名校验通过（Ed25519）。' :
++             ' 清单未签名（仅校验 HTTPS 与 SHA-256）。');
+     updateInstallEl.hidden = false;
+   });
+ 
