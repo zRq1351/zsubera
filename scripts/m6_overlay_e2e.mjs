@@ -188,6 +188,29 @@ async function openCdp(target) {
   return cdp;
 }
 
+function osClick(pid, x, y) {
+  const script = [
+    'Add-Type @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public class ZsOsClick {',
+    '  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);',
+    '  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);',
+    '}',
+    '"@',
+    '$sh = New-Object -ComObject WScript.Shell',
+    `[void]$sh.AppActivate(${pid})`,
+    'Start-Sleep -Milliseconds 350',
+    `[void][ZsOsClick]::SetCursorPos(${x}, ${y})`,
+    'Start-Sleep -Milliseconds 120',
+    '[ZsOsClick]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)',
+    'Start-Sleep -Milliseconds 60',
+    '[ZsOsClick]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)',
+  ].join('\n');
+  return spawnSync('powershell.exe', ['-NoProfile', '-Command', script],
+                   {stdio: 'ignore'}).status === 0;
+}
+
 async function waitAgentReady(cdp) {
   for (let i = 0; i < 60; i++) {
     const ready = await cdp.evaluate(
@@ -331,6 +354,40 @@ async function main() {
     check('no docked side panel is opened (only the agent tab + the overlay exist)',
           (await pageCdp.evaluate('window.innerWidth')) === widthBefore,
           'pageWidth=' + widthAfter);
+
+    // Clicking inside the floating panel keeps it open; clicking the page
+    // content outside it closes the panel automatically (native popup-like).
+    const geom = JSON.parse(await pageCdp.evaluate(`JSON.stringify({
+      sx: window.screenX, sy: window.screenY,
+      ow: outerWidth, oh: outerHeight, iw: innerWidth, ih: innerHeight,
+    })`));
+    const contentTop = Math.round(geom.sy + Math.max(geom.oh - geom.ih, 80));
+    const insideX = Math.round(geom.sx + (geom.ow - geom.iw) + geom.iw - 120);
+    const insideY = Math.round(contentTop + 200);
+    osClick(chrome.pid, insideX, insideY);
+    await sleep(450);
+    const stateAfterInside = await overlayCdp.evaluate('document.visibilityState');
+    const outsideX = Math.round(geom.sx + 140);
+    const outsideY = Math.round(contentTop + 200);
+    osClick(chrome.pid, outsideX, outsideY);
+    const hiddenAfterOutside = await waitFor(async () => {
+      const v = await overlayCdp.evaluate('document.visibilityState');
+      return v === 'hidden' ? v : null;
+    }, 4000, 100);
+    check('clicking inside the floating panel keeps it open; clicking the page outside auto-closes it',
+          stateAfterInside === 'visible' && hiddenAfterOutside === 'hidden',
+          JSON.stringify({stateAfterInside, hiddenAfterOutside,
+                          inside: [insideX, insideY], outside: [outsideX, outsideY]}));
+    // Re-open the overlay for the remaining checks (client-side open button).
+    await tabCdp.evaluate(
+        `(() => { document.querySelector('#open-panel').click(); return true; })()`);
+    const reopened = await waitFor(async () => {
+      const v = await overlayCdp.evaluate('document.visibilityState');
+      return v === 'visible' ? v : null;
+    }, 5000, 100);
+    if (reopened !== 'visible') {
+      throw new Error('overlay did not reopen after auto-close');
+    }
 
     const collapsedBefore = JSON.parse(await overlayCdp.evaluate(`JSON.stringify({
       traceHidden: document.querySelector('#trace-section').hidden,
