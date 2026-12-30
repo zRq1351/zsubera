@@ -1,0 +1,63 @@
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index a0031a8238222..330d18ddf3049 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -1110,21 +1110,38 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+     }
+     return out;
+   };
++  std::wstring install_dir_w = install_dir.value();
++  while (!install_dir_w.empty() &&
++         (install_dir_w.back() == L'\\' || install_dir_w.back() == L'/')) {
++    install_dir_w.pop_back();
++  }
+   const std::wstring setup_w = escape(setup_path.value());
+-  const std::wstring dir_w = escape(install_dir.value());
++  const std::wstring dir_w = escape(install_dir_w);
+   const std::wstring pid_w =
+       base::ASCIIToWide(base::NumberToString(base::GetCurrentProcId()));
+-  // The helper waits for this browser process to exit, runs the installer
+-  // silently into the same install directory (UserData and other files are
+-  // preserved), then restarts Zsubera.
++  // The helper waits for this browser process AND every remaining chrome /
++  // Zsubera process under the install directory to exit (child processes can
++  // outlive the browser process briefly, 0.30.1), runs the installer silently
++  // into the same install directory (UserData and other files are preserved;
++  // the installer now updates changed files only and reads the payload
++  // directly), deletes the downloaded Setup.exe, then restarts Zsubera.
+   const std::wstring script =
+       L"$p=Get-Process -Id " + pid_w +
+       L" -ErrorAction SilentlyContinue; while($p -and -not $p.HasExited){"
+-      L"Start-Sleep -Milliseconds 500}; Start-Process -FilePath '" +
++      L"Start-Sleep -Milliseconds 300}; $d='" + dir_w +
++      L"'; $end=(Get-Date).AddSeconds(20); while((Get-Date) -lt $end){"
++      L" $left=$false; foreach($n in @('chrome','Zsubera')){"
++      L" foreach($x in @(Get-Process -Name $n -ErrorAction SilentlyContinue)){"
++      L" try{ if($x.Path -and $x.Path.StartsWith($d+'\\',"
++      L"[System.StringComparison]::OrdinalIgnoreCase)){ $left=$true; break } }"
++      L"catch{} }; if($left){ break } }; if(-not $left){ break };"
++      L" Start-Sleep -Milliseconds 250 }; $sp=Start-Process -FilePath '" +
+       setup_w + L"' -ArgumentList '/S','/DIR=\"" + dir_w +
+-      L"\"' -Wait -WindowStyle Hidden; if(Test-Path '" + dir_w +
++      L"\"' -PassThru -Wait -WindowStyle Hidden;"
++      L" if($sp.ExitCode -eq 0){ Remove-Item -LiteralPath '" + setup_w +
++      L"' -Force -ErrorAction SilentlyContinue; if(Test-Path '" + dir_w +
+       L"\\Zsubera.exe'){Start-Process -FilePath '" + dir_w +
+-      L"\\Zsubera.exe'}";
++      L"\\Zsubera.exe'} }";
+   const std::u16string script16 = base::WideToUTF16(script);
+   const std::string encoded = base::Base64Encode(
+       base::as_byte_span(script16));
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 2b7a1a084bf84..b88fe2849235c 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.0";
++inline constexpr char kZsuberaVersion[] = "0.30.1";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
