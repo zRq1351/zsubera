@@ -1,6 +1,8 @@
 # Changelog
 
-## 未发布（Unreleased，目标 0.28.0）
+## 0.28.0 — 2026-12-30
+
+> **0.28.0 里程碑汇总**：本版本包含 3 项记忆与知识体系能力（设置页统一「记忆与知识」面板与关键词管理/筛选；按作用域导出/导入 `zsubera-agent-memory` v1；记忆中心 `#memory-hybrid` 与 `search_memory mode=hybrid` 的本地字词混合检索与相关度排序）。全量回归 **107 个 E2E 套件 / 657 处断言全部 PASS**（4 个并行分片首轮 101 个通过，6 个因并行桌面焦点/端口互扰或文件落盘时序失败：`m8_templates_e2e`、`m8_injection_e2e`、`m5_shadow_e2e`、`m8_watchaction_e2e`、`m8_nativeui_e2e`、`m8_recovery_e2e`，逐个单独复跑均 PASS；其中 `m8_templates_e2e` 复跑第 2 次通过、`m8_nativeui_e2e` 复跑第 3 次通过，日志 `D:\zsubera-test-temp\full_028.log` 与各测试日志）；真实模型冒烟（DeepSeek `deepseek-flash`）**4/4 PASS**（真实任务调用 `search_memory` 跨站点命中站点记忆“银色彗星 27Q”（模型还自行尝试了 hybrid 近似检索）、Token 用量显示、记忆面板汇总 1/10 · 1/50 · 1 条、全部记忆导出 `counts=1/1/1`）；Chromium 增量合并为 `chromium-patches/0029-zsubera-0.28.0.patch`（9 个文件，+1103 / -49，相对 0.27.0 提交 `93c7a40d213b0`；`chromium/src` 提交 `b7cd2989d570d`），补丁总数回到 29。
 
 ### 记忆混合检索：关键词 + 本地字词相似度（hybrid search）
 - **记忆中心 UI**：搜索框下新增「混合检索（关键词 + 本地字词相似度，召回部分/近似匹配并按相关度排序）」复选框 `#memory-hybrid`（默认关闭，关键词 AND 行为保持不变）。开启后对候选文本计算：关键词覆盖率 `coverage = 命中词数 / 总词数`、紧凑查询（去空格）与候选文本的 **UTF-16 字符二元组 Dice 相似度** `similarity`、紧凑查询整串包含标记；`score = exact*3 + coverage*2 + similarity*2 + contains*1`。纳入条件为 `exact || 命中任一关键词 || similarity >= 0.18`；`scope=all` 时跨全局/站点/历史按 `score` 降序稳定排序（同分保持原顺序），每条显示 `相关度 X.XX` 徽标（title 含 `相似度 X.XX · 关键词全部命中/近似/部分匹配 · 词元：…`）；站点记忆的关键词匹配用 `note+origin`，相似度与整串包含只用 `note`（避免域名稀释），历史任务用 `intent+conclusion`，全局记忆用 `note`。混合检索可与范围筛选（全部/全局/站点/历史）及空态提示叠加；关闭混合检索后恢复严格 AND。
