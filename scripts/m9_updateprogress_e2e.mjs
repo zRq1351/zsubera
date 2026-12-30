@@ -133,6 +133,7 @@ const READ = `(() => {
     percentText: txt('#update-progress-percent'),
     fillWidth: fill ? fill.style.width : '',
     ariaNow: bar ? (bar.getAttribute('aria-valuenow') || '') : '',
+    speedText: txt('#update-progress-speed'),
   };
 })()`;
 
@@ -227,6 +228,7 @@ async function main() {
     const phases = new Set();
     const percentValues = [];
     const statuses = [];
+    const speedTexts = [];
     let sawDownloadStatus = '';
     let sawVerifyStatus = '';
     let progressShownDuring = false;
@@ -243,7 +245,11 @@ async function main() {
         }
       }
       if (snap.status && statuses[statuses.length - 1] !== snap.status) statuses.push(snap.status);
-      if (!sawDownloadStatus && /正在下载更新包：\d+%（[\d.]+ MB \/ [\d.]+ MB）/.test(snap.status)) {
+      if (snap.progressPhase === 'downloading' && snap.speedText &&
+          speedTexts[speedTexts.length - 1] !== snap.speedText) {
+        speedTexts.push(snap.speedText);
+      }
+      if (!sawDownloadStatus && /正在下载更新包：\d+%（[\d.]+ MB \/ [\d.]+ MB，速度 [\d.]+ (B|KB|MB)\/s）/.test(snap.status)) {
         sawDownloadStatus = snap.status;
       }
       if (!sawVerifyStatus && (snap.status.includes('正在校验更新包') || snap.status.includes('校验通过'))) {
@@ -254,17 +260,21 @@ async function main() {
     }
     const intermediate = percentValues.filter((v) => v > 0 && v < 85);
     const maxDownload = Math.max(0, ...percentValues.filter((v) => v <= 85));
-    check('during download the progress bar is visible and reports live download percentages/status lines (connecting/downloading phases, intermediate 1-84% values, 「正在下载更新包：N%（x MB / y MB）」)',
+    const speedPattern = /^[\d.]+ (B|KB|MB)\/s$/;
+    const speedOk = speedTexts.some((s) => speedPattern.test(s)) &&
+        speedTexts.every((s) => speedPattern.test(s));
+    check('during download the progress bar is visible and reports live percentages, 「正在下载更新包：N%（x MB / y MB，速度 S）」 status lines and a live #update-progress-speed rate',
           progressShownDuring &&
           (phases.has('connecting') || phases.has('downloading')) &&
           phases.has('downloading') &&
           intermediate.length >= 2 &&
           maxDownload >= 40 && maxDownload <= 85 &&
           Boolean(sawDownloadStatus) &&
-          statuses.some((s) => s.includes('正在下载更新包：')),
+          statuses.some((s) => s.includes('正在下载更新包：')) &&
+          speedOk && speedTexts.length >= 1,
           JSON.stringify({phases: [...phases], intermediate: intermediate.slice(0, 12),
-                          maxDownload, sawDownloadStatus,
-                          samples: statuses.slice(0, 6).map((s) => s.slice(0, 70))}));
+                          maxDownload, sawDownloadStatus, speedTexts,
+                          samples: statuses.slice(0, 6).map((s) => s.slice(0, 90))}));
 
     const finalSnap = snap;
     const nonDecreasing = percentValues.every((v, i) => i === 0 || v >= percentValues[i - 1]);
@@ -276,8 +286,10 @@ async function main() {
           finalSnap.fillWidth === '100%' &&
           finalSnap.ariaNow === '100' &&
           finalSnap.phaseLabel.includes('dry-run') &&
+          finalSnap.speedText === '' &&
           percentValues.includes(100) && nonDecreasing,
           JSON.stringify({status: finalSnap.status, phase: finalSnap.progressPhase,
+                          speedText: finalSnap.speedText,
                           percent: finalSnap.percentText, width: finalSnap.fillWidth,
                           aria: finalSnap.ariaNow, label: finalSnap.phaseLabel,
                           percents: percentValues, nonDecreasing}));

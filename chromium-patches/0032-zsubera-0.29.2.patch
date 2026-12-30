@@ -1,0 +1,391 @@
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 2c3b76f1e9c68..b6c293f3149b8 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -867,7 +867,7 @@ void AgentUIHandler::HandleDownloadUpdate(const base::ListValue& args) {
+   const int64_t size =
+       args.size() > 3 && args[3].is_int() ? args[3].GetInt() : 0;
+   OnUpdateProgress(0, "connecting",
+-                   "正在连接更新源并准备下载更新包…", 0, size);
++                   "正在连接更新源并准备下载更新包…", 0, size, 0);
+   GetUpdater()->Download(
+       url, version, sha256, size,
+       base::BindOnce(&AgentUIHandler::OnUpdateDownloaded,
+@@ -880,7 +880,8 @@ void AgentUIHandler::OnUpdateProgress(int percent,
+                                       const std::string& phase,
+                                       const std::string& status,
+                                       int64_t received,
+-                                      int64_t total) {
++                                      int64_t total,
++                                      int64_t bytes_per_sec) {
+   if (!IsJavascriptAllowed()) {
+     return;
+   }
+@@ -890,6 +891,7 @@ void AgentUIHandler::OnUpdateProgress(int percent,
+   progress.Set("status", status);
+   progress.Set("received", static_cast<double>(received));
+   progress.Set("total", static_cast<double>(total));
++  progress.Set("speed", static_cast<double>(bytes_per_sec));
+   FireWebUIListener("update-progress", progress);
+ }
+ 
+@@ -924,7 +926,7 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+   std::unique_ptr<base::Environment> env = base::Environment::Create();
+   if (env->GetVar("ZSUBERA_UPDATE_DRY_RUN").has_value()) {
+     OnUpdateProgress(100, "dry_run",
+-                     "dry-run：更新包已校验并准备就绪（未关闭浏览器）", 0, 0);
++                     "dry-run：更新包已校验并准备就绪（未关闭浏览器）", 0, 0, 0);
+     result.Set("ok", true);
+     result.Set("dry_run", true);
+     result.Set("message",
+@@ -980,7 +982,7 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+   base::Process helper =
+       base::LaunchProcess(base::CommandLine::FromString(cmd), options);
+   if (!helper.IsValid()) {
+-    OnUpdateProgress(95, "failed", "无法启动更新安装程序", 0, 0);
++    OnUpdateProgress(95, "failed", "无法启动更新安装程序", 0, 0, 0);
+     result.Set("ok", false);
+     result.Set("message", "无法启动更新安装程序");
+     FireWebUIListener("update-install-done", result);
+@@ -988,7 +990,7 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+   }
+   OnUpdateProgress(
+       97, "installing",
+-      "正在关闭浏览器并安装更新（完成后会自动重新启动）…", 0, 0);
++      "正在关闭浏览器并安装更新（完成后会自动重新启动）…", 0, 0, 0);
+   result.Set("ok", true);
+   result.Set("message",
+              "更新包已校验，浏览器即将关闭并安装更新，完成后会自动重新启动…");
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index c8f7f99bc563c..f8f2942a131d6 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -100,7 +100,8 @@ void OnUpdateProgress(int percent,
+                       const std::string& phase,
+                       const std::string& status,
+                       int64_t received,
+-                      int64_t total);
++                      int64_t total,
++                      int64_t bytes_per_sec);
+ zsubera::AgentUpdater* GetUpdater();
+   void HandleUndoWrite(const base::ListValue& args);
+   void HandleSteer(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.cc b/chrome/browser/agent/agent_updater.cc
+index e1f5453866d61..7453932ac894b 100644
+--- a/chrome/browser/agent/agent_updater.cc
++++ b/chrome/browser/agent/agent_updater.cc
+@@ -25,6 +25,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
+ #include "base/version.h"
+ #include "chrome/browser/agent/agent_settings.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -55,6 +56,32 @@ constexpr char kUpdateSigningPublicKeyB64[] =
+     "5tEByfEcF87ZGa6W1jk+UC1BZwfch9yIRSczr1kM7OQ=";
+ constexpr char kUpdateFeedSignaturePrefix[] = "zsubera-update-v1";
+ 
++// Formats a byte rate for the update panel: "512 B/s", "12.3 KB/s",
++// "8.4 MB/s". Returns "计算中" when no rate is known yet.
++std::string FormatUpdateByteRate(int64_t bytes_per_second) {
++  if (bytes_per_second <= 0) {
++    return "计算中";
++  }
++  if (bytes_per_second < 1024) {
++    return base::StrCat(
++        {base::NumberToString(bytes_per_second), " B/s"});
++  }
++  if (bytes_per_second < 1024 * 1024) {
++    return base::StringPrintf("%.1f KB/s", bytes_per_second / 1024.0);
++  }
++  return base::StringPrintf("%.1f MB/s", bytes_per_second / 1048576.0);
++}
++
++// Shared state for the live download speed estimate: the last emitted percent
++// and byte count, plus an EWMA-smoothed bytes/second value.
++struct UpdateDownloadProgressState {
++  int last_overall = -1;
++  base::TimeTicks start_time = base::TimeTicks::Now();
++  base::TimeTicks last_emit_time = base::TimeTicks::Now();
++  int64_t last_emit_received = 0;
++  double smoothed_bytes_per_sec = 0.0;
++};
++
+ bool VerifyUpdateFeedSignature(const std::string& version,
+                                const std::string& sha256_lower,
+                                int64_t size,
+@@ -331,14 +358,14 @@ void AgentUpdater::Download(const std::string& url,
+   if (!IsAllowedFeedUrl(gurl) || !base::Version(version).IsValid() ||
+       !IsHexSha256(expected_sha256)) {
+     if (progress) {
+-      progress.Run(0, "failed", "更新包信息无效", 0, expected_size);
++      progress.Run(0, "failed", "更新包信息无效", 0, expected_size, 0);
+     }
+     std::move(callback).Run(false, "更新包信息无效", base::FilePath());
+     return;
+   }
+   if (progress) {
+     progress.Run(0, "connecting", "正在连接更新源并准备下载更新包…", 0,
+-                 expected_size);
++                 expected_size, 0);
+   }
+   const base::FilePath dir = UpdatesDir();
+   const base::FilePath target =
+@@ -373,7 +400,7 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+                                     bool prepared) {
+   if (!prepared) {
+     if (progress) {
+-      progress.Run(0, "failed", "无法创建更新缓存目录", 0, expected_size);
++      progress.Run(0, "failed", "无法创建更新缓存目录", 0, expected_size, 0);
+     }
+     std::move(callback).Run(false, "无法创建更新缓存目录", base::FilePath());
+     return;
+@@ -384,11 +411,16 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+   if (progress) {
+     // Byte-level download progress from SimpleURLLoader. The overall update
+     // bar maps downloading to 0-85% so verification and install have room.
+-    // Throttle WebUI updates to one per whole percent.
+-    auto last_overall = std::make_shared<int>(-1);
++    // Emit when the whole percent changes, or at least every 250 ms so the
++    // real-time network speed keeps updating even on slow links. The speed is
++    // an EWMA of bytes/second between emits (average since start as fallback).
++    auto state = std::make_shared<UpdateDownloadProgressState>();
++    state->start_time = base::TimeTicks::Now();
++    state->last_emit_time = state->start_time;
+     raw_loader->SetOnDownloadProgressCallback(base::BindRepeating(
+         [](ProgressCallback progress, int64_t expected_size,
+-           std::shared_ptr<int> last_overall, uint64_t current_bytes) {
++           std::shared_ptr<UpdateDownloadProgressState> state,
++           uint64_t current_bytes) {
+           const int64_t received = static_cast<int64_t>(current_bytes);
+           const int64_t total = expected_size > 0 ? expected_size : 0;
+           int overall = 0;
+@@ -396,24 +428,56 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+             overall = static_cast<int>(
+                 std::min<int64_t>(85, received * 85 / total));
+           }
+-          if (overall == *last_overall) {
++          const base::TimeTicks now = base::TimeTicks::Now();
++          const base::TimeDelta since_emit = now - state->last_emit_time;
++          const bool percent_changed = overall != state->last_overall;
++          const bool time_due = since_emit.InMilliseconds() >= 250;
++          if (!percent_changed && !time_due) {
+             return;
+           }
+-          *last_overall = overall;
++          // Smoothed instantaneous rate over the interval since the last emit.
++          const double interval_s = since_emit.InMillisecondsF() / 1000.0;
++          const int64_t delta_bytes = received - state->last_emit_received;
++          double instant = 0.0;
++          if (interval_s > 0.05 && delta_bytes > 0) {
++            instant = delta_bytes / interval_s;
++          }
++          const double elapsed_s =
++              (now - state->start_time).InMillisecondsF() / 1000.0;
++          const double average =
++              elapsed_s > 0.05 ? received / elapsed_s : 0.0;
++          if (state->smoothed_bytes_per_sec <= 0.0) {
++            state->smoothed_bytes_per_sec = instant > 0.0 ? instant : average;
++          } else if (instant > 0.0) {
++            state->smoothed_bytes_per_sec =
++                state->smoothed_bytes_per_sec * 0.6 + instant * 0.4;
++          }
++          int64_t bytes_per_sec = static_cast<int64_t>(
++              state->smoothed_bytes_per_sec + 0.5);
++          if (bytes_per_sec <= 0) {
++            bytes_per_sec = static_cast<int64_t>(average + 0.5);
++          }
++          state->last_overall = overall;
++          state->last_emit_time = now;
++          state->last_emit_received = received;
++          const std::string speed_text = FormatUpdateByteRate(bytes_per_sec);
+           std::string status;
+           if (total > 0) {
+             status = base::StrCat(
+                 {"正在下载更新包：", base::NumberToString(overall), "%（",
+                  base::StringPrintf("%.1f MB", received / 1048576.0), " / ",
+-                 base::StringPrintf("%.1f MB", total / 1048576.0), "）"});
++                 base::StringPrintf("%.1f MB", total / 1048576.0), "，速度 ",
++                 speed_text, "）"});
+           } else {
+             status = base::StrCat(
+                 {"正在下载更新包（已下载 ",
+-                 base::StringPrintf("%.1f MB", received / 1048576.0), "）"});
++                 base::StringPrintf("%.1f MB", received / 1048576.0), "，速度 ",
++                 speed_text, "）"});
+           }
+-          progress.Run(overall, "downloading", status, received, total);
++          progress.Run(overall, "downloading", status, received, total,
++                       bytes_per_sec);
+         },
+-        progress, expected_size, last_overall));
++        progress, expected_size, state));
+   }
+   raw_loader->DownloadToFile(
+       profile_->GetURLLoaderFactory().get(),
+@@ -426,7 +490,7 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+               if (progress) {
+                 progress.Run(86, "failed",
+                              "下载失败：无法获取更新包（网络错误或地址失效）", 0,
+-                             expected_size);
++                             expected_size, 0);
+               }
+               std::move(callback).Run(false,
+                                       "下载失败：无法获取更新包（网络错误或地址失效）",
+@@ -436,7 +500,7 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+             if (progress) {
+               progress.Run(86, "verifying",
+                            "下载完成，正在校验更新包（大小与 SHA-256）…",
+-                           expected_size, expected_size);
++                           expected_size, expected_size, 0);
+             }
+             // Size check + SHA-256 hashing read the whole package from disk,
+             // so do it on a ThreadPool thread (blocking IO is forbidden on the
+@@ -455,7 +519,7 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+                             result.ok ? "verified" : "failed",
+                             result.ok ? "校验通过，准备安装更新…"
+                                       : result.message,
+-                            result.ok ? expected_size : 0, expected_size);
++                            result.ok ? expected_size : 0, expected_size, 0);
+                       }
+                       std::move(callback).Run(result.ok, result.message,
+                                               result.ok ? target
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 1f84c9671bf4a..ae536614466b2 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.29.1";
++inline constexpr char kZsuberaVersion[] = "0.29.2";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+@@ -60,16 +60,19 @@ class AgentUpdater {
+   using DownloadCallback =
+       base::OnceCallback<void(bool ok, const std::string& message,
+                               const base::FilePath& file_path)>;
+-  // Progress for the whole update pipeline (0.29.1): `percent` is the overall
++  // Progress for the whole update pipeline (0.29.1+): `percent` is the overall
+   // progress (download 0-85, verifying 86-90, install/restart 95-100), `phase`
+   // is connecting/downloading/verifying/verified/failed, `status` is a short
+-  // human-readable Chinese line and received/total are bytes.
++  // human-readable Chinese line, received/total are bytes and
++  // `bytes_per_sec` is the smoothed real-time download speed in bytes/second
++  // (0 outside the downloading phase).
+   using ProgressCallback = base::RepeatingCallback<void(
+       int percent,
+       const std::string& phase,
+       const std::string& status,
+       int64_t received,
+-      int64_t total)>;
++      int64_t total,
++      int64_t bytes_per_sec)>;
+ 
+   // Compile-time Zsubera version (kZsuberaVersion; no blocking file IO).
+   static std::string CurrentVersion();
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 4067e936f37b1..de525e4670d40 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -683,6 +683,7 @@
+           </div>
+           <div class="update-progress-meta">
+             <span id="update-progress-phase" class="update-progress-phase">准备更新</span>
++            <span id="update-progress-speed" class="update-progress-speed" aria-live="polite"></span>
+             <span id="update-progress-percent" class="update-progress-percent">0%</span>
+           </div>
+         </div>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 66f207ee6238b..4ce9fff6353e5 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -2475,6 +2475,13 @@ code {
+   color: var(--agent-muted);
+ }
+ 
++.update-progress-speed {
++  margin-left: auto;
++  color: var(--agent-accent);
++  font-variant-numeric: tabular-nums;
++  white-space: nowrap;
++}
++
+ .update-progress[data-phase='failed'] .update-progress-fill {
+   background: var(--agent-error);
+ }
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 8c2d3c2e828e1..7954cef1147bd 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -818,6 +818,8 @@ function main() {
+       getRequiredElement<HTMLDivElement>('update-progress-fill');
+   const updateProgressPhaseEl =
+       getRequiredElement<HTMLSpanElement>('update-progress-phase');
++  const updateProgressSpeedEl =
++      getRequiredElement<HTMLSpanElement>('update-progress-speed');
+   const updateProgressPercentEl =
+       getRequiredElement<HTMLSpanElement>('update-progress-percent');
+ 
+@@ -844,9 +846,22 @@ function main() {
+     failed: '更新失败',
+   };
+ 
++  function formatUpdateSpeed(bytesPerSec: number): string {
++    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
++      return '';
++    }
++    if (bytesPerSec < 1024) {
++      return `${Math.round(bytesPerSec)} B/s`;
++    }
++    if (bytesPerSec < 1048576) {
++      return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
++    }
++    return `${(bytesPerSec / 1048576).toFixed(1)} MB/s`;
++  }
++
+   function setUpdateProgress(
+       percent: number, phase: string, label?: string,
+-      visible: boolean = true) {
++      visible: boolean = true, bytesPerSec: number = 0) {
+     const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+     updateProgressEl.hidden = !visible;
+     updateProgressEl.dataset['phase'] = phase;
+@@ -855,6 +870,10 @@ function main() {
+     updateProgressPercentEl.textContent = `${clamped}%`;
+     updateProgressPhaseEl.textContent =
+         label || UPDATE_PHASE_LABELS[phase] || '更新';
++    // Real-time download speed: only shown while downloading; other phases
++    // clear it (verification/install have their own phase labels).
++    updateProgressSpeedEl.textContent = phase === 'downloading' ?
++        (formatUpdateSpeed(bytesPerSec) || '测速中') : '';
+   }
+ 
+   function hideUpdateProgress() {
+@@ -863,6 +882,7 @@ function main() {
+     updateProgressFillEl.style.width = '0%';
+     updateProgressPercentEl.textContent = '0%';
+     updateProgressPhaseEl.textContent = '准备更新';
++    updateProgressSpeedEl.textContent = '';
+   }
+ 
+   let countdownTimer: number|null = null;
+@@ -5348,11 +5368,13 @@ let bgQueueClearedNotice = false;
+ 
+   addWebUiListener('update-progress', (progress: {
+     percent?: number; phase?: string; status?: string;
+-    received?: number; total?: number;
++    received?: number; total?: number; speed?: number;
+   }) => {
+     const percent = typeof progress.percent === 'number' ?
+         progress.percent : 0;
+-    setUpdateProgress(percent, progress.phase || 'downloading');
++    const speed = typeof progress.speed === 'number' ? progress.speed : 0;
++    setUpdateProgress(percent, progress.phase || 'downloading', undefined,
++                      true, speed);
+     if (progress.status) {
+       updateStatusEl.textContent = progress.status;
+     }
