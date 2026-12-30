@@ -1,0 +1,222 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 0acfc2472533a..e58f1c73b3857 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -3375,7 +3375,17 @@ bool AgentService::AddWorkflow(const base::DictValue& spec,
+   if (!profile_ || profile_->IsOffTheRecord()) {
+     return fail("无痕/临时隔离会话中不保存自动化流程");
+   }
+-  if (workflows_.size() >= 20) {
++  const std::string edit_id(
++      base::TrimWhitespaceASCII(DictString(spec, "id"), base::TRIM_ALL));
++  base::DictValue* existing = edit_id.empty() ? nullptr : FindWorkflow(edit_id);
++  if (!edit_id.empty() && !existing) {
++    return fail("要编辑的自动化流程不存在（可能已被删除）");
++  }
++  if (existing &&
++      (active_workflow_id_ == edit_id || pending_workflow_id_ == edit_id)) {
++    return fail("自动化流程正在运行，暂时不能编辑");
++  }
++  if (!existing && workflows_.size() >= 20) {
+     return fail("最多保存 20 个自动化流程");
+   }
+   std::string name(
+@@ -3426,22 +3436,27 @@ bool AgentService::AddWorkflow(const base::DictValue& spec,
+   }
+   name = ClipUtf8(name, 120);
+   const int64_t now = ScheduleNowMs();
+-  base::DictValue entry;
+-  entry.Set("id", base::StrCat({"wf-", base::NumberToString(now), "-",
+-                                base::NumberToString(++workflow_seq_)}));
++  base::DictValue fresh_entry;
++  base::DictValue& entry = existing ? *existing : fresh_entry;
++  if (!existing) {
++    entry.Set("id", base::StrCat({"wf-", base::NumberToString(now), "-",
++                                  base::NumberToString(++workflow_seq_)}));
++    entry.Set("created_at", static_cast<double>(now));
++    entry.Set("last_run_ms", 0.0);
++    entry.Set("last_status", std::string());
++    entry.Set("last_conclusion", std::string());
++    entry.Set("last_error", std::string());
++    entry.Set("last_steps", base::ListValue());
++    entry.Set("runs", base::ListValue());
++  }
+   entry.Set("name", name);
+   entry.Set("url", url);
+   entry.Set("input", input);
+   entry.Set("retries", retries);
+   entry.Set("steps", std::move(steps));
+-  entry.Set("created_at", static_cast<double>(now));
+-  entry.Set("last_run_ms", 0.0);
+-  entry.Set("last_status", std::string());
+-  entry.Set("last_conclusion", std::string());
+-  entry.Set("last_error", std::string());
+-  entry.Set("last_steps", base::ListValue());
+-  entry.Set("runs", base::ListValue());
+-  workflows_.Append(std::move(entry));
++  if (!existing) {
++    workflows_.Append(std::move(fresh_entry));
++  }
+   SaveSchedules();
+   NotifyState();
+   if (error_out) {
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 44914d48bc7aa..7dead8746cb5c 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -821,6 +821,8 @@
+         </div>
+         <div class="row wrap">
+           <button id="workflow-save" type="button" class="primary">保存流程</button>
++          <button id="workflow-cancel-edit" type="button" hidden>取消编辑</button>
++          <button id="workflow-reset-form" type="button" hidden>清空表单</button>
+         </div>
+         <p id="workflow-status" class="muted" aria-live="polite"></p>
+         <ul id="workflow-list" class="sched-list"></ul>
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 027f00690c061..73fba0f11bd1b 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -616,6 +616,10 @@ function main() {
+       getRequiredElement<HTMLTextAreaElement>('workflow-steps');
+   const workflowSaveEl =
+       getRequiredElement<HTMLButtonElement>('workflow-save');
++  const workflowCancelEditEl =
++      getRequiredElement<HTMLButtonElement>('workflow-cancel-edit');
++  const workflowResetFormEl =
++      getRequiredElement<HTMLButtonElement>('workflow-reset-form');
+   const workflowStatusEl =
+       getRequiredElement<HTMLParagraphElement>('workflow-status');
+   const workflowListEl =
+@@ -2062,6 +2066,14 @@ let bgQueueClearedNotice = false;
+       }
+       const actions = document.createElement('div');
+       actions.className = 'row wrap sched-actions';
++      const edit = document.createElement('button');
++      edit.type = 'button';
++      edit.className = 'sched-edit';
++      edit.textContent = '编辑';
++      edit.title = '把流程设置填回上方表单，修改后点「保存修改」；流程 id、运行历史与定时/盯梢绑定会保留';
++      edit.addEventListener('click', () => {
++        startEditWorkflow(wf);
++      });
+       const run = document.createElement('button');
+       run.type = 'button';
+       run.className = 'sched-run';
+@@ -2079,7 +2091,7 @@ let bgQueueClearedNotice = false;
+       remove.addEventListener('click', () => {
+         chrome.send('removeWorkflow', [wf.id]);
+       });
+-      actions.append(run, remove);
++      actions.append(edit, run, remove);
+       li.appendChild(actions);
+       workflowListEl.appendChild(li);
+     }
+@@ -2928,6 +2940,53 @@ let bgQueueClearedNotice = false;
+     chrome.send('clearAlerts');
+   });
+ 
++  // Workflow editing (0.27 batch #6): clicking 编辑 on a workflow card fills
++  // the form and turns 保存流程 into 保存修改; saving sends the same payload
++  // plus `id` and AddWorkflow updates the entry in place (id, created_at,
++  // run history and schedule/watch bindings stay intact).
++  let editingWorkflowId: string | null = null;
++  let workflowWasEditing = false;
++  function resetWorkflowForm() {
++    workflowNameEl.value = '';
++    workflowUrlEl.value = '';
++    workflowInputEl.value = '';
++    workflowRetriesEl.value = '0';
++    workflowStepsEl.value = '';
++  }
++  function setWorkflowEditMode(id: string | null, label?: string) {
++    editingWorkflowId = id;
++    workflowSaveEl.textContent = id ? '保存修改' : '保存流程';
++    workflowCancelEditEl.hidden = !id;
++    workflowResetFormEl.hidden = !id;
++    if (id) {
++      workflowStatusEl.classList.remove('error');
++      workflowStatusEl.textContent =
++          `正在编辑流程：${label || ''}（修改后点击「保存修改」）`;
++    }
++  }
++  function startEditWorkflow(wf: WorkflowItem) {
++    showTab('schedules');
++    editingWorkflowId = wf.id;
++    workflowNameEl.value = wf.name || '';
++    workflowUrlEl.value = wf.url || '';
++    workflowInputEl.value = wf.input || '';
++    workflowRetriesEl.value = String(
++        Math.max(0, Math.min(3, Math.round(Number(wf.retries) || 0))));
++    workflowStepsEl.value = (wf.steps || []).join('\n');
++    setWorkflowEditMode(wf.id, wf.name || wf.id);
++  }
++  workflowCancelEditEl.addEventListener('click', () => {
++    editingWorkflowId = null;
++    workflowWasEditing = false;
++    setWorkflowEditMode(null);
++    resetWorkflowForm();
++    workflowStatusEl.classList.remove('error');
++    workflowStatusEl.textContent = '已取消编辑';
++  });
++  workflowResetFormEl.addEventListener('click', () => {
++    resetWorkflowForm();
++  });
++
+   workflowSaveEl.addEventListener('click', () => {
+     const lines = workflowStepsEl.value.split(/\r?\n/)
+         .map((line) => line.trim())
+@@ -2947,32 +3006,41 @@ let bgQueueClearedNotice = false;
+     const rawRetries = Number(workflowRetriesEl.value);
+     const retries = Math.max(0, Math.min(3,
+         Number.isFinite(rawRetries) ? Math.round(rawRetries) : 0));
+-    chrome.send('addWorkflow', [{
++    const payload: {[key: string]: string|number|string[]} = {
+       name: workflowNameEl.value.trim(),
+       url: workflowUrlEl.value.trim(),
+       input: workflowInputEl.value.trim(),
+       retries,
+       steps: lines,
+-    }]);
++    };
++    if (editingWorkflowId) {
++      payload['id'] = editingWorkflowId;
++    }
++    workflowWasEditing = editingWorkflowId !== null;
++    chrome.send('addWorkflow', [payload]);
+   });
+ 
+   addWebUiListener('workflow-result',
+                    (result: {ok: boolean, error?: string, action?: string}) => {
+-    if (result.ok) {
+-      workflowStatusEl.classList.remove('error');
+-      if (result.action === 'run') {
++    if (result.action === 'run') {
++      if (result.ok) {
++        workflowStatusEl.classList.remove('error');
+         workflowStatusEl.textContent = '已开始运行流程（后台标签页，无人值守）';
+       } else {
+-        workflowStatusEl.textContent = '已保存流程';
+-        workflowNameEl.value = '';
+-        workflowUrlEl.value = '';
+-        workflowInputEl.value = '';
+-        workflowRetriesEl.value = '0';
+-        workflowStepsEl.value = '';
++        workflowStatusEl.textContent = result.error || '启动流程失败';
++        workflowStatusEl.classList.add('error');
+       }
++      return;
++    }
++    if (result.ok) {
++      workflowStatusEl.classList.remove('error');
++      workflowStatusEl.textContent = workflowWasEditing ? '已保存修改' : '已保存流程';
++      setWorkflowEditMode(null);
++      workflowWasEditing = false;
++      resetWorkflowForm();
+     } else {
+       workflowStatusEl.textContent =
+-          result.error || (result.action === 'run' ? '启动流程失败' : '保存流程失败');
++          result.error || (workflowWasEditing ? '保存修改失败' : '保存流程失败');
+       workflowStatusEl.classList.add('error');
+     }
+   });
