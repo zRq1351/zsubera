@@ -1,0 +1,2664 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 77475984adbd2..c8f193fce6f89 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -1123,10 +1123,30 @@ void AgentLlmClient::ChatWithModel(const base::ListValue& messages,
+                                    const std::string& model_override,
+                                    Callback callback,
+                                    DeltaCallback on_delta) {
+-  const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
++  ChatWithEndpoint(messages, model_override, std::string(),
++                   /*use_fallback_key=*/false, std::move(callback),
++                   std::move(on_delta));
++}
++
++void AgentLlmClient::ChatWithEndpoint(const base::ListValue& messages,
++                                      const std::string& model_override,
++                                      const std::string& base_url_override,
++                                      bool use_fallback_key,
++                                      Callback callback,
++                                      DeltaCallback on_delta) {
++  const std::string base_url = base_url_override.empty()
++                                   ? GetEffectiveLlmBaseUrl(profile_)
++                                   : base_url_override;
+   const std::string model =
+       model_override.empty() ? GetEffectiveLlmModel(profile_) : model_override;
+   std::string vault_key;
++  if (use_fallback_key && ReadVaultFallbackLlmApiKey(&vault_key) &&
++      !vault_key.empty()) {
++    SendRequest(messages, base_url, model, vault_key,
++                /*include_tools=*/true, /*stream=*/true, std::move(on_delta),
++                std::move(callback));
++    return;
++  }
+   if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
+     SendRequest(messages, base_url, model, vault_key,
+                 /*include_tools=*/true, /*stream=*/true, std::move(on_delta),
+@@ -1165,10 +1185,28 @@ void AgentLlmClient::Plan(const base::ListValue& messages,
+ void AgentLlmClient::PlanWithModel(const base::ListValue& messages,
+                                    const std::string& model_override,
+                                    Callback callback) {
+-  const std::string base_url = GetEffectiveLlmBaseUrl(profile_);
++  PlanWithEndpoint(messages, model_override, std::string(),
++                   /*use_fallback_key=*/false, std::move(callback));
++}
++
++void AgentLlmClient::PlanWithEndpoint(const base::ListValue& messages,
++                                      const std::string& model_override,
++                                      const std::string& base_url_override,
++                                      bool use_fallback_key,
++                                      Callback callback) {
++  const std::string base_url = base_url_override.empty()
++                                   ? GetEffectiveLlmBaseUrl(profile_)
++                                   : base_url_override;
+   const std::string model =
+       model_override.empty() ? GetEffectiveLlmModel(profile_) : model_override;
+   std::string vault_key;
++  if (use_fallback_key && ReadVaultFallbackLlmApiKey(&vault_key) &&
++      !vault_key.empty()) {
++    SendRequest(messages, base_url, model, vault_key,
++                /*include_tools=*/false, /*stream=*/false, DeltaCallback(),
++                std::move(callback));
++    return;
++  }
+   if (ReadVaultLlmApiKey(&vault_key) && !vault_key.empty()) {
+     SendRequest(messages, base_url, model, vault_key,
+                 /*include_tools=*/false, /*stream=*/false, DeltaCallback(),
+diff --git a/chrome/browser/agent/agent_llm_client.h b/chrome/browser/agent/agent_llm_client.h
+index 669e3e346b5cc..8fac6045b4a30 100644
+--- a/chrome/browser/agent/agent_llm_client.h
++++ b/chrome/browser/agent/agent_llm_client.h
+@@ -75,6 +75,16 @@ class AgentLlmClient {
+                      const std::string& model,
+                      Callback callback,
+                      DeltaCallback on_delta);
++  // Fallback endpoint support: explicit model + optional base URL override
++  // (empty -> primary base URL) + use_fallback_key (true -> prefer the
++  // independent fallback vault key, falling back to the primary key when
++  // absent).
++  void ChatWithEndpoint(const base::ListValue& messages,
++                        const std::string& model,
++                        const std::string& base_url_override,
++                        bool use_fallback_key,
++                        Callback callback,
++                        DeltaCallback on_delta);
+ 
+   // Planning turn: asks for a step plan as plain text. Tools are NOT exposed
+   // so the model cannot act before the user reviews the plan.
+@@ -82,6 +92,11 @@ class AgentLlmClient {
+   void PlanWithModel(const base::ListValue& messages,
+                      const std::string& model,
+                      Callback callback);
++  void PlanWithEndpoint(const base::ListValue& messages,
++                        const std::string& model,
++                        const std::string& base_url_override,
++                        bool use_fallback_key,
++                        Callback callback);
+ 
+   // Checks that the configured endpoint is reachable and accepts the key by
+   // requesting GET <base_url>/models. Reports the outcome via `callback`.
+diff --git a/chrome/browser/agent/agent_overlay.cc b/chrome/browser/agent/agent_overlay.cc
+index 1d9a5cab72416..5626ba20fec03 100644
+--- a/chrome/browser/agent/agent_overlay.cc
++++ b/chrome/browser/agent/agent_overlay.cc
+@@ -23,8 +23,9 @@
+ ZsuberaAgentOverlay::ZsuberaAgentOverlay(
+     Profile* profile,
+     BrowserWindowInterface* browser_window_interface) {
+-  // The web view fills the whole overlay; the BrowserView positions the
+-  // overlay as a floating card over the page contents.
++  // The web view fills the whole overlay; the BrowserView docks it flush
++  // against the right edge of the page contents (below the toolbar) so it
++  // matches native Chrome side-panel layout instead of a floating card.
+   SetUseDefaultFillLayout(true);
+ 
+   auto wrapper = std::make_unique<WebUIContentsWrapperT<AgentUI>>(
+@@ -46,8 +47,8 @@ ZsuberaAgentOverlay::ZsuberaAgentOverlay(
+   auto web_view = std::make_unique<views::WebView>(profile);
+   web_view->SetWebContents(contents_wrapper_->web_contents());
+   web_view_ = AddChildView(std::move(web_view));
+-  web_view_->SetBorder(
+-      views::CreateRoundedRectBorder(1, 12, gfx::Insets(), ui::kColorSysOutline));
++  web_view_->SetBorder(views::CreateSolidSidedBorder(
++      gfx::Insets::TLBR(0, 1, 0, 0), ui::kColorSeparator));
+ 
+   contents_wrapper_->SetHost(weak_factory_.GetWeakPtr());
+   // The overlay is created lazily right when it is first shown, so let the
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 7f979cb775f56..3afbeaad9a3df 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -37,6 +37,11 @@
+ #include "base/threading/platform_thread.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "build/build_config.h"
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++#include <wincrypt.h>
++#endif
+ #include "chrome/browser/agent/agent_cdp_session.h"
+ #include "chrome/browser/agent/agent_report.h"
+ #include "chrome/browser/agent/agent_settings.h"
+@@ -554,6 +559,87 @@ std::string CollapseWhitespace(const std::string& text) {
+   return out;
+ }
+ 
++// Local data encryption (Unreleased, 0.26.1): Windows DPAPI envelope with a
++// fixed application entropy. Reading auto-detects encrypted envelopes and
++// still accepts legacy plaintext JSON; writing uses encryption when the
++// zsubera.privacy.encrypt_local_data pref is enabled.
++constexpr char kEncryptedEnvelopeFormat[] = "zsubera-agent-encrypted";
++constexpr char kLocalDataEntropy[] = "Zsubera.Agent.LocalData.v1";
++
++std::string EncryptLocalDataPayload(const std::string& plaintext) {
++#if BUILDFLAG(IS_WIN)
++  DATA_BLOB input;
++  input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()));
++  input.cbData = static_cast<DWORD>(plaintext.size());
++  DATA_BLOB entropy;
++  entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kLocalDataEntropy));
++  entropy.cbData = static_cast<DWORD>(sizeof(kLocalDataEntropy) - 1);
++  DATA_BLOB output = {};
++  if (!CryptProtectData(&input, L"Zsubera Agent local data", &entropy, nullptr,
++                        nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
++    return std::string();
++  }
++  std::string cipher(reinterpret_cast<const char*>(output.pbData),
++                     output.cbData);
++  LocalFree(output.pbData);
++  base::DictValue envelope;
++  envelope.Set("format", kEncryptedEnvelopeFormat);
++  envelope.Set("version", 1);
++  envelope.Set("cipher", "dpapi");
++  envelope.Set("data", base::Base64Encode(cipher));
++  return base::WriteJson(envelope).value_or(std::string());
++#else
++  return std::string();
++#endif
++}
++
++bool ParseEncryptedLocalDataEnvelope(const std::string& content,
++                                     std::string* cipher_out) {
++  if (content.find(kEncryptedEnvelopeFormat) == std::string::npos) {
++    return false;
++  }
++  std::optional<base::DictValue> parsed =
++      base::JSONReader::ReadDict(content, base::JSON_PARSE_RFC);
++  if (!parsed) {
++    return false;
++  }
++  const std::string* format = parsed->FindString("format");
++  const std::string* cipher = parsed->FindString("cipher");
++  const std::string* data = parsed->FindString("data");
++  if (!format || *format != kEncryptedEnvelopeFormat || !cipher ||
++      *cipher != "dpapi" || !data) {
++    return false;
++  }
++  return base::Base64Decode(*data, cipher_out);
++}
++
++std::string DecryptLocalDataPayload(const std::string& content) {
++  std::string cipher;
++  if (!ParseEncryptedLocalDataEnvelope(content, &cipher)) {
++    return content;
++  }
++#if BUILDFLAG(IS_WIN)
++  DATA_BLOB input;
++  input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(cipher.data()));
++  input.cbData = static_cast<DWORD>(cipher.size());
++  DATA_BLOB entropy;
++  entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kLocalDataEntropy));
++  entropy.cbData = static_cast<DWORD>(sizeof(kLocalDataEntropy) - 1);
++  DATA_BLOB output = {};
++  if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr,
++                          CRYPTPROTECT_UI_FORBIDDEN, &output)) {
++    LOG(WARNING) << "Zsubera: failed to decrypt local agent data";
++    return std::string();
++  }
++  std::string plaintext(reinterpret_cast<const char*>(output.pbData),
++                        output.cbData);
++  LocalFree(output.pbData);
++  return plaintext;
++#else
++  return std::string();
++#endif
++}
++
+ // Session persistence does small file I/O; always run it on the thread pool
+ // (WebUI message handlers must not block the UI thread).
+ std::string ReadSessionsFile(const base::FilePath& path) {
+@@ -562,15 +648,26 @@ std::string ReadSessionsFile(const base::FilePath& path) {
+                                          /*max_size=*/4 * 1024 * 1024)) {
+     return std::string();
+   }
+-  return content;
++  return DecryptLocalDataPayload(content);
+ }
+ 
+-void WriteSessionsFile(const base::FilePath& path, const std::string& json) {
++void WriteSessionsFile(const base::FilePath& path,
++                       const std::string& json,
++                       bool encrypt) {
+   // Write to a sibling temp file and swap it in atomically. On Windows a
+   // reader (another process, antivirus, indexer) can briefly hold the
+   // destination open, so retry the replace instead of losing the update.
++  std::string payload = json;
++  if (encrypt) {
++    const std::string encrypted = EncryptLocalDataPayload(json);
++    if (!encrypted.empty()) {
++      payload = encrypted;
++    } else {
++      LOG(WARNING) << "Zsubera: local data encryption failed, writing plaintext";
++    }
++  }
+   const base::FilePath tmp_path(path.value() + FILE_PATH_LITERAL(".tmp"));
+-  if (!base::WriteFile(tmp_path, json)) {
++  if (!base::WriteFile(tmp_path, payload)) {
+     LOG(WARNING) << "Zsubera: failed to write agent sessions temp file";
+     return;
+   }
+@@ -1556,8 +1653,9 @@ void AgentService::SaveActiveTask(bool clear) const {
+     return;
+   }
+   SessionsFileRunner()->PostTask(
+-      FROM_HERE, base::BindOnce(&WriteSessionsFile,
+-                                AgentActiveTaskFilePath(profile_path), *json));
++      FROM_HERE,
++      base::BindOnce(&WriteSessionsFile, AgentActiveTaskFilePath(profile_path),
++                     *json, GetEncryptLocalData(profile_)));
+ }
+ 
+ void AgentService::MaybeSaveActiveTask() const {
+@@ -2154,7 +2252,7 @@ void AgentService::SaveSiteNotes() const {
+   SessionsFileRunner()->PostTask(
+       FROM_HERE,
+       base::BindOnce(&WriteSessionsFile, AgentSiteNotesFilePath(profile_path),
+-                     *json));
++                     *json, GetEncryptLocalData(profile_)));
+ }
+ 
+ void AgentService::LoadSiteNotes() {
+@@ -2217,7 +2315,7 @@ void AgentService::SaveGlobalNotes() const {
+   SessionsFileRunner()->PostTask(
+       FROM_HERE,
+       base::BindOnce(&WriteSessionsFile, AgentGlobalNotesFilePath(profile_path),
+-                     *json));
++                     *json, GetEncryptLocalData(profile_)));
+ }
+ 
+ void AgentService::LoadGlobalNotes() {
+@@ -2860,12 +2958,25 @@ void AgentService::ClearArchivedSessions() {
+           FROM_HERE,
+           base::BindOnce(&WriteSessionsFile,
+                          AgentSessionsFilePath(profile_path),
+-                         std::string("{\"version\":1,\"sessions\":[]}")));
++                         std::string("{\"version\":1,\"sessions\":[]}"),
++                         GetEncryptLocalData(profile_)));
+     }
+   }
+   NotifyState();
+ }
+ 
++void AgentService::ResaveLocalDataFiles() {
++  if (!profile_ || profile_->IsOffTheRecord()) {
++    return;
++  }
++  SaveArchivedSessions();
++  SaveTemplates();
++  SaveSiteNotes();
++  SaveGlobalNotes();
++  SaveSchedules();
++  SaveBackgroundQueue();
++}
++
+ bool AgentService::UpdateSessionAuditInList(const std::string& session_task_id,
+                                             const base::ListValue& audit) {
+   for (base::Value& value : sessions_) {
+@@ -2953,7 +3064,7 @@ void AgentService::SaveArchivedSessions() const {
+   SessionsFileRunner()->PostTask(
+       FROM_HERE,
+       base::BindOnce(&WriteSessionsFile, AgentSessionsFilePath(profile_path),
+-                     *json));
++                     *json, GetEncryptLocalData(profile_)));
+ }
+ 
+ // ---- Scheduled tasks & page watch (0.8.0) ----------------------------------
+@@ -3863,9 +3974,10 @@ void AgentService::SaveBackgroundQueue() const {
+     return;
+   }
+   SessionsFileRunner()->PostTask(
+-      FROM_HERE, base::BindOnce(&WriteSessionsFile,
+-                                AgentBackgroundQueueFilePath(profile_path),
+-                                *json));
++      FROM_HERE,
++      base::BindOnce(&WriteSessionsFile,
++                     AgentBackgroundQueueFilePath(profile_path), *json,
++                     GetEncryptLocalData(profile_)));
+ }
+ 
+ void AgentService::WaitForBackgroundTabLoad() {
+@@ -4191,7 +4303,7 @@ void AgentService::SaveTemplates() const {
+   SessionsFileRunner()->PostTask(
+       FROM_HERE,
+       base::BindOnce(&WriteSessionsFile, AgentTemplatesFilePath(profile_path),
+-                     *json));
++                     *json, GetEncryptLocalData(profile_)));
+ }
+ 
+ void AgentService::LoadTemplates() {
+@@ -4349,7 +4461,7 @@ void AgentService::SaveSchedules() const {
+   SessionsFileRunner()->PostTask(
+       FROM_HERE,
+       base::BindOnce(&WriteSessionsFile, AgentSchedulesFilePath(profile_path),
+-                     *json));
++                     *json, GetEncryptLocalData(profile_)));
+ }
+ 
+ void AgentService::LoadSchedules() {
+@@ -5578,8 +5690,11 @@ void AgentService::SendPlanRequest() {
+   const std::string fallback_model =
+       profile_ ? GetFallbackLlmModel(profile_) : std::string();
+   if (llm_using_fallback_ && !fallback_model.empty()) {
+-    llm_->PlanWithModel(
+-        plan_messages, fallback_model,
++    const std::string fallback_base =
++        profile_ ? GetFallbackLlmBaseUrl(profile_) : std::string();
++    llm_->PlanWithEndpoint(
++        plan_messages, fallback_model, fallback_base,
++        /*use_fallback_key=*/true,
+         base::BindOnce(&AgentService::OnPlanResponse,
+                        weak_factory_.GetWeakPtr()));
+     return;
+@@ -5925,8 +6040,11 @@ void AgentService::SendLlmRequest() {
+   const std::string fallback_model =
+       profile_ ? GetFallbackLlmModel(profile_) : std::string();
+   if (llm_using_fallback_ && !fallback_model.empty()) {
+-    llm_->ChatWithModel(
+-        messages_, fallback_model,
++    const std::string fallback_base =
++        profile_ ? GetFallbackLlmBaseUrl(profile_) : std::string();
++    llm_->ChatWithEndpoint(
++        messages_, fallback_model, fallback_base,
++        /*use_fallback_key=*/true,
+         base::BindOnce(&AgentService::OnLlmResponse,
+                        weak_factory_.GetWeakPtr(), turn_seq),
+         base::BindRepeating(&AgentService::OnLlmDelta,
+@@ -6036,16 +6154,28 @@ bool AgentService::TryFallbackModel(const std::string& error, bool is_plan) {
+     return false;
+   }
+   const std::string primary = GetEffectiveLlmModel(profile_);
+-  if (fallback == primary) {
++  const std::string fallback_base = GetFallbackLlmBaseUrl(profile_);
++  const bool has_fallback_key = HasSavedFallbackLlmApiKey(profile_);
++  // Same model name is only useful as a fallback when it has its own endpoint
++  // or independent API key (for example a backup provider/region).
++  if (fallback == primary && fallback_base.empty() && !has_fallback_key) {
+     return false;
+   }
+   llm_using_fallback_ = true;
+   llm_retry_count_ = 0;
+   llm_retry_is_plan_ = is_plan;
++  std::string independent;
++  if (!fallback_base.empty() && has_fallback_key) {
++    independent = "（独立备用 API 地址与 API Key）";
++  } else if (!fallback_base.empty()) {
++    independent = "（独立备用 API 地址）";
++  } else if (has_fallback_key) {
++    independent = "（独立备用 API Key）";
++  }
+   AddTrace(
+       "model", "主模型调用失败，切换备用模型",
+       base::StrCat({"主模型 ", primary, " 失败：", ClipUtf8(error, 200),
+-                    "；改用备用模型 ", fallback, " 重新请求",
++                    "；改用备用模型 ", fallback, independent, " 重新请求",
+                     is_plan ? "同一计划请求" : "同一轮",
+                     "（成功后本次任务余下回合保持备用模型，下个任务恢复主模型）"}));
+   SetStatus(base::StrCat({"备用模型 ", fallback, " 思考中"}));
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 0810fcf12ce4a..6059c68bac433 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -95,6 +95,9 @@ class AgentService : public base::SupportsUserData::Data,
+ 
+   // Clears the archived session strip (live task is unaffected).
+   void ClearArchivedSessions();
++  // Re-writes already loaded local JSON files according to the current
++  // zsubera.privacy.encrypt_local_data pref (used after toggling encryption).
++  void ResaveLocalDataFiles();
+   // URLs of the pages that were open in the browser window when the archived
+   // task |session_id| ran (used by 「恢复此任务的页面」).
+   std::vector<std::string> GetArchivedSessionTabUrls(
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index d47ece45dbdef..4153f483d7fd3 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -73,6 +73,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterStringPref(kLlmBaseUrlPref, std::string());
+   registry->RegisterStringPref(kLlmModelPref, std::string());
+   registry->RegisterStringPref(kLlmFallbackModelPref, std::string());
++  registry->RegisterStringPref(kLlmFallbackBaseUrlPref, std::string());
+   registry->RegisterStringPref(kLlmApiKeyPref, std::string());
+   registry->RegisterListPref(kPolicyConfirmHostsPref);
+   registry->RegisterListPref(kPolicyDenyHostsPref);
+@@ -83,6 +84,7 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterDoublePref(kPromptPricePref, 0.0);
+   registry->RegisterDoublePref(kCompletionPricePref, 0.0);
+   registry->RegisterBooleanPref(kReadOnlyModePref, false);
++  registry->RegisterBooleanPref(kEncryptLocalDataPref, false);
+   registry->RegisterBooleanPref(kAutoExportReportPref,
+                                 kDefaultAutoExportReport);
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+@@ -110,6 +112,24 @@ void SetReadOnlyMode(Profile* profile, bool read_only) {
+   profile->GetPrefs()->SetBoolean(kReadOnlyModePref, read_only);
+ }
+ 
++bool GetEncryptLocalData(Profile* profile) {
++  if (!profile) {
++    return false;
++  }
++  return profile->GetPrefs()->GetBoolean(kEncryptLocalDataPref);
++}
++
++void SetEncryptLocalData(Profile* profile, bool encrypt) {
++  if (!profile) {
++    return;
++  }
++  PrefService* prefs = profile->GetPrefs();
++  prefs->SetBoolean(kEncryptLocalDataPref, encrypt);
++  // Persist immediately: the option changes how local files are written and
++  // must survive even if the browser exits abnormally right afterwards.
++  prefs->CommitPendingWrite();
++}
++
+ void SaveMaxSteps(Profile* profile, int max_steps) {
+   profile->GetPrefs()->SetInteger(kMaxStepsPref,
+                                   std::clamp(max_steps, kMinMaxSteps,
+@@ -374,6 +394,69 @@ void DeleteVaultLlmApiKey() {
+ #endif
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++constexpr wchar_t kVaultFallbackTarget[] = L"Zsubera/LLM Fallback API Key";
++std::wstring FallbackVaultTarget() {
++  const std::string override_name = GetEnvVar("ZSUBERA_VAULT_TARGET");
++  if (!override_name.empty()) {
++    return base::UTF8ToWide(override_name + "/Fallback API Key");
++  }
++  return kVaultFallbackTarget;
++}
++#endif
++
++bool ReadVaultFallbackLlmApiKey(std::string* plaintext) {
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = FallbackVaultTarget();
++  PCREDENTIALW cred = nullptr;
++  if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred) || !cred) {
++    return false;
++  }
++  bool ok = false;
++  if (cred->CredentialBlob && cred->CredentialBlobSize > 0) {
++    plaintext->assign(reinterpret_cast<const char*>(cred->CredentialBlob),
++                      cred->CredentialBlobSize);
++    ok = !plaintext->empty();
++  }
++  CredFree(cred);
++  return ok;
++#else
++  return false;
++#endif
++}
++
++bool WriteVaultFallbackLlmApiKey(const std::string& api_key) {
++  if (api_key.empty()) {
++    return false;
++  }
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = FallbackVaultTarget();
++  CREDENTIALW cred = {};
++  cred.Type = CRED_TYPE_GENERIC;
++  cred.TargetName = const_cast<LPWSTR>(target.c_str());
++  cred.UserName = const_cast<LPWSTR>(kVaultUser);
++  cred.CredentialBlobSize = static_cast<DWORD>(api_key.size());
++  cred.CredentialBlob =
++      reinterpret_cast<LPBYTE>(const_cast<char*>(api_key.data()));
++  cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
++  return CredWriteW(&cred, 0) != FALSE;
++#else
++  return false;
++#endif
++}
++
++void DeleteVaultFallbackLlmApiKey() {
++#if BUILDFLAG(IS_WIN)
++  const std::wstring target = FallbackVaultTarget();
++  CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
++#endif
++}
++
++bool HasSavedFallbackLlmApiKey(Profile* profile) {
++  std::string key;
++  return ReadVaultFallbackLlmApiKey(&key) && !key.empty();
++}
++
+ bool HasSavedLlmApiKey(Profile* profile) {
+   std::string vaulted;
+   if (ReadVaultLlmApiKey(&vaulted)) {
+@@ -435,6 +518,64 @@ void SaveFallbackLlmModel(Profile* profile, const std::string& model) {
+       trimmed.size() > 200 ? trimmed.substr(0, 200) : trimmed);
+ }
+ 
++std::string GetFallbackLlmBaseUrl(Profile* profile) {
++  if (!profile) {
++    return std::string();
++  }
++  return NormalizeBaseUrl(
++      profile->GetPrefs()->GetString(kLlmFallbackBaseUrlPref));
++}
++
++bool SaveFallbackLlmEndpoint(Profile* profile,
++                             const std::string& base_url,
++                             const std::string& api_key,
++                             bool clear_key,
++                             std::string* error_out) {
++  auto fail = [&](const std::string& message) {
++    if (error_out) {
++      *error_out = message;
++    }
++    return false;
++  };
++  if (!profile) {
++    return fail("Agent 服务不可用");
++  }
++  const std::string normalized_url = NormalizeBaseUrl(base_url);
++  if (!normalized_url.empty()) {
++    const GURL parsed(normalized_url);
++    if (!parsed.is_valid() || !parsed.SchemeIsHTTPOrHTTPS() ||
++        parsed.host().empty()) {
++      return fail("备用模型 API 地址必须是合法的 http/https 网址");
++    }
++  }
++  const std::string trimmed_key = TrimAscii(api_key);
++  if (!trimmed_key.empty() && trimmed_key.size() > 1000) {
++    return fail("备用模型 API Key 过长（最多 1000 字节）");
++  }
++  PrefService* prefs = profile->GetPrefs();
++  prefs->SetString(kLlmFallbackBaseUrlPref, normalized_url);
++  if (clear_key) {
++    DeleteVaultFallbackLlmApiKey();
++    if (error_out) {
++      error_out->clear();
++    }
++    return true;
++  }
++  if (trimmed_key.empty()) {
++    if (error_out) {
++      error_out->clear();
++    }
++    return true;
++  }
++  if (!WriteVaultFallbackLlmApiKey(trimmed_key)) {
++    return fail("备用模型 API Key 保存失败（Windows 凭据管理器不可用）");
++  }
++  if (error_out) {
++    error_out->clear();
++  }
++  return true;
++}
++
+ std::string GetEffectiveLlmModel(Profile* profile) {
+   const std::string saved =
+       TrimAscii(profile->GetPrefs()->GetString(kLlmModelPref));
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index 5921527c07f59..587b6637e69bb 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -25,9 +25,13 @@ namespace zsubera {
+ // as plain text.
+ inline constexpr char kLlmBaseUrlPref[] = "zsubera.agent.llm.base_url";
+ inline constexpr char kLlmModelPref[] = "zsubera.agent.llm.model";
+-// Optional fallback model (same base URL / API key). Empty disables fallback.
++// Optional fallback model. Empty disables fallback. By default it shares the
++// primary base URL / API key; kLlmFallbackBaseUrlPref and the separate vault
++// entry "Zsubera/LLM Fallback API Key" can override them independently.
+ inline constexpr char kLlmFallbackModelPref[] =
+     "zsubera.agent.llm.fallback_model";
++inline constexpr char kLlmFallbackBaseUrlPref[] =
++    "zsubera.agent.llm.fallback_base_url";
+ inline constexpr char kLlmApiKeyPref[] = "zsubera.agent.llm.api_key";
+ 
+ // Site policy settings (chrome://agent -> 设置 -> 安全策略). These can only
+@@ -72,6 +76,15 @@ inline constexpr char kReadOnlyModePref[] = "zsubera.agent.read_only";
+ bool GetReadOnlyMode(Profile* profile);
+ void SetReadOnlyMode(Profile* profile, bool read_only);
+ 
++// Optional local data encryption (chrome://agent -> 设置 -> 本地数据加密):
++// when true, Agent JSON files (sessions/templates/site notes/global notes/
++// schedules/active task/background queue) are written as Windows DPAPI
++// protected envelopes; reading auto-detects and decrypts both formats.
++inline constexpr char kEncryptLocalDataPref[] =
++    "zsubera.privacy.encrypt_local_data";
++bool GetEncryptLocalData(Profile* profile);
++void SetEncryptLocalData(Profile* profile, bool encrypt);
++
+ // End-of-task automatic report export (chrome://agent -> 设置 -> 任务报告):
+ // when true (default), every finished/failed/cancelled task writes its
+ // Markdown report to the Downloads directory (or ZSUBERA_EXPORT_DIR).
+@@ -126,9 +139,26 @@ AgentLlmSettingsSnapshot GetLlmSettingsSnapshot(Profile* profile);
+ std::string GetEffectiveLlmBaseUrl(Profile* profile);
+ std::string GetEffectiveLlmModel(Profile* profile);
+ // Optional fallback model name used by the service when the primary model
+-// fails (same base URL / key). Trimmed and capped at 200 bytes; empty = off.
++// fails. Trimmed and capped at 200 bytes; empty = off.
+ std::string GetFallbackLlmModel(Profile* profile);
+ void SaveFallbackLlmModel(Profile* profile, const std::string& model);
++// Optional fallback base URL override; empty means reuse the primary base URL.
++std::string GetFallbackLlmBaseUrl(Profile* profile);
++// Saves the optional fallback base URL and independent fallback API key.
++// Empty base_url clears the override; empty api_key keeps an existing key;
++// clear_key removes the independent fallback key (falls back to primary key).
++bool SaveFallbackLlmEndpoint(Profile* profile,
++                             const std::string& base_url,
++                             const std::string& api_key,
++                             bool clear_key,
++                             std::string* error_out);
++// Windows Credential Manager vault for the optional independent fallback key
++// ("Zsubera/LLM Fallback API Key"). Tests isolate it with ZSUBERA_VAULT_TARGET
++// (the fallback target is then <override>/Fallback API Key).
++bool HasSavedFallbackLlmApiKey(Profile* profile);
++bool ReadVaultFallbackLlmApiKey(std::string* plaintext);
++bool WriteVaultFallbackLlmApiKey(const std::string& api_key);
++void DeleteVaultFallbackLlmApiKey();
+ 
+ // base64(OSCrypt ciphertext) saved in prefs, or empty when no key is saved.
+ // New keys are stored in the Windows Credential Manager vault; this legacy
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 3d9746318980d..8e388e7a88224 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -69,6 +69,9 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("base_url_from_env", settings.base_url_from_env);
+   dict.Set("model_from_env", settings.model_from_env);
+   dict.Set("fallback_model", zsubera::GetFallbackLlmModel(profile));
++  dict.Set("fallback_base_url", zsubera::GetFallbackLlmBaseUrl(profile));
++  dict.Set("has_saved_fallback_key",
++           zsubera::HasSavedFallbackLlmApiKey(profile));
+   dict.Set("has_saved_key", settings.has_saved_key);
+   dict.Set("api_key_from_env", settings.api_key_from_env);
+   dict.Set("has_api_key", settings.has_api_key);
+@@ -102,6 +105,7 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+   dict.Set("disable_extensions",
+            zsubera::GetDisableExtensions(profile));
+   dict.Set("read_only", zsubera::GetReadOnlyMode(profile));
++  dict.Set("encrypt_local_data", zsubera::GetEncryptLocalData(profile));
+   dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
+   dict.Set("notify_webhook_url", zsubera::GetNotifyWebhookUrl(profile));
+   dict.Set("app_version", zsubera::AgentUpdater::CurrentVersion());
+@@ -279,6 +283,14 @@ void AgentUIHandler::RegisterMessages() {
+   web_ui()->RegisterMessageCallback(
+       "clearApiKey", base::BindRepeating(&AgentUIHandler::HandleClearApiKey,
+                                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "clearFallbackApiKey",
++      base::BindRepeating(&AgentUIHandler::HandleClearFallbackApiKey,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setEncryptLocalData",
++      base::BindRepeating(&AgentUIHandler::HandleSetEncryptLocalData,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "testLlm", base::BindRepeating(&AgentUIHandler::HandleTestLlm,
+                                      base::Unretained(this)));
+@@ -1624,6 +1636,17 @@ void AgentUIHandler::HandleSaveSettings(const base::ListValue& args) {
+   if (const std::string* fallback = dict->FindString("fallback_model")) {
+     zsubera::SaveFallbackLlmModel(profile, *fallback);
+   }
++  std::string fallback_error;
++  if (!zsubera::SaveFallbackLlmEndpoint(
++          profile, get_string("fallback_base_url"),
++          get_string("fallback_api_key"), /*clear_key=*/false,
++          &fallback_error)) {
++    FireWebUIListener(
++        "settings-saved",
++        BuildSettingsResult(false, "备用模型设置：" + fallback_error));
++    PushSettings();
++    return;
++  }
+   zsubera::SaveLlmSettings(
+       profile, get_string("base_url"), get_string("model"),
+       get_string("api_key"), clear_key,
+@@ -1647,6 +1670,31 @@ void AgentUIHandler::OnSettingsSaved(bool ok, const std::string& error) {
+   PushSettings();
+ }
+ 
++void AgentUIHandler::HandleClearFallbackApiKey(const base::ListValue& args) {
++  AllowJavascript();
++  zsubera::DeleteVaultFallbackLlmApiKey();
++  FireWebUIListener("settings-saved", BuildSettingsResult(true, ""));
++  PushSettings();
++}
++
++void AgentUIHandler::HandleSetEncryptLocalData(const base::ListValue& args) {
++  AllowJavascript();
++  if (args.empty() || !args[0].is_bool()) {
++    FireWebUIListener("encrypt-local-saved",
++                      BuildSettingsResult(false, "无效的加密设置参数"));
++    return;
++  }
++  const bool encrypt = args[0].GetBool();
++  Profile* profile = Profile::FromWebUI(web_ui());
++  zsubera::SetEncryptLocalData(profile, encrypt);
++  if (zsubera::AgentService* service =
++          zsubera::AgentService::GetForProfile(profile)) {
++    service->ResaveLocalDataFiles();
++  }
++  FireWebUIListener("encrypt-local-saved", BuildSettingsResult(true, ""));
++  PushSettings();
++}
++
+ void AgentUIHandler::HandleTestLlm(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 0d49f8ef3419a..c1e0c7c334644 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -135,6 +135,8 @@ zsubera::AgentUpdater* GetUpdater();
+   void HandleGetSettings(const base::ListValue& args);
+   void HandleSaveSettings(const base::ListValue& args);
+   void HandleClearApiKey(const base::ListValue& args);
++  void HandleClearFallbackApiKey(const base::ListValue& args);
++  void HandleSetEncryptLocalData(const base::ListValue& args);
+   void HandleTestLlm(const base::ListValue& args);
+   void OnSettingsSaved(bool ok, const std::string& error);
+   void OnTestResult(zsubera::AgentLlmResult result);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 3734502cb0678..6632793d8c746 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.26.0";
++inline constexpr char kZsuberaVersion[] = "0.26.1";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 5581b6ec1e00e..fd339a6e5eecf 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -12,7 +12,6 @@
+ <body>
+   <main id="app">
+     <header>
+-      <h1>Zsubera Agent</h1>
+       <nav class="tabs" role="tablist" aria-label="Zsubera Agent 视图">
+         <button id="tab-task" class="tab active" type="button" role="tab"
+             aria-selected="true">任务</button>
+@@ -21,6 +20,15 @@
+         <button id="tab-settings" class="tab" type="button" role="tab"
+             aria-selected="false">设置</button>
+       </nav>
++      <div id="settings-search-wrap" class="settings-search-wrap" hidden>
++        <svg class="settings-search-icon" viewBox="0 0 24 24" aria-hidden="true">
++          <circle cx="11" cy="11" r="6.5"/>
++          <path d="M16 16l4.5 4.5"/>
++        </svg>
++        <input id="settings-search" class="settings-search-input" type="search"
++            placeholder="搜索设置" autocomplete="off" spellcheck="false"
++            aria-label="搜索设置">
++      </div>
+       <button id="open-panel" type="button">以悬浮面板打开</button>
+     </header>
+ 
+@@ -92,7 +100,7 @@
+           <div id="ask-quick" class="ask-quick"></div>
+         </div>
+         <div id="ask-reuse-row" class="ask-reuse-row" hidden>
+-          <button id="ask-reuse" type="button" class="option-chip option-button"
++          <button id="ask-reuse" type="button"
+               title="把上一个任务用过的引用（所选文字 / 页面 / 链接）重新带入输入框，继续追问同一个来源；不会自动执行任何操作">继续就刚才的引用追问</button>
+         </div>
+         <textarea id="intent" rows="3"
+@@ -110,14 +118,14 @@
+           <span id="status" class="status-pill" aria-live="polite">空闲</span>
+         </div>
+         <div class="composer-options">
+-          <label class="check option-chip">
++          <label class="check">
+             <input id="plan-mode" type="checkbox"> 执行前先审阅计划
+           </label>
+-          <label class="check option-chip"
+-              title="在新开的临时窗口中运行任务：不共用当前窗口的登录、Cookie 与本地存储；任务结束或取消后临时窗口关闭，数据丢弃">
++          <label class="check"
++              title="在新开的临时窗口中运行任务：不共用当前窗口的登录、Cookie 与本地存储；任务结束或取消后临时窗口关闭，数据丢失">
+             <input id="isolate-mode" type="checkbox"> 临时隔离会话（独立 Cookie/存储）
+           </label>
+-          <button id="ask-page" type="button" class="option-chip option-button"
++          <button id="ask-page" type="button"
+               title="引用当前网页的标题、网址以及你选中的文字（也可以在网页上右键选择「问 Zsubera」）。引用只作为任务的背景素材，不会自动执行任何操作">
+             引用当前页 / 选中的文字
+           </button>
+@@ -127,7 +135,7 @@
+       <div id="template-row" class="template-row">
+         <span class="muted">任务模板：</span>
+         <div id="template-list" class="template-list" aria-live="polite"></div>
+-        <button id="template-save" type="button" class="option-chip option-button"
++        <button id="template-save" type="button"
+             title="把输入框里当前的意图保存为模板，下次点一下即可填入（保存在当前浏览器配置文件中，重启后仍可用）">保存当前意图为模板</button>
+         <span id="template-status" class="muted" aria-live="polite"></span>
+       </div>
+@@ -161,8 +169,8 @@
+       <div id="global-note-add-row" class="template-row">
+         <span class="muted">手动添加全局记忆：</span>
+         <input id="global-note-input" type="text" maxlength="120" autocomplete="off"
+-            placeholder="例如：回答先给一句话结论，预算控制在 500 元以内（最长约 100 个汉字）">
+-        <button id="global-note-add" type="button" class="primary">添加全局记忆</button>
++            placeholder="输入长期偏好，例如：回答先给一句话结论">
++        <button id="global-note-add" type="button">添加全局记忆</button>
+       </div>
+       <div id="global-note-editor" class="template-row" hidden>
+         <input id="global-note-edit-input" type="text" maxlength="120" autocomplete="off"
+@@ -329,7 +337,65 @@
+     </div>
+ 
+     <div id="view-settings" hidden>
+-      <section class="panel">
++      <nav id="settings-nav" class="settings-nav" aria-label="设置分区">
++        <a class="settings-nav-item active" href="#settings-llm" data-section="settings-llm">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8L12 3z"/><path d="M18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8L18 15z"/></svg>
++          <span>AI 模型</span>
++        </a>
++        <a class="settings-nav-item" href="#settings-budget" data-section="settings-budget">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15a8 8 0 1116 0"/><path d="M12 15l3.5-4"/><path d="M7 18h10"/></svg>
++          <span>执行预算</span>
++        </a>
++        <a class="settings-nav-item" href="#balance-panel" data-section="balance-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18"/><path d="M16 14h2"/></svg>
++          <span>账户余额</span>
++        </a>
++        <a class="settings-nav-item" href="#cost-panel" data-section="cost-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8"/><path d="M8 12h2M14 12h2M8 16h2M14 16h2"/></svg>
++          <span>费用估算</span>
++        </a>
++        <a class="settings-nav-item" href="#report-panel" data-section="report-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4"/><path d="M10 12h5M10 16h5"/></svg>
++          <span>任务报告</span>
++        </a>
++        <a class="settings-nav-item" href="#extension-policy" data-section="extension-policy">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M17 14v6M14 17h6"/></svg>
++          <span>扩展治理</span>
++        </a>
++        <a class="settings-nav-item" href="#readonly-panel" data-section="readonly-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/><path d="M12 14v2"/></svg>
++          <span>只读模式</span>
++        </a>
++        <a class="settings-nav-item" href="#privacy-panel" data-section="privacy-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-2.8 8-7 10-4.2-2-7-5.4-7-10V6z"/><path d="M9.5 12a2.5 2.5 0 015 0"/><path d="M10.5 12v4h3v-4"/></svg>
++          <span>本地数据加密</span>
++        </a>
++        <a class="settings-nav-item" href="#backup-panel" data-section="backup-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9"/><path d="M10 13h4"/></svg>
++          <span>数据备份</span>
++        </a>
++        <a class="settings-nav-item" href="#notify-panel" data-section="notify-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17h12l-1.5-2V10a4.5 4.5 0 00-9 0v5z"/><path d="M10 20h4"/></svg>
++          <span>任务通知</span>
++        </a>
++        <a class="settings-nav-item" href="#update-panel" data-section="update-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 10-2.3 5.7"/><path d="M20 5v5h-5"/></svg>
++          <span>软件更新</span>
++        </a>
++        <a class="settings-nav-item" href="#policy-panel" data-section="policy-panel">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-2.8 8-7 10-4.2-2-7-5.4-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
++          <span>安全策略</span>
++        </a>
++        <a id="open-chrome-settings" class="settings-nav-item settings-nav-link"
++            href="chrome://settings" target="_blank" rel="noopener"
++            title="在新标签页打开原生 Chrome 设置页面">
++          <svg class="settings-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>
++          <span>Chrome 设置</span>
++        </a>
++      </nav>
++      <div id="settings-content" class="settings-content">
++      <p id="settings-search-empty" class="muted" hidden>没有匹配的设置项</p>
++      <section class="panel" id="settings-llm">
+         <h2>AI 模型设置</h2>
+         <p class="muted">配置保存在当前浏览器配置文件中，重启后仍然生效。API Key 保存在 Windows 凭据管理器（系统凭据金库）中，不会以明文写入配置文件；旧版经 DPAPI 加密保存的 Key 会在首次使用时自动迁移到凭据金库。正在运行的任务不受设置修改影响。</p>
+ 
+@@ -365,7 +431,21 @@
+           <label for="llm-fallback-model">备用模型（可选，留空关闭）</label>
+           <input id="llm-fallback-model" type="text" autocomplete="off"
+               spellcheck="false" placeholder="例如 deepseek-reasoner / qwen-vl-max">
+-          <span class="muted">使用同一 API 地址与 Key。主模型请求失败（重试耗尽或不可重试错误，如模型不存在、不支持图片输入等）时，本轮自动改用备用模型重新请求；成功后本次任务余下回合保持备用模型，下个任务恢复主模型。适合主模型与视觉模型/备用模型搭配使用。</span>
++          <span class="muted">默认沿用主模型 API 地址与 Key；需要时可继续在下方单独填写备用 API 地址与备用 API Key。主模型请求失败（重试耗尽或不可重试错误，如模型不存在、不支持图片输入等）时，本轮自动改用备用模型重新请求；成功后本次任务余下回合保持备用模型，下个任务恢复主模型。适合主模型与视觉模型/备用供应商搭配使用。</span>
++        </div>
++
++        <div class="field">
++          <label for="llm-fallback-base-url">备用模型 API 地址（可选，留空沿用上方 API 地址）</label>
++          <input id="llm-fallback-base-url" type="url" autocomplete="off"
++              spellcheck="false" placeholder="例如 https://api.deepseek.com/v1">
++          <span class="muted">需要把备用模型指向其他供应商或本地端点时填写 http/https 地址；留空沿用主模型 API 地址。</span>
++        </div>
++
++        <div class="field">
++          <label for="llm-fallback-api-key">备用模型 API Key（可选，留空沿用主 API Key）</label>
++          <input id="llm-fallback-api-key" type="password" autocomplete="new-password"
++              spellcheck="false" placeholder="输入备用 API Key（可选）">
++          <span id="llm-fallback-api-key-source" class="muted"></span>
+         </div>
+ 
+         <div class="field">
+@@ -379,6 +459,7 @@
+           <button id="settings-save" type="button" class="primary">保存设置</button>
+           <button id="settings-test" type="button">测试连接</button>
+           <button id="settings-clear-key" type="button">清除已保存的 Key</button>
++          <button id="settings-clear-fallback-key" type="button">清除备用 Key</button>
+           <button id="reopen-onboarding" type="button"
+               title="重新显示首次使用引导（配置模型与隐私说明）">重新打开新手引导</button>
+         </div>
+@@ -386,7 +467,7 @@
+         <p class="muted hint">示例：DeepSeek 可填 API 地址 https://api.deepseek.com/v1、模型 deepseek-chat。留空 API 地址或模型时使用默认值。</p>
+       </section>
+ 
+-      <section class="panel">
++      <section class="panel" id="settings-budget">
+         <h2>执行预算</h2>
+         <p class="muted">限制单个任务最多调用模型的步数（4–30，默认 14）、最长运行时间（10–1800 秒，默认 300 秒）与单任务 Token 上限（0–1000000，默认 0 表示不限）。到达最后一步时会提示模型直接给出结论、不再调用工具；超过步数上限会以「超过单任务最大模型步数限制」结束，超过时长上限会以「超过单任务最长运行时间」结束，超过 Token 上限会以「已达到单任务 Token 预算上限」结束（Token 按供应商返回的 usage 统计；已有轨迹、审计与归档保留）。修改对之后新建的任务生效，界面实时显示当前任务的步数、工具调用次数、用时、Token 用量与 Token 上限。</p>
+         <div class="field">
+@@ -438,7 +519,7 @@
+         <p id="cost-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
+-      <section class="panel">
++      <section class="panel" id="report-panel">
+         <h2>任务报告</h2>
+         <p class="muted">开启后，每个任务结束（完成、失败或取消）时会自动把 Markdown 报告写入导出目录（文件名 <code>zsubera-report-&lt;任务ID&gt;.md</code>，包含结论、完整轨迹与 agentd 审计表）；结论卡片下方的「导出报告（Markdown）」手动按钮仍保留，并写入同一导出目录。</p>
+         <label class="check">
+@@ -481,6 +562,18 @@
+         <p id="read-only-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
++      <section class="panel" id="privacy-panel">
++        <h2>本地数据加密</h2>
++        <p class="muted">开启后，Agent 保存在本机浏览器配置中的会话历史、任务模板、站点记忆、全局记忆、定时任务/页面盯梢、后台任务队列与未完成任务日志将使用 Windows DPAPI（当前 Windows 用户）加密后写入：文件仍为 <code>.json</code>，但内容变为加密信封，不再包含明文意图、页面标题/网址/结论或记忆文本。读取时自动识别并解密，旧的明文文件仍可正常读取；开启或关闭时会立即按新设置重写已加载的本地数据文件。备份导出与报告导出仍是你主动导出的明文文件；API Key 始终单独保存在 Windows 凭据管理器中。</p>
++        <label class="check">
++          <input id="encrypt-local-data" type="checkbox"> 加密保存本地 Agent 数据（Windows DPAPI）
++        </label>
++        <div class="row wrap">
++          <button id="encrypt-local-save" type="button" class="primary">保存加密设置</button>
++        </div>
++        <p id="encrypt-local-status" class="muted" aria-live="polite"></p>
++      </section>
++
+       <section class="panel" id="backup-panel">
+         <h2>数据备份与恢复</h2>
+         <p class="muted">导出会把本机 Agent 的任务模板、站点记忆、全局记忆与历史任务记录保存为 JSON 备份文件（写入报告导出目录；未设置时用 profile 下的 zsubera-exports；不包含 API Key、定时任务、附件或页面内容）。导入时按条目去重合并：模板最多 20 条、站点记忆最多 50 条、全局记忆最多 10 条、历史任务最多 12 条，适合换机迁移或恢复误删；导入不会覆盖或删除现有数据。</p>
+@@ -522,7 +615,7 @@
+         <p id="update-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
+-      <section class="panel">
++      <section class="panel" id="policy-panel">
+         <h2>安全策略</h2>
+         <p class="muted">默认：只读操作直接放行；同站普通写操作附预览后放行；跨站写操作与资金/身份类操作必须由你在确认卡片中批准（资金类单笔超过策略上限会被直接拒绝）。这里只能进一步收紧，不能放宽；「禁止写入的站点」优先于确认规则。</p>
+ 
+@@ -550,6 +643,7 @@
+         </div>
+         <p id="policy-status" class="muted" aria-live="polite"></p>
+       </section>
++      </div>
+     </div>
+ 
+     <div id="view-schedules" hidden>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 1c7af9fbc1eae..d10198eeeec08 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -11,61 +11,59 @@
+  * narrow browser side panel as well as a full tab. */
+ :root {
+   color-scheme: light dark;
+-  --agent-bg: #f5f4f0;
+-  --agent-fg: #1c1d20;
+-  --agent-muted: #666b73;
+-  --agent-border: #d9d7d0;
+-  --agent-card: #fff;
+-  --agent-input-bg: #f2f1ed;
+-  --agent-accent: #1a5fb4;
+-  --agent-accent-soft: rgba(26, 95, 180, 0.1);
++
++  /* Native Chrome / WebUI palette. The page links chrome://theme/colors.css,
++   * so these tokens follow the browser theme (light/dark, custom themes)
++   * instead of maintaining a separate palette that clashes with Chrome. */
++  --agent-bg: var(--color-webui-page-background, #fff);
++  --agent-fg: var(--cr-primary-text-color,
++      var(--color-primary-foreground, #202124));
++  --agent-muted: var(--cr-secondary-text-color,
++      var(--color-secondary-foreground, #5f6368));
++  --agent-border: color-mix(in srgb, var(--agent-fg) 14%, transparent);
++  --agent-border-strong: color-mix(in srgb, var(--agent-fg) 28%, transparent);
++  --agent-card: var(--cr-card-background-color, #fff);
++  --agent-input-bg: color-mix(in srgb, var(--agent-fg) 6%, transparent);
++  --agent-accent: var(--google-blue-600, #1a73e8);
++  --agent-accent-soft: color-mix(in srgb, var(--agent-accent) 12%, transparent);
+   --agent-on-accent: #fff;
+-  --agent-error: #b3261e;
+-  --agent-success: #1f8a4c;
+-  --agent-shadow: 0 1px 2px rgba(20, 22, 26, 0.05);
+-  --agent-shadow-lg: 0 6px 20px rgba(20, 22, 26, 0.07);
++  --agent-error: #d93025;
++  --agent-success: #188038;
++  --agent-shadow: var(--cr-card-shadow,
++      0 1px 2px rgba(60, 64, 67, 0.18), 0 1px 3px rgba(60, 64, 67, 0.1));
++  --agent-shadow-lg: var(--agent-shadow);
++  --agent-radius-card: var(--cr-card-border-radius, 8px);
++  --agent-radius-control: 4px;
++  --agent-radius-button: 20px;
+ }
+ 
+ @media (prefers-color-scheme: dark) {
+   :root {
+-    --agent-bg: #16181c;
+-    --agent-fg: #e8eaed;
+-    --agent-muted: #9aa0a8;
+-    --agent-border: #333842;
+-    --agent-card: #1f2329;
+-    --agent-input-bg: #272c34;
++    --agent-card: #22242a;
+     --agent-accent: #8ab4f8;
+-    --agent-accent-soft: rgba(138, 180, 248, 0.14);
+-    --agent-on-accent: #0f1319;
++    --agent-on-accent: #202124;
+     --agent-error: #f28b82;
+-    --agent-success: #6dd58c;
+-    --agent-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+-    --agent-shadow-lg: 0 6px 20px rgba(0, 0, 0, 0.3);
++    --agent-success: #81c995;
+   }
+ }
+ 
+ body {
+   margin: 0;
+-  font-family: system-ui, 'Segoe UI', 'Microsoft YaHei', sans-serif;
++  font-family: 'Segoe UI', Arial, 'Microsoft YaHei', sans-serif;
+   font-size: 13px;
+-  line-height: 1.45;
++  line-height: 1.5;
+   background: var(--agent-bg);
+   color: var(--agent-fg);
+   -webkit-font-smoothing: antialiased;
+ }
+ 
+-* {
+-  scrollbar-width: thin;
+-  scrollbar-color: var(--agent-border) transparent;
+-}
+-
+ #app {
+-  max-width: 900px;
+-  margin: 0 auto;
+-  padding: 0 14px 22px;
++  max-width: none;
++  margin: 0;
++  padding: 0;
+   display: flex;
+   flex-direction: column;
+-  gap: 10px;
++  gap: 0;
+ }
+ 
+ [hidden] {
+@@ -73,78 +71,74 @@ body {
+ }
+ 
+ #view-task,
+-#view-settings,
+ #view-schedules {
++  box-sizing: border-box;
+   display: flex;
+   flex-direction: column;
+-  gap: 10px;
++  width: 100%;
++  max-width: 880px;
++  margin: 0 auto;
++  padding: 12px 24px 40px;
++  gap: 12px;
+ }
+ 
+-/* ---- Sticky app bar ------------------------------------------------------ */
++/* ---- Native toolbar ------------------------------------------------------ */
+ 
+ header {
+   position: sticky;
+   top: 0;
+   z-index: 20;
++  box-sizing: border-box;
+   display: flex;
+   align-items: center;
+-  gap: 8px;
+-  margin: 0 -14px;
+-  padding: 10px 14px;
+-  background: color-mix(in srgb, var(--agent-bg) 92%, transparent);
+-  backdrop-filter: blur(10px);
++  height: 56px;
++  margin: 0;
++  padding: 0 12px;
++  gap: 0;
++  background: var(--agent-bg);
+   border-bottom: 1px solid var(--agent-border);
+ }
+ 
+ h1 {
+   display: inline-flex;
+   align-items: center;
+-  gap: 8px;
+-  flex: 1 1 auto;
++  flex: 0 1 auto;
+   min-width: 0;
+   margin: 0;
+-  font-size: 15px;
+-  font-weight: 700;
+-  letter-spacing: -0.01em;
++  font-size: 22px;
++  font-weight: 500;
++  letter-spacing: 0;
++  color: var(--agent-fg);
+   white-space: nowrap;
+ }
+ 
+ h1::before {
+-  content: 'Z';
+-  display: inline-flex;
+-  align-items: center;
+-  justify-content: center;
+-  flex: none;
+-  width: 24px;
+-  height: 24px;
+-  border-radius: 8px;
+-  background: var(--agent-accent);
+-  color: var(--agent-on-accent);
+-  font-size: 13px;
+-  font-weight: 800;
++  display: none;
+ }
+ 
+ h2 {
+   margin: 0 0 6px;
+-  font-size: 13px;
+-  font-weight: 650;
++  font-size: 15px;
++  font-weight: 500;
++  line-height: 22px;
+   color: var(--agent-fg);
+ }
+ 
+ .tabs {
+-  display: inline-flex;
+-  gap: 2px;
++  display: flex;
++  align-self: stretch;
++  align-items: stretch;
+   flex: none;
+-  padding: 2px;
+-  border: 1px solid var(--agent-border);
+-  border-radius: 10px;
+-  background: var(--agent-input-bg);
++  gap: 0;
++  margin-left: 0;
++  padding: 0;
++  border: none;
++  border-radius: 0;
++  background: transparent;
+ }
+ 
+ .tab {
+   border: none;
+-  border-radius: 7px;
+-  padding: 3px 12px;
+   background: transparent;
+   color: var(--agent-muted);
+   font-weight: 500;
+@@ -156,106 +150,192 @@ h2 {
+ }
+ 
+ .tab.active {
+-  background: var(--agent-card);
++  background: transparent;
+   color: var(--agent-fg);
+-  font-weight: 650;
+-  box-shadow: var(--agent-shadow);
++  box-shadow: none;
++}
++
++.tabs .tab {
++  position: relative;
++  height: 56px;
++  padding: 0 12px;
++  border-radius: 0;
++  font-size: 14px;
++  font-weight: 500;
++  line-height: 1.4;
++}
++
++.tabs .tab.active {
++  color: var(--agent-accent);
++  font-weight: 500;
++}
++
++.tabs .tab.active::after {
++  content: '';
++  position: absolute;
++  left: 12px;
++  right: 12px;
++  bottom: 0;
++  height: 3px;
++  border-radius: 3px 3px 0 0;
++  background: var(--agent-accent);
+ }
+ 
+ #open-panel {
+   flex: none;
+-  border-color: transparent;
++  margin-left: auto;
++  min-height: 36px;
++  padding: 6px 14px;
++  border: none;
++  border-radius: var(--agent-radius-button);
+   background: transparent;
+-  color: var(--agent-muted);
+-  font-size: 12px;
+-  padding: 4px 8px;
++  color: var(--agent-accent);
++  font-size: 13px;
++  font-weight: 500;
+ }
+ 
+ #open-panel:hover:not(:disabled) {
+-  border-color: transparent;
+-  background: var(--agent-input-bg);
++  border: none;
++  background: var(--agent-accent-soft);
++  color: var(--agent-accent);
++}
++
++.settings-search-wrap {
++  position: relative;
++  display: flex;
++  align-items: center;
++  flex: 0 1 260px;
++  width: 260px;
++  min-width: 0;
++  margin-left: auto;
++}
++
++.settings-search-wrap:not([hidden]) + #open-panel {
++  margin-left: 12px;
++}
++
++.settings-search-icon {
++  position: absolute;
++  left: 12px;
++  width: 18px;
++  height: 18px;
++  fill: none;
++  stroke: var(--agent-muted);
++  stroke-width: 1.8;
++  stroke-linecap: round;
++  pointer-events: none;
++}
++
++#settings-search.settings-search-input {
++  box-sizing: border-box;
++  width: 100%;
++  height: 36px;
++  min-height: 0;
++  margin: 0;
++  padding: 0 12px 0 38px;
++  border: 1px solid transparent;
++  border-radius: 20px;
++  background: var(--agent-card);
+   color: var(--agent-fg);
++  font-size: 13px;
++  line-height: 1.4;
++}
++
++#settings-search.settings-search-input:focus {
++  border-color: var(--agent-accent);
++  box-shadow: none;
+ }
+ 
+-/* ---- Controls ------------------------------------------------------------ */
++/* ---- Native controls ----------------------------------------------------- */
+ 
+ button {
+   display: inline-flex;
+   align-items: center;
+   justify-content: center;
+   gap: 6px;
+-  padding: 6px 12px;
+-  border-radius: 8px;
+-  border: 1px solid var(--agent-border);
+-  background: var(--agent-card);
+-  color: var(--agent-fg);
++  min-height: 32px;
++  padding: 6px 10px;
++  border-radius: 4px;
++  border: none;
++  background: transparent;
++  color: var(--agent-accent);
+   font: inherit;
+-  font-size: 12.5px;
++  font-size: 13px;
+   font-weight: 500;
+   line-height: 1.4;
+   white-space: nowrap;
+   cursor: pointer;
+-  transition: background-color 0.15s ease, border-color 0.15s ease, filter 0.15s ease;
+ }
+ 
+ button:hover:not(:disabled) {
+   background: var(--agent-input-bg);
+-  border-color: color-mix(in srgb, var(--agent-border) 55%, var(--agent-fg));
+ }
+ 
+ button:focus-visible,
+ input:focus-visible,
+ select:focus-visible,
+ textarea:focus-visible,
+-summary:focus-visible {
+-  outline: 2px solid color-mix(in srgb, var(--agent-accent) 55%, transparent);
+-  outline-offset: 1px;
++summary:focus-visible,
++a:focus-visible {
++  outline: 2px solid var(--agent-accent);
++  outline-offset: 2px;
+ }
+ 
+ button:disabled {
+-  opacity: 0.45;
++  opacity: 0.38;
+   cursor: default;
+ }
+ 
+ button.primary {
+-  border-color: var(--agent-accent);
++  min-height: 34px;
++  padding: 7px 18px;
++  border: none;
++  border-radius: 18px;
+   background: var(--agent-accent);
+   color: var(--agent-on-accent);
+-  font-weight: 650;
++  font-weight: 500;
+ }
+ 
+ button.primary:hover:not(:disabled) {
+-  border-color: var(--agent-accent);
+   background: var(--agent-accent);
+-  filter: brightness(1.07);
+ }
+ 
+ button.danger {
+   color: var(--agent-error);
+-  border-color: color-mix(in srgb, var(--agent-error) 45%, var(--agent-border));
++  border-color: transparent;
+ }
+ 
+ button.danger:hover:not(:disabled) {
+-  border-color: var(--agent-error);
+-  background: color-mix(in srgb, var(--agent-error) 10%, var(--agent-card));
++  border-color: transparent;
++  background: color-mix(in srgb, var(--agent-error) 10%, transparent);
+ }
+ 
+ label {
+   color: var(--agent-fg);
+-  font-size: 12px;
++  font-size: 13px;
++}
++
++input[type='checkbox'],
++input[type='radio'] {
++  width: 16px;
++  height: 16px;
++  margin: 0;
++  accent-color: var(--agent-accent);
+ }
+ 
+ textarea,
+ input:not([type='checkbox']):not([type='radio']),
+ select {
+   box-sizing: border-box;
+-  padding: 7px 10px;
+-  border-radius: 8px;
+-  border: 1px solid var(--agent-border);
+-  background: var(--agent-input-bg);
++  min-height: 40px;
++  padding: 9px 12px;
++  border-radius: var(--agent-radius-control);
++  border: 1px solid var(--agent-border-strong);
++  background: transparent;
+   color: var(--agent-fg);
+   font: inherit;
+-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
++  font-size: 13px;
++  line-height: 1.45;
+ }
+ 
+ textarea:focus,
+@@ -263,7 +343,7 @@ input:not([type='checkbox']):not([type='radio']):focus,
+ select:focus {
+   outline: none;
+   border-color: var(--agent-accent);
+-  box-shadow: 0 0 0 2px var(--agent-accent-soft);
++  box-shadow: inset 0 0 0 1px var(--agent-accent);
+ }
+ 
+ textarea {
+@@ -274,7 +354,7 @@ textarea {
+ textarea::placeholder,
+ input::placeholder {
+   color: var(--agent-muted);
+-  opacity: 0.85;
++  opacity: 0.75;
+ }
+ 
+ .row {
+@@ -292,10 +372,10 @@ input::placeholder {
+ .panel {
+   display: flex;
+   flex-direction: column;
+-  gap: 10px;
+-  padding: 14px;
+-  border: 1px solid var(--agent-border);
+-  border-radius: 12px;
++  gap: 16px;
++  padding: 20px 24px;
++  border: none;
++  border-radius: var(--agent-radius-card);
+   background: var(--agent-card);
+   color: var(--agent-fg);
+   box-shadow: var(--agent-shadow);
+@@ -303,34 +383,47 @@ input::placeholder {
+ 
+ .panel h2 {
+   margin: 0;
+-  font-size: 13.5px;
++  font-size: 16px;
++  font-weight: 500;
++  line-height: 24px;
+ }
+ 
+ .panel p {
+   margin: 0;
++  font-size: 12px;
++  line-height: 18px;
++  color: var(--agent-muted);
++}
++
++.panel p code {
++  color: var(--agent-fg);
+ }
+ 
+ .field {
+   display: flex;
+   flex-direction: column;
+-  gap: 5px;
++  gap: 8px;
+ }
+ 
+ .field > label {
++  font-size: 13px;
+   font-weight: 500;
++  line-height: 20px;
+ }
+ 
+ .field .muted {
+-  font-size: 11.5px;
++  font-size: 12px;
++  line-height: 20px;
+ }
+ 
+ .hint {
+-  line-height: 1.55;
++  line-height: 18px;
+ }
+ 
+ .muted {
+   color: var(--agent-muted);
+   font-size: 12px;
++  line-height: 18px;
+ }
+ 
+ #settings-status:not(:empty),
+@@ -362,10 +455,10 @@ input::placeholder {
+   justify-content: space-between;
+   flex-wrap: wrap;
+   gap: 8px;
+-  padding: 8px 10px;
+-  border: 1px solid color-mix(in srgb, var(--agent-accent) 45%, var(--agent-border));
+-  border-radius: 10px;
+-  background: var(--agent-accent-soft);
++  padding: 10px 12px;
++  border: none;
++  border-radius: var(--agent-radius-card);
++  background: color-mix(in srgb, var(--agent-accent) 8%, var(--agent-card));
+   font-size: 12px;
+   line-height: 1.5;
+ }
+@@ -383,11 +476,11 @@ input::placeholder {
+   display: flex;
+   flex-direction: column;
+   gap: 6px;
+-  padding: 8px;
+-  border: 1px solid var(--agent-border);
+-  border-radius: 12px;
+-  background: var(--agent-card);
+-  box-shadow: var(--agent-shadow);
++  padding: 0;
++  border: none;
++  border-radius: 0;
++  background: transparent;
++  box-shadow: none;
+   overflow: hidden;
+ }
+ 
+@@ -422,7 +515,7 @@ input::placeholder {
+ }
+ 
+ #session-strip:not(.expanded) .session-chip {
+-  max-width: 116px;
++  flex: none;
+ }
+ 
+ #session-strip.expanded .session-chip {
+@@ -468,10 +561,10 @@ input::placeholder {
+   flex: none;
+   gap: 6px;
+   max-width: 190px;
+-  padding: 3px 10px 3px 8px;
+-  border-radius: 999px;
++  padding: 3px 8px;
++  border-radius: 4px;
+   border: 1px solid var(--agent-border);
+-  background: var(--agent-input-bg);
++  background: transparent;
+   color: var(--agent-fg);
+   font: inherit;
+   font-size: 11.5px;
+@@ -581,39 +674,38 @@ input::placeholder {
+ .composer {
+   display: flex;
+   flex-direction: column;
+-  gap: 8px;
+-  padding: 12px;
+-  border: 1px solid var(--agent-border);
+-  border-radius: 14px;
++  gap: 12px;
++  padding: 16px 20px;
++  border: none;
++  border-radius: var(--agent-radius-card);
+   background: var(--agent-card);
+-  box-shadow: var(--agent-shadow-lg);
++  box-shadow: var(--agent-shadow);
+ }
+ 
+ .composer-head {
+   display: flex;
+-  align-items: baseline;
+-  justify-content: space-between;
+-  flex-wrap: wrap;
+-  gap: 8px;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 2px;
+ }
+ 
+ .composer-head label {
+-  font-size: 12px;
+-  font-weight: 650;
++  font-size: 14px;
++  font-weight: 500;
+   color: var(--agent-fg);
+ }
+ 
+ .composer-sub {
+-  font-size: 11px;
++  font-size: 12px;
+   color: var(--agent-muted);
+ }
+ 
+ #intent {
+-  min-height: 84px;
++  min-height: 96px;
+   padding: 10px 12px;
+-  font-size: 13.5px;
+-  line-height: 1.55;
+-  border-radius: 10px;
++  font-size: 13px;
++  line-height: 1.5;
++  border-radius: var(--agent-radius-control);
+ }
+ 
+ .composer-actions {
+@@ -634,50 +726,48 @@ input::placeholder {
+ #status {
+   display: inline-flex;
+   align-items: center;
+-  gap: 6px;
+   max-width: 100%;
+-  padding: 3px 10px;
+-  border-radius: 999px;
+-  border: 1px solid var(--agent-border);
+-  background: var(--agent-input-bg);
++  padding: 2px 4px;
++  border: none;
++  border-radius: 0;
++  background: transparent;
+   color: var(--agent-muted);
+-  font-size: 11.5px;
++  font-size: 12px;
+   white-space: nowrap;
+   overflow: hidden;
+   text-overflow: ellipsis;
+ }
+ 
+-#status::before {
+-  content: '';
+-  flex: none;
+-  width: 6px;
+-  height: 6px;
+-  border-radius: 50%;
+-  background: currentColor;
+-  opacity: 0.7;
+-}
+-
+ .composer-options {
+   display: flex;
+-  align-items: center;
+-  flex-wrap: wrap;
+-  gap: 6px;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 0;
++}
++
++.composer-options > button {
++  padding-left: 0;
++  padding-right: 0;
+ }
+ 
+ .check {
+   display: inline-flex;
+   align-items: center;
+-  gap: 6px;
++  gap: 8px;
++  padding: 4px 0;
++  font-size: 13px;
++  line-height: 20px;
++  cursor: pointer;
+ }
+ 
+ .option-chip {
+-  padding: 3px 9px;
+-  border-radius: 999px;
++  padding: 4px 8px;
++  border-radius: 4px;
+   border: 1px solid var(--agent-border);
+-  background: var(--agent-input-bg);
+-  font-size: 11.5px;
+-  line-height: 1.5;
+-  color: var(--agent-muted);
++  background: transparent;
++  font-size: 12px;
++  line-height: 18px;
++  color: var(--agent-fg);
+   cursor: pointer;
+ }
+ 
+@@ -692,18 +782,19 @@ input::placeholder {
+ }
+ 
+ .option-button {
+-  padding: 3px 9px;
+-  border-radius: 999px;
+-  background: var(--agent-input-bg);
+-  font-size: 11.5px;
+-  line-height: 1.5;
++  min-height: 32px;
++  padding: 5px 12px;
++  border-radius: 8px;
++  background: transparent;
++  font-size: 12px;
+   font-weight: 500;
+-  color: var(--agent-muted);
++  line-height: 18px;
++  color: var(--agent-accent);
+ }
+ 
+ .option-button:hover:not(:disabled) {
+-  border-color: color-mix(in srgb, var(--agent-accent) 55%, var(--agent-border));
+-  background: var(--agent-accent-soft);
++  border-color: var(--agent-border);
++  background: var(--agent-input-bg);
+   color: var(--agent-accent);
+ }
+ 
+@@ -716,7 +807,7 @@ input::placeholder {
+   padding: 8px 10px;
+   border: 1px solid color-mix(in srgb, var(--agent-accent) 40%, var(--agent-border));
+   border-left: 3px solid var(--agent-accent);
+-  border-radius: 10px;
++  border-radius: var(--agent-radius-card);
+   background: color-mix(in srgb, var(--agent-accent) 6%, var(--agent-card));
+ }
+ 
+@@ -1059,7 +1150,6 @@ input::placeholder {
+   width: 0;
+   border-radius: inherit;
+   background: var(--agent-accent);
+-  transition: width 0.25s ease;
+ }
+ 
+ .plan-progress-fill.complete {
+@@ -1093,7 +1183,7 @@ input::placeholder {
+ .disclosure {
+   padding: 6px 10px;
+   border: 1px solid var(--agent-border);
+-  border-radius: 12px;
++  border-radius: var(--agent-radius-card);
+   background: var(--agent-card);
+   box-shadow: var(--agent-shadow);
+ }
+@@ -1121,7 +1211,6 @@ input::placeholder {
+   width: 10px;
+   font-size: 11px;
+   color: var(--agent-muted);
+-  transition: transform 0.15s ease;
+ }
+ 
+ .disclosure[open] > summary::before {
+@@ -1396,8 +1485,7 @@ input::placeholder {
+   align-items: center;
+   justify-content: center;
+   padding: 16px;
+-  background: rgba(12, 14, 18, 0.55);
+-  backdrop-filter: blur(3px);
++  background: rgba(0, 0, 0, 0.42);
+ }
+ 
+ .onboarding-card {
+@@ -1412,7 +1500,7 @@ input::placeholder {
+   border: 1px solid var(--agent-border);
+   background: var(--agent-card);
+   color: var(--agent-fg);
+-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
++  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+ }
+ 
+ .onboarding-card h2 {
+@@ -1449,11 +1537,11 @@ input::placeholder {
+ 
+ .ob-dot {
+   padding: 3px 11px;
+-  border-radius: 999px;
++  border-radius: 8px;
+   background: var(--agent-input-bg);
+   color: var(--agent-muted);
+   font-size: 11.5px;
+-  font-weight: 600;
++  font-weight: 500;
+ }
+ 
+ .ob-dot.active {
+@@ -1591,8 +1679,8 @@ code {
+ .sched-card,
+ .sched-alert {
+   border: 1px solid var(--agent-border);
+-  border-radius: 10px;
+-  background: var(--agent-input-bg);
++  border-radius: var(--agent-radius-card);
++  background: var(--agent-card);
+   padding: 9px 11px;
+   display: flex;
+   flex-direction: column;
+@@ -1712,8 +1800,8 @@ code {
+ 
+ .template-row {
+   display: flex;
+-  align-items: center;
+-  flex-wrap: wrap;
++  flex-direction: column;
++  align-items: stretch;
+   gap: 6px;
+   font-size: 12px;
+ }
+@@ -1726,12 +1814,29 @@ code {
+   min-width: 0;
+ }
+ 
++.template-row > input,
++.template-row > textarea {
++  box-sizing: border-box;
++  width: 100%;
++}
++
++.template-row > button {
++  align-self: flex-start;
++}
++
++.template-row > .muted:first-child {
++  color: var(--agent-fg);
++  font-size: 13px;
++  font-weight: 500;
++  line-height: 20px;
++}
++
+ .template-item {
+   display: inline-flex;
+   align-items: center;
+   border: 1px solid var(--agent-border);
+-  border-radius: 999px;
+-  background: var(--agent-input-bg);
++  border-radius: 4px;
++  background: transparent;
+   overflow: hidden;
+   max-width: 240px;
+ }
+@@ -1804,3 +1909,282 @@ code {
+   line-height: 1.6;
+   cursor: default;
+ }
++
++
++
++/* ---- Native Chrome alignment (Unreleased, 0.26.1) ------------------------ */
++/* Settings follows chrome://settings: a 240px left menu with pill selection
++ * and a centered 680px content column of flat cards. In the narrow floating
++ * panel the menu becomes a sticky horizontal chip strip. */
++
++#settings-nav {
++  min-width: 0;
++}
++
++.settings-nav {
++  position: sticky;
++  top: 56px;
++  align-self: start;
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  max-height: calc(100vh - 56px);
++  padding: 8px 0;
++  overflow-y: auto;
++}
++
++.settings-nav-item {
++  box-sizing: border-box;
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  min-height: 40px;
++  padding: 8px 16px 8px 24px;
++  border-radius: 0 20px 20px 0;
++  color: var(--agent-fg);
++  font-size: 14px;
++  font-weight: 500;
++  line-height: 20px;
++  text-decoration: none;
++  white-space: nowrap;
++  cursor: pointer;
++}
++
++.settings-nav-icon {
++  flex: none;
++  width: 20px;
++  height: 20px;
++  fill: none;
++  stroke: var(--agent-muted);
++  stroke-width: 1.8;
++  stroke-linecap: round;
++  stroke-linejoin: round;
++}
++
++.settings-nav-item.active .settings-nav-icon {
++  stroke: currentColor;
++}
++
++.settings-nav-item:hover {
++  background: var(--agent-input-bg);
++}
++
++.settings-nav-item.active {
++  background: var(--color-settings-nav-menu-item-background,
++      var(--agent-accent-soft));
++  color: var(--color-settings-nav-menu-item-foreground-selected,
++      var(--agent-accent));
++}
++
++.settings-nav-link {
++  margin-top: 8px;
++  color: var(--agent-muted);
++  font-weight: 400;
++}
++
++#view-settings:not([hidden]) {
++  box-sizing: border-box;
++  display: grid;
++  grid-template-columns: 266px 680px;
++  justify-content: start;
++  align-items: start;
++  column-gap: 92px;
++  width: 100%;
++  max-width: none;
++  margin: 0;
++  padding: 0 24px 40px 0;
++}
++
++.settings-content {
++  display: flex;
++  flex-direction: column;
++  gap: 16px;
++  min-width: 0;
++  padding-top: 24px;
++}
++
++#view-settings input:not([type='checkbox']):not([type='radio']):not([type='file']),
++#view-settings select,
++#view-settings textarea {
++  box-sizing: border-box;
++  width: 100%;
++}
++
++#view-settings code {
++  overflow-wrap: anywhere;
++  word-break: break-word;
++}
++
++.banner-actions button {
++  min-height: 32px;
++  padding: 5px 12px;
++}
++
++#confirm-card,
++#takeover-card,
++#plan-card,
++#active-plan-card,
++#conclusion-card,
++#downloads-card,
++#background-card,
++.sched-card,
++.sched-alert {
++  border: none;
++  border-radius: var(--agent-radius-card);
++  background: var(--agent-card);
++  box-shadow: var(--agent-shadow);
++}
++
++@media (max-width: 1179px) and (min-width: 901px) {
++  #view-settings:not([hidden]) {
++    grid-template-columns: 220px minmax(0, 680px);
++    column-gap: 32px;
++  }
++}
++
++@media (max-width: 900px) {
++  .settings-search-wrap {
++    display: none !important;
++  }
++
++  #view-settings:not([hidden]) {
++    grid-template-columns: minmax(0, 1fr);
++    row-gap: 12px;
++    padding: 8px 12px 24px;
++  }
++
++  .settings-content {
++    padding-top: 0;
++  }
++
++  .settings-nav {
++    top: 56px;
++    z-index: 15;
++    flex-direction: row;
++    gap: 6px;
++    max-height: none;
++    padding: 8px 2px;
++    overflow-x: auto;
++    overflow-y: hidden;
++    background: var(--agent-bg);
++    border-bottom: 1px solid var(--agent-border);
++  }
++
++  .settings-nav-item {
++    flex: none;
++    min-height: 32px;
++    gap: 6px;
++    padding: 5px 12px;
++    border-radius: 16px;
++    font-size: 13px;
++  }
++
++  .settings-nav-icon {
++    width: 16px;
++    height: 16px;
++  }
++
++  .settings-nav-link {
++    margin-top: 0;
++  }
++}
++
++@media (max-width: 640px) {
++  header {
++    height: 40px;
++    padding: 0 8px;
++  }
++
++  h1 {
++    font-size: 14px;
++    font-weight: 500;
++  }
++
++  .tabs {
++    margin-left: 0;
++  }
++
++  .tabs .tab {
++    height: 40px;
++    padding: 0 8px;
++    font-size: 13px;
++  }
++
++  .tabs .tab.active::after {
++    left: 8px;
++    right: 8px;
++    height: 2px;
++  }
++
++  .settings-search-wrap {
++    display: none !important;
++  }
++
++  #open-panel {
++    display: none !important;
++  }
++
++  #view-task,
++  #view-schedules {
++    padding: 8px 10px 24px;
++    gap: 10px;
++  }
++
++  .settings-nav {
++    top: 40px;
++    gap: 4px;
++    padding: 6px 2px;
++  }
++
++  .settings-nav-item {
++    min-height: 30px;
++    padding: 4px 10px;
++    font-size: 12.5px;
++  }
++
++  .settings-nav-icon {
++    width: 15px;
++    height: 15px;
++  }
++
++  #view-settings:not([hidden]) {
++    padding: 2px 8px 20px;
++    row-gap: 8px;
++  }
++
++  .settings-content {
++    gap: 8px;
++  }
++
++  button {
++    min-height: 32px;
++    padding: 5px 12px;
++    font-size: 12.5px;
++  }
++
++  .composer {
++    padding: 12px 14px;
++    border-radius: var(--agent-radius-card);
++  }
++
++  #intent {
++    min-height: 72px;
++    font-size: 13px;
++  }
++
++  .panel {
++    padding: 14px 16px;
++    gap: 12px;
++    border-radius: var(--agent-radius-card);
++  }
++
++  .panel h2 {
++    font-size: 15px;
++    line-height: 22px;
++  }
++
++  .onboarding-card {
++    padding: 16px;
++    border-radius: 12px;
++  }
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 6c8b440fb2753..cc4f731b99713 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -245,6 +245,8 @@ interface AgentSettings {
+   base_url_from_env: boolean;
+   model_from_env: boolean;
+   fallback_model?: string;
++  fallback_base_url?: string;
++  has_saved_fallback_key?: boolean;
+   has_saved_key: boolean;
+   api_key_from_env: boolean;
+   has_api_key: boolean;
+@@ -265,6 +267,7 @@ interface AgentSettings {
+   report_effective_dir?: string;
+   disable_extensions?: boolean;
+   read_only?: boolean;
++  encrypt_local_data?: boolean;
+ }
+ 
+ interface SettingsSavedResult {
+@@ -571,6 +574,12 @@ function main() {
+   const modelEl = getRequiredElement<HTMLInputElement>('llm-model');
+   const fallbackModelEl =
+       getRequiredElement<HTMLInputElement>('llm-fallback-model');
++  const fallbackBaseUrlEl =
++      getRequiredElement<HTMLInputElement>('llm-fallback-base-url');
++  const fallbackApiKeyEl =
++      getRequiredElement<HTMLInputElement>('llm-fallback-api-key');
++  const fallbackApiKeySourceEl =
++      getRequiredElement<HTMLSpanElement>('llm-fallback-api-key-source');
+   const apiKeyEl = getRequiredElement<HTMLInputElement>('llm-api-key');
+   const baseUrlSourceEl =
+       getRequiredElement<HTMLSpanElement>('llm-base-url-source');
+@@ -580,6 +589,8 @@ function main() {
+   const saveSettingsEl = getRequiredElement<HTMLButtonElement>('settings-save');
+   const testLlmEl = getRequiredElement<HTMLButtonElement>('settings-test');
+   const clearKeyEl = getRequiredElement<HTMLButtonElement>('settings-clear-key');
++  const clearFallbackKeyEl =
++      getRequiredElement<HTMLButtonElement>('settings-clear-fallback-key');
+   const settingsStatusEl =
+       getRequiredElement<HTMLParagraphElement>('settings-status');
+   const policyStrictEl = getRequiredElement<HTMLInputElement>('policy-strict');
+@@ -633,6 +644,12 @@ function main() {
+       getRequiredElement<HTMLButtonElement>('read-only-save');
+   const readOnlyStatusEl =
+       getRequiredElement<HTMLParagraphElement>('read-only-status');
++  const encryptLocalEl =
++      getRequiredElement<HTMLInputElement>('encrypt-local-data');
++  const encryptLocalSaveEl =
++      getRequiredElement<HTMLButtonElement>('encrypt-local-save');
++  const encryptLocalStatusEl =
++      getRequiredElement<HTMLParagraphElement>('encrypt-local-status');
+   const backupExportEl =
+       getRequiredElement<HTMLButtonElement>('backup-export');
+   const backupImportFileEl =
+@@ -666,6 +683,7 @@ function main() {
+   let countdownDeadline = 0;
+   let settingsBusy = false;
+   let hasSavedKey = false;
++  let hasSavedFallbackKey = false;
+   // Onboarding wizard state.
+   let onboardingDone = true;
+   let onboardingAutoPrompted = false;
+@@ -2178,7 +2196,7 @@ let bgQueueClearedNotice = false;
+     if (templates.length === 0) {
+       const empty = document.createElement('span');
+       empty.className = 'muted';
+-      empty.textContent = '暂无模板（输入意图后点右侧「保存当前意图为模板」）';
++      empty.textContent = '暂无模板（输入意图后点下方「保存当前意图为模板」）';
+       templateListEl.appendChild(empty);
+       return;
+     }
+@@ -2998,6 +3016,124 @@ let bgQueueClearedNotice = false;
+ 
+   // ---- Settings view ------------------------------------------------------
+ 
++  const settingsSearchWrapEl =
++      getRequiredElement<HTMLElement>('settings-search-wrap');
++  const settingsSearchEl =
++      getRequiredElement<HTMLInputElement>('settings-search');
++  const settingsEmptyEl =
++      getRequiredElement<HTMLElement>('settings-search-empty');
++  const settingsNavItems = Array.from(
++      document.querySelectorAll<HTMLAnchorElement>(
++          '.settings-nav-item[data-section]'));
++
++  function applySettingsSearch() {
++    const query = settingsSearchEl.value.trim().toLowerCase();
++    let anyVisible = false;
++    let firstVisibleId = '';
++    for (const item of settingsNavItems) {
++      const id = item.dataset['section'] || '';
++      const section = document.getElementById(id);
++      const text = ((item.textContent || '') + ' ' +
++                    (section ? (section.textContent || '') : '')).toLowerCase();
++      const match = !query || text.includes(query);
++      item.hidden = !match;
++      if (section) {
++        section.hidden = !match;
++      }
++      if (match) {
++        anyVisible = true;
++        if (!firstVisibleId) {
++          firstVisibleId = id;
++        }
++      }
++    }
++    settingsEmptyEl.hidden = !query || anyVisible;
++    if (query && firstVisibleId) {
++      setActiveSettingsNav(firstVisibleId);
++      const firstSection = document.getElementById(firstVisibleId);
++      if (firstSection) {
++        firstSection.scrollIntoView({block: 'nearest'});
++      }
++    }
++    requestAnimationFrame(() => updateSettingsNavFromScroll());
++  }
++
++  settingsSearchEl.addEventListener('input', () => applySettingsSearch());
++  settingsSearchEl.addEventListener('keydown', (ev) => {
++    if (ev.key === 'Escape') {
++      settingsSearchEl.value = '';
++      applySettingsSearch();
++      ev.preventDefault();
++    }
++  });
++
++  function setActiveSettingsNav(sectionId: string) {
++    for (const item of settingsNavItems) {
++      const active = item.dataset['section'] === sectionId;
++      item.classList.toggle('active', active);
++      if (active) {
++        item.setAttribute('aria-current', 'true');
++      } else {
++        item.removeAttribute('aria-current');
++      }
++    }
++  }
++
++  function updateSettingsNavFromScroll() {
++    if (viewSettings.hidden || !settingsNavItems.length) {
++      return;
++    }
++    const visibleItems = settingsNavItems.filter((item) => !item.hidden);
++    if (!visibleItems.length) {
++      return;
++    }
++    const firstItem = visibleItems[0];
++    let activeId = firstItem ? (firstItem.dataset['section'] || '') : '';
++    const atBottom = window.innerHeight + window.scrollY >=
++        document.documentElement.scrollHeight - 4;
++    if (atBottom) {
++      const lastItem = visibleItems[visibleItems.length - 1];
++      if (lastItem) {
++        activeId = lastItem.dataset['section'] || activeId;
++      }
++    } else {
++      for (const item of visibleItems) {
++        const id = item.dataset['section'] || '';
++        const section = document.getElementById(id);
++        if (section && !section.hidden &&
++            section.getBoundingClientRect().top <= 120) {
++          activeId = id;
++        }
++      }
++    }
++    setActiveSettingsNav(activeId);
++  }
++
++  for (const item of settingsNavItems) {
++    item.addEventListener('click', (ev) => {
++      ev.preventDefault();
++      const sectionId = item.dataset['section'] || '';
++      const section = document.getElementById(sectionId);
++      if (!section) {
++        return;
++      }
++      section.scrollIntoView({behavior: 'smooth', block: 'start'});
++      setActiveSettingsNav(sectionId);
++    });
++  }
++
++  let settingsNavScrollQueued = false;
++  window.addEventListener('scroll', () => {
++    if (viewSettings.hidden || settingsNavScrollQueued) {
++      return;
++    }
++    settingsNavScrollQueued = true;
++    requestAnimationFrame(() => {
++      settingsNavScrollQueued = false;
++      updateSettingsNavFromScroll();
++    });
++  }, {passive: true});
++
+   function showTab(which: string) {
+     const showSettings = which === 'settings';
+     const showSchedules = which === 'schedules';
+@@ -3011,8 +3147,17 @@ let bgQueueClearedNotice = false;
+     tabTask.setAttribute('aria-selected', String(showTask));
+     tabSettings.setAttribute('aria-selected', String(showSettings));
+     tabSchedules.setAttribute('aria-selected', String(showSchedules));
++    settingsSearchWrapEl.hidden = !showSettings;
++    if (!showSettings && settingsSearchEl.value !== '') {
++      settingsSearchEl.value = '';
++      applySettingsSearch();
++    }
+     if (showSettings) {
+       chrome.send('getSettings');
++      applySettingsSearch();
++      const firstItem = settingsNavItems.find((item) => !item.hidden);
++      setActiveSettingsNav(firstItem ? (firstItem.dataset['section'] || '') : '');
++      requestAnimationFrame(() => updateSettingsNavFromScroll());
+     }
+     if (showSchedules) {
+       chrome.send('getState');
+@@ -3029,11 +3174,13 @@ let bgQueueClearedNotice = false;
+     saveSettingsEl.disabled = busy;
+     testLlmEl.disabled = busy;
+     clearKeyEl.disabled = busy || !hasSavedKey;
++    clearFallbackKeyEl.disabled = busy || !hasSavedFallbackKey;
+     policySaveEl.disabled = busy;
+     budgetSaveEl.disabled = busy;
+     autoExportSaveEl.disabled = busy;
+     extSaveEl.disabled = busy;
+     readOnlySaveEl.disabled = busy;
++    encryptLocalSaveEl.disabled = busy;
+     notifySaveEl.disabled = busy;
+     costSaveEl.disabled = busy;
+   }
+@@ -3117,6 +3264,20 @@ let bgQueueClearedNotice = false;
+     if (document.activeElement !== fallbackModelEl) {
+       fallbackModelEl.value = settings.fallback_model || '';
+     }
++    if (document.activeElement !== fallbackBaseUrlEl) {
++      fallbackBaseUrlEl.value = settings.fallback_base_url || '';
++    }
++    fallbackApiKeyEl.value = '';
++    hasSavedFallbackKey = settings.has_saved_fallback_key === true;
++    if (hasSavedFallbackKey) {
++      fallbackApiKeyEl.placeholder = '已保存（留空保持不变）';
++      fallbackApiKeySourceEl.textContent =
++          '已保存独立备用 API Key（系统凭据金库存储）。留空表示不修改；点「清除备用 Key」可移除并回退为主 API Key。';
++    } else {
++      fallbackApiKeyEl.placeholder = '输入备用 API Key（可选）';
++      fallbackApiKeySourceEl.textContent =
++          '未单独保存备用 Key，将沿用主 API Key。';
++    }
+     apiKeyEl.value = '';
+     hasSavedKey = settings.has_saved_key;
+   onboardingDone = settings.onboarding_done === true;
+@@ -3190,6 +3351,7 @@ let bgQueueClearedNotice = false;
+     reportExportDirEl.value = settings.report_export_dir || '';
+     extDisableEl.checked = settings.disable_extensions === true;
+     readOnlyEl.checked = settings.read_only === true;
++    encryptLocalEl.checked = settings.encrypt_local_data === true;
+     reportExportHintEl.textContent = settings.report_effective_dir ?
+         '当前生效的自动导出目录：' + settings.report_effective_dir :
+         '';
+@@ -3240,6 +3402,8 @@ let bgQueueClearedNotice = false;
+       base_url: baseUrlEl.value.trim(),
+       model: modelEl.value.trim(),
+       fallback_model: fallbackModelEl.value.trim(),
++      fallback_base_url: fallbackBaseUrlEl.value.trim(),
++      fallback_api_key: fallbackApiKeyEl.value,
+       api_key: apiKeyEl.value,
+       clear_key: false,
+     }]);
+@@ -3263,6 +3427,15 @@ let bgQueueClearedNotice = false;
+     chrome.send('clearApiKey');
+   });
+ 
++  clearFallbackKeyEl.addEventListener('click', () => {
++    if (settingsBusy || !hasSavedFallbackKey) {
++      return;
++    }
++    setSettingsBusy(true);
++    setSettingsStatus('正在清除已保存的备用 Key…');
++    chrome.send('clearFallbackApiKey');
++  });
++
+   addWebUiListener('agent-state', (state: AgentState) => {
+     latestState = state;
+     if (viewedSessionId !== null &&
+@@ -3469,6 +3642,31 @@ let bgQueueClearedNotice = false;
+     chrome.send('getSettings');
+   });
+ 
++  encryptLocalSaveEl.addEventListener('click', () => {
++    if (settingsBusy) {
++      return;
++    }
++    setSettingsBusy(true);
++    encryptLocalStatusEl.textContent = '正在保存…';
++    encryptLocalStatusEl.classList.remove('error');
++    chrome.send('setEncryptLocalData', [encryptLocalEl.checked]);
++  });
++
++  addWebUiListener('encrypt-local-saved', (result: SettingsSavedResult) => {
++    setSettingsBusy(false);
++    if (result.ok) {
++      encryptLocalStatusEl.textContent =
++          encryptLocalEl.checked ?
++              '本地数据加密已开启（之后写入将加密保存）' :
++              '本地数据加密已关闭（恢复明文保存）';
++      encryptLocalStatusEl.classList.remove('error');
++    } else {
++      encryptLocalStatusEl.textContent = result.error || '加密设置保存失败';
++      encryptLocalStatusEl.classList.add('error');
++    }
++    chrome.send('getSettings');
++  });
++
+   // Local data backup / restore (Unreleased): export templates + site notes +
+   // archived sessions to a JSON file; import merges (dedupes) from a JSON file.
+   backupExportEl.addEventListener('click', () => {
+diff --git a/chrome/browser/ui/accelerator_table.cc b/chrome/browser/ui/accelerator_table.cc
+index f780f7b17fd46..04f799a12ca7b 100644
+--- a/chrome/browser/ui/accelerator_table.cc
++++ b/chrome/browser/ui/accelerator_table.cc
+@@ -109,6 +109,10 @@ constexpr AcceleratorMapping kAcceleratorMap[] = {
+     {ui::VKEY_OEM_PLUS, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_PLUS},
+     {ui::VKEY_ADD, ui::EF_PLATFORM_ACCELERATOR, IDC_ZOOM_PLUS},
+ 
++#if BUILDFLAG(IS_WIN)
++    // Zsubera: Ctrl+, opens the native Chrome settings page (restored entry).
++    {ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN, IDC_OPTIONS},
++#endif
+     {ui::VKEY_F1, ui::EF_NONE, IDC_HELP_PAGE_VIA_KEYBOARD},
+     {ui::VKEY_F3, ui::EF_NONE, IDC_FIND_NEXT},
+     {ui::VKEY_F3, ui::EF_SHIFT_DOWN, IDC_FIND_PREVIOUS},
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 899fbd1c93f44..d8bf266178c61 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -4256,11 +4256,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           base::BindRepeating(
+               [](BrowserWindowInterface* bwi, actions::ActionItem* item,
+                  actions::ActionInvocationContext context) {
+-                // Zsubera: the app-menu "Settings" entry opens the AI browser's
+-                // own settings (model / safety policy / reports / onboarding)
+-                // instead of the generic Chrome settings page.
+-                chrome::AddAndReturnTabAt(bwi, GURL("chrome://agent/#settings"),
+-                                          -1, /*foreground=*/true);
++                // Zsubera: restore the native Chrome settings entry in the
++                // app menu (and Ctrl+,). Zsubera's own model/policy/report
++                // settings remain available from the Agent tab/panel and via
++                // the "Chrome 设置" link in the Agent settings sidebar.
++                chrome::ShowSettings(bwi);
+               },
+               bwi))
+           .SetActionId(kActionOptions)
+@@ -4271,7 +4271,11 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+               features::IsRoundedIconsEnabled() ? kSettingsIcon
+                                                 : kSettingsMenuOldIcon,
+               ui::kColorIcon))
+-          .SetAccelerator(GetAcceleratorForCommandId(IDC_OPTIONS))
++          // Zsubera: Chromium's Windows accelerator table has no shortcut for
++          // IDC_OPTIONS, so bind Ctrl+, explicitly for the native Chrome
++          // settings entry restored above.
++          .SetAccelerator(
++              ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN))
+           .AddSynonyms(GetSynonymsForAction(IDS_ACTION_SYNONYMS_OPTIONS))
+           .Build());
+ 
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index 697af4bd1d2b4..79d4d1af8ec51 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -351,6 +351,7 @@
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/textfield/textfield.h"
+ #include "ui/views/controls/webview/webview.h"
++#include "ui/views/event_monitor.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+ #include "ui/views/interaction/view_subregion_anchor.h"
+ #include "ui/views/layout/fill_layout.h"
+@@ -4967,6 +4968,13 @@ void BrowserView::ShowZsuberaAgentOverlay() {
+   LayoutZsuberaAgentOverlay();
+   zsubera_agent_overlay_->FocusPanel();
+   InvalidateLayout();
++  if (!zsubera_overlay_outside_click_monitor_ && GetWidget() &&
++      GetWidget()->GetNativeWindow()) {
++    zsubera_overlay_outside_click_monitor_ =
++        views::EventMonitor::CreateWindowMonitor(
++            this, GetWidget()->GetNativeWindow(),
++            {ui::EventType::kMousePressed});
++  }
+ }
+ 
+ void BrowserView::HideZsuberaAgentOverlay() {
+@@ -4975,6 +4983,28 @@ void BrowserView::HideZsuberaAgentOverlay() {
+   }
+ }
+ 
++void BrowserView::OnEvent(const ui::Event& event) {
++  if (!event.IsMouseEvent() || event.type() != ui::EventType::kMousePressed ||
++      !IsZsuberaAgentOverlayVisible() || !zsubera_agent_overlay_) {
++    return;
++  }
++  const gfx::Point screen_location =
++      zsubera_overlay_outside_click_monitor_
++          ? zsubera_overlay_outside_click_monitor_->GetLastMouseLocation()
++          : event.AsMouseEvent()->location();
++  if (zsubera_agent_overlay_->GetBoundsInScreen().Contains(screen_location)) {
++    return;
++  }
++  // Only auto-hide for clicks on the web page content. Top-chrome clicks keep
++  // their own behavior (in particular the Zsubera toolbar button toggles the
++  // panel, so hiding on mouse-press there would immediately re-show it).
++  if (!multi_contents_view_ ||
++      !multi_contents_view_->GetBoundsInScreen().Contains(screen_location)) {
++    return;
++  }
++  HideZsuberaAgentOverlay();
++}
++
+ void BrowserView::ToggleZsuberaAgentOverlay() {
+   if (IsZsuberaAgentOverlayVisible()) {
+     HideZsuberaAgentOverlay();
+@@ -4997,28 +5027,27 @@ void BrowserView::LayoutZsuberaAgentOverlay() {
+   if (!zsubera_agent_overlay_ || !zsubera_agent_overlay_->GetVisible()) {
+     return;
+   }
+-  // The overlay floats above the page contents area (below the toolbar), which
+-  // keeps its full width because no docked side panel is opened.
++  // The overlay covers the right edge of the page contents area from just
++  // below the toolbar to the bottom of the window, matching native Chrome
++  // side-panel geometry (default 360 DIP width, flush, full height, single
++  // divider on the left). The page underneath keeps its full layout width
++  // because no docked panel opens.
+   const gfx::Rect area = multi_contents_view_
+                              ? multi_contents_view_->bounds()
+                              : gfx::Rect(GetLocalBounds());
+   if (area.IsEmpty()) {
+     return;
+   }
+-  constexpr int kMargin = 12;
+-  constexpr int kMaxWidth = 440;
+-  int width = std::min(kMaxWidth, std::max(240, area.width() - 2 * kMargin));
++  constexpr int kMaxWidth = 360;
++  int width = std::min(kMaxWidth, std::max(240, area.width()));
+   width = std::min(width, area.width());
+-  int height = std::max(200, area.height() - 2 * kMargin);
++  int height = std::max(200, area.height());
+   height = std::min(height, area.height());
+-  int x = area.right() - kMargin - width;
++  int x = area.right() - width;
+   if (x < area.x()) {
+     x = area.x();
+   }
+-  int y = area.y() + kMargin;
+-  if (y + height > area.bottom()) {
+-    y = std::max(area.y(), area.bottom() - height);
+-  }
++  int y = area.y();
+   zsubera_agent_overlay_->SetBoundsRect(gfx::Rect(x, y, width, height));
+ }
+ 
+diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
+index 82753e23ad4c0..9b38139f777fe 100644
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -61,6 +61,7 @@
+ #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
+ #include "ui/base/mojom/window_show_state.mojom-forward.h"
+ #include "ui/base/pointer/touch_ui_controller.h"
++#include "ui/events/event_observer.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
+@@ -128,6 +129,7 @@ enum class Channel;
+ }
+ 
+ namespace views {
++class EventMonitor;
+ class LabelButton;
+ class NativeViewHost;
+ class WebView;
+@@ -151,7 +153,8 @@ class BrowserView : public BrowserWindow,
+                     public GlobalErrorObserver,
+                     public views::FocusChangeListener,
+                     public BookmarkBarController::Delegate,
+-                    public ZsuberaAgentOverlayHost {
++                    public ZsuberaAgentOverlayHost,
++                    public ui::EventObserver {
+   METADATA_HEADER(BrowserView, views::ClientView)
+ 
+  public:
+@@ -269,6 +272,11 @@ class BrowserView : public BrowserWindow,
+   void HideZsuberaAgentOverlay() override;
+   void ToggleZsuberaAgentOverlay();
+   bool IsZsuberaAgentOverlayVisible() const;
++  // ui::EventObserver: clicking the page content outside the floating Agent
++  // panel hides it automatically (clicking inside keeps it open).
++  using ui::EventObserver::OnEvent;
++  using views::View::OnEvent;
++  void OnEvent(const ui::Event& event) override;
+   bool IsZsuberaAgentOverlayWebContents(
+       content::WebContents* web_contents) const override;
+ 
+@@ -1342,6 +1350,9 @@ class BrowserView : public BrowserWindow,
+   void RegisterZsuberaAgentOverlayHost();
+   void LayoutZsuberaAgentOverlay();
+   std::unique_ptr<ZsuberaAgentOverlay> zsubera_agent_overlay_;
++  // Observes window mouse presses while the floating panel exists so a click
++  // on the page area outside the panel hides it like a native popup.
++  std::unique_ptr<views::EventMonitor> zsubera_overlay_outside_click_monitor_;
+ 
+   // True if (as of the last time it was checked) the frame type is native.
+   bool using_native_frame_ = true;
