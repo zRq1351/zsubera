@@ -1,0 +1,752 @@
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index e137aa2f104e9..2c3b76f1e9c68 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -866,14 +866,31 @@ void AgentUIHandler::HandleDownloadUpdate(const base::ListValue& args) {
+   const std::string sha256 = args[2].GetString();
+   const int64_t size =
+       args.size() > 3 && args[3].is_int() ? args[3].GetInt() : 0;
+-  base::DictValue progress;
+-  progress.Set("percent", 0);
+-  progress.Set("status", "正在下载更新包（约 396 MB），期间请保持浏览器开启…");
+-  FireWebUIListener("update-progress", progress);
++  OnUpdateProgress(0, "connecting",
++                   "正在连接更新源并准备下载更新包…", 0, size);
+   GetUpdater()->Download(
+       url, version, sha256, size,
+       base::BindOnce(&AgentUIHandler::OnUpdateDownloaded,
+-                     weak_factory_.GetWeakPtr()));
++                     weak_factory_.GetWeakPtr()),
++      base::BindRepeating(&AgentUIHandler::OnUpdateProgress,
++                          weak_factory_.GetWeakPtr()));
++}
++
++void AgentUIHandler::OnUpdateProgress(int percent,
++                                      const std::string& phase,
++                                      const std::string& status,
++                                      int64_t received,
++                                      int64_t total) {
++  if (!IsJavascriptAllowed()) {
++    return;
++  }
++  base::DictValue progress;
++  progress.Set("percent", std::max(0, std::min(100, percent)));
++  progress.Set("phase", phase);
++  progress.Set("status", status);
++  progress.Set("received", static_cast<double>(received));
++  progress.Set("total", static_cast<double>(total));
++  FireWebUIListener("update-progress", progress);
+ }
+ 
+ void AgentUIHandler::OnUpdateDownloaded(bool ok,
+@@ -906,6 +923,8 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+ 
+   std::unique_ptr<base::Environment> env = base::Environment::Create();
+   if (env->GetVar("ZSUBERA_UPDATE_DRY_RUN").has_value()) {
++    OnUpdateProgress(100, "dry_run",
++                     "dry-run：更新包已校验并准备就绪（未关闭浏览器）", 0, 0);
+     result.Set("ok", true);
+     result.Set("dry_run", true);
+     result.Set("message",
+@@ -961,11 +980,15 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+   base::Process helper =
+       base::LaunchProcess(base::CommandLine::FromString(cmd), options);
+   if (!helper.IsValid()) {
++    OnUpdateProgress(95, "failed", "无法启动更新安装程序", 0, 0);
+     result.Set("ok", false);
+     result.Set("message", "无法启动更新安装程序");
+     FireWebUIListener("update-install-done", result);
+     return;
+   }
++  OnUpdateProgress(
++      97, "installing",
++      "正在关闭浏览器并安装更新（完成后会自动重新启动）…", 0, 0);
+   result.Set("ok", true);
+   result.Set("message",
+              "更新包已校验，浏览器即将关闭并安装更新，完成后会自动重新启动…");
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index 27a0a73182c1b..c8f7f99bc563c 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -96,6 +96,11 @@ void OnUpdateChecked(zsubera::AgentUpdateInfo info);
+ void OnUpdateDownloaded(bool ok,
+                         const std::string& message,
+                         const base::FilePath& path);
++void OnUpdateProgress(int percent,
++                      const std::string& phase,
++                      const std::string& status,
++                      int64_t received,
++                      int64_t total);
+ zsubera::AgentUpdater* GetUpdater();
+   void HandleUndoWrite(const base::ListValue& args);
+   void HandleSteer(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.cc b/chrome/browser/agent/agent_updater.cc
+index e2990e8338703..e1f5453866d61 100644
+--- a/chrome/browser/agent/agent_updater.cc
++++ b/chrome/browser/agent/agent_updater.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/agent/agent_updater.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <memory>
+ #include <optional>
+@@ -19,8 +20,10 @@
+ #include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/path_service.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/version.h"
+ #include "chrome/browser/agent/agent_settings.h"
+@@ -322,13 +325,21 @@ void AgentUpdater::Download(const std::string& url,
+                             const std::string& version,
+                             const std::string& expected_sha256,
+                             int64_t expected_size,
+-                            DownloadCallback callback) {
++                            DownloadCallback callback,
++                            ProgressCallback progress) {
+   const GURL gurl(url);
+   if (!IsAllowedFeedUrl(gurl) || !base::Version(version).IsValid() ||
+       !IsHexSha256(expected_sha256)) {
++    if (progress) {
++      progress.Run(0, "failed", "更新包信息无效", 0, expected_size);
++    }
+     std::move(callback).Run(false, "更新包信息无效", base::FilePath());
+     return;
+   }
++  if (progress) {
++    progress.Run(0, "connecting", "正在连接更新源并准备下载更新包…", 0,
++                 expected_size);
++  }
+   const base::FilePath dir = UpdatesDir();
+   const base::FilePath target =
+       dir.AppendASCII("Zsubera-" + version + "-win64-Setup.exe");
+@@ -350,7 +361,7 @@ void AgentUpdater::Download(const std::string& url,
+       base::BindOnce(&AgentUpdater::OnTargetPrepared,
+                      weak_factory_.GetWeakPtr(), gurl, target,
+                      base::ToLowerASCII(expected_sha256), expected_size,
+-                     std::move(callback)));
++                     std::move(callback), std::move(progress)));
+ }
+ 
+ void AgentUpdater::OnTargetPrepared(const GURL& url,
+@@ -358,27 +369,75 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+                                     const std::string& expected_sha256,
+                                     int64_t expected_size,
+                                     DownloadCallback callback,
++                                    ProgressCallback progress,
+                                     bool prepared) {
+   if (!prepared) {
++    if (progress) {
++      progress.Run(0, "failed", "无法创建更新缓存目录", 0, expected_size);
++    }
+     std::move(callback).Run(false, "无法创建更新缓存目录", base::FilePath());
+     return;
+   }
+   std::unique_ptr<network::SimpleURLLoader> loader = MakeLoader(url);
+   loader->SetAllowHttpErrorResults(false);
+   network::SimpleURLLoader* raw_loader = loader.get();
++  if (progress) {
++    // Byte-level download progress from SimpleURLLoader. The overall update
++    // bar maps downloading to 0-85% so verification and install have room.
++    // Throttle WebUI updates to one per whole percent.
++    auto last_overall = std::make_shared<int>(-1);
++    raw_loader->SetOnDownloadProgressCallback(base::BindRepeating(
++        [](ProgressCallback progress, int64_t expected_size,
++           std::shared_ptr<int> last_overall, uint64_t current_bytes) {
++          const int64_t received = static_cast<int64_t>(current_bytes);
++          const int64_t total = expected_size > 0 ? expected_size : 0;
++          int overall = 0;
++          if (total > 0) {
++            overall = static_cast<int>(
++                std::min<int64_t>(85, received * 85 / total));
++          }
++          if (overall == *last_overall) {
++            return;
++          }
++          *last_overall = overall;
++          std::string status;
++          if (total > 0) {
++            status = base::StrCat(
++                {"正在下载更新包：", base::NumberToString(overall), "%（",
++                 base::StringPrintf("%.1f MB", received / 1048576.0), " / ",
++                 base::StringPrintf("%.1f MB", total / 1048576.0), "）"});
++          } else {
++            status = base::StrCat(
++                {"正在下载更新包（已下载 ",
++                 base::StringPrintf("%.1f MB", received / 1048576.0), "）"});
++          }
++          progress.Run(overall, "downloading", status, received, total);
++        },
++        progress, expected_size, last_overall));
++  }
+   raw_loader->DownloadToFile(
+       profile_->GetURLLoaderFactory().get(),
+       base::BindOnce(
+           [](std::unique_ptr<network::SimpleURLLoader> owned_loader,
+              base::FilePath target, std::string expected_sha256,
+              int64_t expected_size, DownloadCallback callback,
+-             base::FilePath path) {
++             ProgressCallback progress, base::FilePath path) {
+             if (path.empty()) {
++              if (progress) {
++                progress.Run(86, "failed",
++                             "下载失败：无法获取更新包（网络错误或地址失效）", 0,
++                             expected_size);
++              }
+               std::move(callback).Run(false,
+                                       "下载失败：无法获取更新包（网络错误或地址失效）",
+                                       base::FilePath());
+               return;
+             }
++            if (progress) {
++              progress.Run(86, "verifying",
++                           "下载完成，正在校验更新包（大小与 SHA-256）…",
++                           expected_size, expected_size);
++            }
+             // Size check + SHA-256 hashing read the whole package from disk,
+             // so do it on a ThreadPool thread (blocking IO is forbidden on the
+             // UI thread).
+@@ -388,15 +447,24 @@ void AgentUpdater::OnTargetPrepared(const GURL& url,
+                                expected_size),
+                 base::BindOnce(
+                     [](base::FilePath target, DownloadCallback callback,
++                       ProgressCallback progress, int64_t expected_size,
+                        VerifyResult result) {
++                      if (progress) {
++                        progress.Run(
++                            result.ok ? 90 : 86,
++                            result.ok ? "verified" : "failed",
++                            result.ok ? "校验通过，准备安装更新…"
++                                      : result.message,
++                            result.ok ? expected_size : 0, expected_size);
++                      }
+                       std::move(callback).Run(result.ok, result.message,
+                                               result.ok ? target
+                                                         : base::FilePath());
+                     },
+-                    target, std::move(callback)));
++                    target, std::move(callback), progress, expected_size));
+           },
+           std::move(loader), target, expected_sha256, expected_size,
+-          std::move(callback)),
++          std::move(callback), progress),
+       target);
+ }
+ 
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 36b94cfd69b3d..1f84c9671bf4a 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.29.0";
++inline constexpr char kZsuberaVersion[] = "0.29.1";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+@@ -60,6 +60,16 @@ class AgentUpdater {
+   using DownloadCallback =
+       base::OnceCallback<void(bool ok, const std::string& message,
+                               const base::FilePath& file_path)>;
++  // Progress for the whole update pipeline (0.29.1): `percent` is the overall
++  // progress (download 0-85, verifying 86-90, install/restart 95-100), `phase`
++  // is connecting/downloading/verifying/verified/failed, `status` is a short
++  // human-readable Chinese line and received/total are bytes.
++  using ProgressCallback = base::RepeatingCallback<void(
++      int percent,
++      const std::string& phase,
++      const std::string& status,
++      int64_t received,
++      int64_t total)>;
+ 
+   // Compile-time Zsubera version (kZsuberaVersion; no blocking file IO).
+   static std::string CurrentVersion();
+@@ -68,12 +78,14 @@ class AgentUpdater {
+ 
+   void Check(const std::string& feed_url, CheckCallback callback);
+   // Downloads |url| into UpdatesDir()/Zsubera-<version>-win64-Setup.exe and
+-  // verifies the size and SHA-256.
++  // verifies the size and SHA-256. `progress` (optional) receives byte-level
++  // download progress and verification phase updates (0.29.1).
+   void Download(const std::string& url,
+                 const std::string& version,
+                 const std::string& expected_sha256,
+                 int64_t expected_size,
+-                DownloadCallback callback);
++                DownloadCallback callback,
++                ProgressCallback progress = ProgressCallback());
+ 
+  private:
+   void OnTargetPrepared(const GURL& url,
+@@ -81,6 +93,7 @@ class AgentUpdater {
+                         const std::string& expected_sha256,
+                         int64_t expected_size,
+                         DownloadCallback callback,
++                        ProgressCallback progress,
+                         bool prepared);
+ 
+   raw_ptr<Profile> profile_;
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 97e99d56b202f..be42d710b733e 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -2227,11 +2227,9 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+                               base::FilePath(), profile_info,
+                               last_opened_profiles)) {
+ #if BUILDFLAG(IS_WIN)
+-    // Initialize autoupdate timer. Timer callback costs basically nothing
+-    // when browser is not in persistent mode, so it's OK to let it ride on
+-    // the main thread. This needs to be done here because we don't want
+-    // to start the timer when Chrome is run inside a test harness.
+-    browser_process_->StartAutoupdateTimer();
++    // Zsubera: Chromium's native auto-update is disabled. Browser updates are
++    // handled only by the built-in Zsubera updater (chrome://agent -> 设置 ->
++    // 软件更新), so the Windows autoupdate timer is not started.
+ #endif
+ 
+ #if BUILDFLAG(IS_LINUX)
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 408812b0ea87d..4067e936f37b1 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -662,7 +662,7 @@
+ 
+       <section class="panel" id="update-panel">
+         <h2>软件更新</h2>
+-        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256。官方 update.json 带 Ed25519 签名（<code>sig_alg=ed25519</code> + <code>signature</code>，覆盖版本、SHA-256、大小与下载地址），客户端用内置公钥验签，验签失败会拒绝使用该清单；未签名清单默认仍接受但会在结果中标注，可勾选下方「仅接受带签名的更新清单」强制拒绝。当前安装包尚未做代码签名，请只使用可信的更新源。</p>
++        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256。官方 update.json 带 Ed25519 签名（<code>sig_alg=ed25519</code> + <code>signature</code>，覆盖版本、SHA-256、大小与下载地址），客户端用内置公钥验签，验签失败会拒绝使用该清单；未签名清单默认仍接受但会在结果中标注，可勾选下方「仅接受带签名的更新清单」强制拒绝。Chromium 原生更新（Google Update / Chromium Updater 及「设置 → 关于」里的系统更新检查）已停用，浏览器只通过此处的 Zsubera 更新功能下载并安装更新，更新过程会显示下载、校验与安装进度。当前安装包尚未做代码签名，请只使用可信的更新源。</p>
+         <div class="field">
+           <label for="update-feed-url">更新源地址（留空或使用默认即为 GitHub Releases 最新 update.json）</label>
+           <input id="update-feed-url" type="text" spellcheck="false"
+@@ -676,6 +676,16 @@
+           <button id="update-install" type="button" class="primary" hidden>下载并安装</button>
+           <button id="update-require-signed-save" type="button">保存签名校验设置</button>
+         </div>
++        <div id="update-progress" class="update-progress" hidden aria-live="polite">
++          <div class="update-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"
++              aria-valuenow="0" id="update-progress-bar">
++            <div id="update-progress-fill" class="update-progress-fill"></div>
++          </div>
++          <div class="update-progress-meta">
++            <span id="update-progress-phase" class="update-progress-phase">准备更新</span>
++            <span id="update-progress-percent" class="update-progress-percent">0%</span>
++          </div>
++        </div>
+         <p id="update-status" class="muted" aria-live="polite"></p>
+         <p id="update-require-signed-status" class="muted" aria-live="polite"></p>
+       </section>
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index cee602a500cc5..66f207ee6238b 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -2444,3 +2444,47 @@ code {
+   flex-wrap: wrap;
+   gap: 6px;
+ }
++
++.update-progress {
++  margin: 8px 0 4px;
++  max-width: 520px;
++}
++
++.update-progress-track {
++  height: 6px;
++  overflow: hidden;
++  border-radius: 3px;
++  background: var(--agent-input-bg);
++  border: 1px solid var(--agent-border);
++}
++
++.update-progress-fill {
++  width: 0;
++  height: 100%;
++  border-radius: 3px;
++  background: var(--agent-accent);
++  transition: width 120ms linear;
++}
++
++.update-progress-meta {
++  display: flex;
++  justify-content: space-between;
++  gap: 12px;
++  margin-top: 4px;
++  font-size: 12px;
++  color: var(--agent-muted);
++}
++
++.update-progress[data-phase='failed'] .update-progress-fill {
++  background: var(--agent-error);
++}
++
++.update-progress[data-phase='failed'] .update-progress-phase {
++  color: var(--agent-error);
++}
++
++.update-progress[data-phase='verified'] .update-progress-fill,
++.update-progress[data-phase='installing'] .update-progress-fill,
++.update-progress[data-phase='dry_run'] .update-progress-fill {
++  background: var(--agent-success);
++}
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 6417636d1b75e..8c2d3c2e828e1 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -810,6 +810,16 @@ function main() {
+       getRequiredElement<HTMLButtonElement>('update-require-signed-save');
+   const updateRequireSignedStatusEl =
+       getRequiredElement<HTMLParagraphElement>('update-require-signed-status');
++  const updateProgressEl =
++      getRequiredElement<HTMLDivElement>('update-progress');
++  const updateProgressBarEl =
++      getRequiredElement<HTMLDivElement>('update-progress-bar');
++  const updateProgressFillEl =
++      getRequiredElement<HTMLDivElement>('update-progress-fill');
++  const updateProgressPhaseEl =
++      getRequiredElement<HTMLSpanElement>('update-progress-phase');
++  const updateProgressPercentEl =
++      getRequiredElement<HTMLSpanElement>('update-progress-percent');
+ 
+   interface PendingUpdate {
+     version: string;
+@@ -820,6 +830,41 @@ function main() {
+   let pendingUpdate: PendingUpdate|null = null;
+   let updaterBusy = false;
+ 
++  // Update progress (0.29.1): the Zsubera updater reports overall progress for
++  // connecting -> downloading (0-85%) -> verifying (86-90%) -> installing
++  // (95-100%). The bar, phase label and percent stay in sync with the status.
++  const UPDATE_PHASE_LABELS: Record<string, string> = {
++    connecting: '连接更新源',
++    downloading: '下载更新包',
++    verifying: '校验更新包',
++    verified: '校验通过',
++    installing: '安装更新',
++    dry_run: 'dry-run 完成',
++    done: '更新完成',
++    failed: '更新失败',
++  };
++
++  function setUpdateProgress(
++      percent: number, phase: string, label?: string,
++      visible: boolean = true) {
++    const clamped = Math.max(0, Math.min(100, Math.round(percent)));
++    updateProgressEl.hidden = !visible;
++    updateProgressEl.dataset['phase'] = phase;
++    updateProgressFillEl.style.width = `${clamped}%`;
++    updateProgressBarEl.setAttribute('aria-valuenow', String(clamped));
++    updateProgressPercentEl.textContent = `${clamped}%`;
++    updateProgressPhaseEl.textContent =
++        label || UPDATE_PHASE_LABELS[phase] || '更新';
++  }
++
++  function hideUpdateProgress() {
++    updateProgressEl.hidden = true;
++    updateProgressEl.dataset['phase'] = '';
++    updateProgressFillEl.style.width = '0%';
++    updateProgressPercentEl.textContent = '0%';
++    updateProgressPhaseEl.textContent = '准备更新';
++  }
++
+   let countdownTimer: number|null = null;
+   let countdownDeadline = 0;
+   let settingsBusy = false;
+@@ -5215,6 +5260,7 @@ let bgQueueClearedNotice = false;
+     updateCheckEl.disabled = true;
+     updateStatusEl.classList.remove('error');
+     updateStatusEl.textContent = '正在检查更新…';
++    hideUpdateProgress();
+     chrome.send('checkUpdate', [updateFeedUrlEl.value.trim()]);
+   });
+ 
+@@ -5292,14 +5338,21 @@ let bgQueueClearedNotice = false;
+     updateInstallEl.hidden = true;
+     updateCheckEl.disabled = true;
+     updateStatusEl.classList.remove('error');
+-    updateStatusEl.textContent = '正在下载更新包…';
++    updateStatusEl.textContent = '正在准备下载更新包…';
++    setUpdateProgress(0, 'connecting', '准备下载更新');
+     chrome.send('downloadUpdate', [
+       pendingUpdate.url, pendingUpdate.version, pendingUpdate.sha256,
+       pendingUpdate.size,
+     ]);
+   });
+ 
+-  addWebUiListener('update-progress', (progress: {status?: string}) => {
++  addWebUiListener('update-progress', (progress: {
++    percent?: number; phase?: string; status?: string;
++    received?: number; total?: number;
++  }) => {
++    const percent = typeof progress.percent === 'number' ?
++        progress.percent : 0;
++    setUpdateProgress(percent, progress.phase || 'downloading');
+     if (progress.status) {
+       updateStatusEl.textContent = progress.status;
+     }
+@@ -5314,21 +5367,32 @@ let bgQueueClearedNotice = false;
+       updateInstallEl.hidden = false;
+       updateStatusEl.classList.add('error');
+       updateStatusEl.textContent = result.message || '下载更新失败';
++      setUpdateProgress(100, 'failed', '下载或校验失败');
++      updateProgressFillEl.style.width = '100%';
++      updateProgressPercentEl.textContent = '';
+       return;
+     }
+     updateStatusEl.classList.remove('error');
+     updateStatusEl.textContent =
+         (result.message || '下载完成') + '，正在安装更新…';
++    setUpdateProgress(92, 'verified', '校验通过，准备安装');
+     chrome.send('installUpdate', [result.path || '']);
+   });
+ 
+   addWebUiListener('update-install-done', (result: {
+-    ok?: boolean; message?: string;
++    ok?: boolean; message?: string; dry_run?: boolean;
+   }) => {
+     updaterBusy = false;
+     updateCheckEl.disabled = false;
+     if (!result.ok) {
+       updateInstallEl.hidden = false;
++      setUpdateProgress(100, 'failed', '安装失败');
++      updateProgressFillEl.style.width = '100%';
++      updateProgressPercentEl.textContent = '';
++    } else if (result.dry_run) {
++      setUpdateProgress(100, 'dry_run', 'dry-run：未关闭浏览器');
++    } else {
++      setUpdateProgress(100, 'installing', '正在安装并重启');
+     }
+     updateStatusEl.classList.toggle('error', !result.ok);
+     updateStatusEl.textContent = result.message || '';
+diff --git a/chrome/browser/resources/settings/about_page/about_page.ts b/chrome/browser/resources/settings/about_page/about_page.ts
+index d28dd34dc3a5f..8d201c4b5a351 100644
+--- a/chrome/browser/resources/settings/about_page/about_page.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.ts
+@@ -258,8 +258,11 @@ export class SettingsAboutPageElement extends SettingsAboutPageElementBase
+       this.showUpdateStatus_ = false;
+       return;
+     }
++    // Zsubera: show the custom explanation when native updates are disabled
++    // with a message (Chromium native updater is turned off in this build).
+     this.showUpdateStatus_ =
+-        this.currentUpdateStatusEvent_!.status !== UpdateStatus.DISABLED;
++        this.currentUpdateStatusEvent_!.status !== UpdateStatus.DISABLED ||
++        Boolean(this.currentUpdateStatusEvent_!.message);
+   }
+ 
+   protected shouldShowLearnMoreLink_(): boolean {
+diff --git a/chrome/browser/ui/webui/help/version_updater_basic.cc b/chrome/browser/ui/webui/help/version_updater_basic.cc
+index ebcef5637b150..438a5dec7e70c 100644
+--- a/chrome/browser/ui/webui/help/version_updater_basic.cc
++++ b/chrome/browser/ui/webui/help/version_updater_basic.cc
+@@ -6,7 +6,6 @@
+ #include <string>
+ 
+ #include "chrome/browser/ui/webui/help/version_updater.h"
+-#include "chrome/browser/upgrade_detector/upgrade_detector.h"
+ 
+ namespace {
+ 
+@@ -20,10 +19,14 @@ class VersionUpdaterBasic : public VersionUpdater {
+ 
+   // VersionUpdater implementation.
+   void CheckForUpdate(StatusCallback callback, PromoteCallback) override {
+-    const Status status = UpgradeDetector::GetInstance()->is_upgrade_available()
+-                              ? NEARLY_UPDATED
+-                              : DISABLED;
+-    callback.Run(status, 0, false, false, std::string(), 0, std::u16string());
++    // Zsubera: Chromium's native update path (Google Update / Chromium
++    // Updater) is intentionally disabled. The About page only reports that
++    // native updates are turned off; browser updates are delivered exclusively
++    // by the Zsubera updater on chrome://agent -> 设置 -> 软件更新.
++    callback.Run(
++        DISABLED, 0, false, false, std::string(), 0,
++        u"Zsubera 已关闭 Chromium 原生更新（Google Update / Chromium Updater）。"
++        u"请前往 chrome://agent「设置 → 软件更新」检查并安装 Zsubera 更新。");
+   }
+ };
+ 
+diff --git a/chrome/browser/ui/webui/help/version_updater_win.cc b/chrome/browser/ui/webui/help/version_updater_win.cc
+index 26cd5644a4747..fcc8985325f6b 100644
+--- a/chrome/browser/ui/webui/help/version_updater_win.cc
++++ b/chrome/browser/ui/webui/help/version_updater_win.cc
+@@ -7,158 +7,34 @@
+ #include <memory>
+ #include <string>
+ 
+-#include "base/functional/bind.h"
+-#include "base/memory/weak_ptr.h"
+-#include "base/task/thread_pool.h"
+-#include "base/win/win_util.h"
+-#include "chrome/browser/browser_process.h"
+-#include "chrome/browser/first_run/upgrade_util.h"
+-#include "chrome/browser/google/google_update_win.h"
+-#include "chrome/grit/generated_resources.h"
+-#include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/web_contents.h"
+-#include "ui/aura/window.h"
+-#include "ui/aura/window_tree_host.h"
+-#include "ui/base/l10n/l10n_util.h"
+-#include "ui/gfx/native_ui_types.h"
+ 
+ namespace {
+ 
+-// Windows implementation of version update functionality, used by the WebUI
+-// About/Help page.
+-class VersionUpdaterWin : public VersionUpdater, public UpdateCheckDelegate {
++// Zsubera: Chromium's native update path on Windows (Google Update /
++// Chromium Updater via chrome/browser/google/google_update_win.cc) is
++// intentionally disabled. The settings "About" page only reports that native
++// updates are turned off; browser updates are delivered exclusively by the
++// Zsubera updater on chrome://agent -> 设置 -> 软件更新.
++class VersionUpdaterDisabled : public VersionUpdater {
+  public:
+-  // |owner_widget| is the parent widget hosting the update check UI. Any UI
+-  // needed to install an update (e.g., a UAC prompt for a system-level install)
+-  // will be parented to this widget. |owner_widget| may be given a value of
+-  // nullptr in which case the UAC prompt will be parented to the desktop.
+-  explicit VersionUpdaterWin(gfx::AcceleratedWidget owner_widget)
+-      : owner_widget_(owner_widget), weak_factory_(this) {}
+-
+-  VersionUpdaterWin(const VersionUpdaterWin&) = delete;
+-  VersionUpdaterWin& operator=(const VersionUpdaterWin&) = delete;
+-
+-  ~VersionUpdaterWin() override = default;
++  VersionUpdaterDisabled(const VersionUpdaterDisabled&) = delete;
++  VersionUpdaterDisabled& operator=(const VersionUpdaterDisabled&) = delete;
++  VersionUpdaterDisabled() = default;
++  ~VersionUpdaterDisabled() override = default;
+ 
+   // VersionUpdater:
+   void CheckForUpdate(StatusCallback callback, PromoteCallback) override {
+-    // There is no supported integration with Google Update for Chromium.
+-    callback_ = std::move(callback);
+-
+-    callback_.Run(CHECKING, 0, false, false, std::string(), 0,
+-                  std::u16string());
+-    DoBeginUpdateCheck(false /* !install_update_if_possible */);
+-  }
+-
+-  // UpdateCheckDelegate:
+-  void OnUpdateCheckComplete(const std::u16string& new_version) override {
+-    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+-    if (new_version.empty()) {
+-      // Google Update says that no new version is available. Check to see if a
+-      // restart is needed for a previously-applied update to take effect.
+-      base::ThreadPool::PostTaskAndReplyWithResult(
+-          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+-          base::BindOnce(&upgrade_util::IsUpdatePendingRestart),
+-          base::BindOnce(&VersionUpdaterWin::OnPendingRestartCheck,
+-                         weak_factory_.GetWeakPtr()));
+-      // Early exit since callback_ will be Run in OnPendingRestartCheck.
+-      return;
+-    }
+-
+-    // Notify the caller that the update is now beginning and initiate it.
+-    DoBeginUpdateCheck(true /* install_update_if_possible */);
+-    callback_.Run(UPDATING, 0, false, false, std::string(), 0,
+-                  std::u16string());
+-  }
+-
+-  void OnUpgradeProgress(int progress,
+-                         const std::u16string& new_version) override {
+-    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+-    callback_.Run(UPDATING, progress, false, false, std::string(), 0,
+-                  std::u16string());
+-  }
+-
+-  void OnUpgradeComplete(const std::u16string& new_version) override {
+-    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+-    callback_.Run(NEARLY_UPDATED, 0, false, false, std::string(), 0,
+-                  std::u16string());
++    callback.Run(
++        DISABLED, 0, false, false, std::string(), 0,
++        u"Zsubera 已关闭 Chromium 原生更新（Google Update / Chromium Updater）。"
++        u"请前往 chrome://agent「设置 → 软件更新」检查并安装 Zsubera 更新。");
+   }
+-
+-  void OnError(GoogleUpdateErrorCode error_code,
+-               const std::u16string& html_error_message,
+-               const std::u16string& new_version) override {
+-    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+-    std::u16string message;
+-    Status status = FAILED;
+-
+-    switch (error_code) {
+-      case GOOGLE_UPDATE_DISABLED_BY_POLICY:
+-        status = DISABLED_BY_ADMIN;
+-        message = l10n_util::GetStringUTF16(IDS_UPGRADE_DISABLED_BY_POLICY);
+-        break;
+-      case GOOGLE_UPDATE_DISABLED_BY_POLICY_AUTO_ONLY:
+-        status = DISABLED_BY_ADMIN;
+-        message =
+-            l10n_util::GetStringUTF16(IDS_UPGRADE_DISABLED_BY_POLICY_MANUAL);
+-        break;
+-      default:
+-        // html_error_message mentions error_code so don't combine messages.
+-        if (html_error_message.empty()) {
+-          message =
+-              l10n_util::GetStringFUTF16Int(IDS_UPGRADE_ERROR, error_code);
+-        } else {
+-          message = l10n_util::GetStringFUTF16(
+-              IDS_ABOUT_BOX_ERROR_DURING_UPDATE_CHECK, html_error_message);
+-        }
+-        break;
+-    }
+-    callback_.Run(status, 0, false, false, std::string(), 0, message);
+-  }
+-
+- private:
+-  void DoBeginUpdateCheck(bool install_update_if_possible) {
+-    // Disconnect from any previous attempts to avoid redundant callbacks.
+-    weak_factory_.InvalidateWeakPtrs();
+-    BeginUpdateCheck(g_browser_process->GetApplicationLocale(),
+-                     install_update_if_possible, owner_widget_,
+-                     weak_factory_.GetWeakPtr());
+-  }
+-
+-  // A task run on the UI thread with the result of checking for a pending
+-  // restart.
+-  void OnPendingRestartCheck(bool is_update_pending_restart) {
+-    callback_.Run(is_update_pending_restart ? NEARLY_UPDATED : UPDATED, 0,
+-                  false, false, std::string(), 0, std::u16string());
+-  }
+-
+-  // The widget owning the UI for the update check.
+-  gfx::AcceleratedWidget owner_widget_;
+-
+-  // Callback used to communicate update status to the client.
+-  StatusCallback callback_;
+-
+-  // Used for callbacks.
+-  base::WeakPtrFactory<VersionUpdaterWin> weak_factory_;
+ };
+ 
+ }  // namespace
+ 
+ std::unique_ptr<VersionUpdater> VersionUpdater::Create(
+     content::WebContents* web_contents) {
+-  // Retrieve the HWND for the browser window that is hosting the update check.
+-  // This will be used as the parent for a UAC prompt, if needed. It's possible
+-  // this this window will no longer have focus by the time UAC is needed. In
+-  // that case, the UAC prompt will appear in the taskbar and will require a
+-  // user click. This is the least surprising thing we can do for the user, and
+-  // is the intended behavior for Windows applications.
+-  // It's also possible that the browser window hosting the update check will
+-  // have been closed by the time the UAC prompt is needed. In this case, the
+-  // web contents may no longer be hosted in a window, leading either
+-  // GetTopLevelNativeWindow or GetHost to return null. Passing nullptr to
+-  // VersionUpdaterWin will then also cause the UAC prompt to appear in the task
+-  // bar.
+-  gfx::NativeWindow window = web_contents->GetTopLevelNativeWindow();
+-  aura::WindowTreeHost* window_tree_host = window ? window->GetHost() : nullptr;
+-  return std::make_unique<VersionUpdaterWin>(
+-      window_tree_host ? window_tree_host->GetAcceleratedWidget() : nullptr);
++  return std::make_unique<VersionUpdaterDisabled>();
+ }
