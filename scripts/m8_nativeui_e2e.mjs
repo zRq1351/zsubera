@@ -84,6 +84,7 @@ const READ = `(() => {
     w: innerWidth, h: innerHeight,
     docOverflow: document.documentElement.scrollWidth - innerWidth,
     headerH: Math.round(rect('header')[3]),
+    titleText: (q('#page-title') || {}).textContent || '',
     titleSize: style('h1', 'fontSize'),
     titleWeight: style('h1', 'fontWeight'),
     titleFont: style('body', 'fontFamily'),
@@ -106,6 +107,22 @@ const READ = `(() => {
     navFlexDirection: style('#settings-nav', 'flexDirection'),
     navScrollable: (() => { const el = q('#settings-nav'); return el ? el.scrollWidth > el.clientWidth + 1 : false; })(),
     navCount: qa('.settings-nav-item[data-section]').length,
+    visibleNavCount: qa('.settings-nav-item[data-section]:not([hidden])').length,
+    visiblePanelCount: qa('#settings-content > .panel:not([hidden])').length,
+    navIconCount: qa('.settings-nav-icon').length,
+    searchDisplay: (() => {
+      const w = q('#settings-search-wrap');
+      return w ? getComputedStyle(w).display : '';
+    })(),
+    searchHiddenAttr: (() => {
+      const w = q('#settings-search-wrap');
+      return w ? w.hidden : true;
+    })(),
+    searchVisible: (() => {
+      const w = q('#settings-search-wrap');
+      return Boolean(w && !w.hidden && getComputedStyle(w).display !== 'none');
+    })(),
+    settingsEmptyHidden: q('#settings-search-empty') ? q('#settings-search-empty').hidden : true,
     chromeSettingsHref: (() => { const a = q('#open-chrome-settings'); return a ? a.getAttribute('href') : ''; })(),
     navActive: qa('.settings-nav-item.active').map((a) => a.dataset['section'] || ''),
     navFirstH: qa('.settings-nav-item')[0] ? Math.round(qa('.settings-nav-item')[0].getBoundingClientRect().height) : 0,
@@ -113,6 +130,7 @@ const READ = `(() => {
     panelRect: rect('#settings-llm'),
     panelRadius: style('#settings-llm', 'borderRadius'),
     panelPadding: style('#settings-llm', 'padding'),
+    panelBorderWidth: style('#settings-llm', 'borderTopWidth'),
     panelBg: style('#settings-llm', 'backgroundColor'),
     settingsH2Size: style('#settings-llm h2', 'fontSize'),
     settingsH2Weight: style('#settings-llm h2', 'fontWeight'),
@@ -217,7 +235,8 @@ async function main() {
 
     // 1) Wide task view follows native Chrome toolbar/control metrics.
     let snap = await waitUi(c, (s) => s.headerH === 56);
-    const taskOk = snap.headerH === 56 && snap.titleSize === '22px' &&
+    const taskOk = snap.headerH === 56 && snap.titleText === '任务' &&
+        snap.titleSize === '22px' &&
         snap.titleWeight === '500' && /Segoe UI/i.test(snap.titleFont) &&
         snap.bodyFontSize === '13px' && snap.docOverflow <= 1 &&
         snap.tabUnderline !== 'rgba(0, 0, 0, 0)' &&
@@ -234,20 +253,26 @@ async function main() {
     snap = await waitUi(c, (s) => s.viewSettingsShown && s.settingsDisplay === 'grid' && s.panelRect[2] > 0);
     const cols = String(snap.settingsCols).split(/\s+/).filter(Boolean);
     const settingsOk = snap.viewSettingsShown && snap.settingsDisplay === 'grid' &&
-        cols.length === 2 && cols[0] === '240px' && cols[1] === '680px' &&
-        snap.settingsGap === '48px' && snap.navPosition === 'sticky' &&
-        snap.navRect[2] === 240 && snap.navCount === 12 &&
+        snap.titleText === '设置' && snap.searchVisible === true &&
+        cols.length === 2 && cols[0] === '266px' && cols[1] === '680px' &&
+        snap.settingsGap === '92px' && snap.navPosition === 'sticky' &&
+        snap.navRect[0] === 0 && snap.navRect[2] === 266 && snap.navCount === 12 &&
+        snap.navIconCount === 13 &&
         snap.chromeSettingsHref === 'chrome://settings' &&
         JSON.stringify(snap.navActive) === '["settings-llm"]' && snap.navFirstH === 40 &&
         snap.navActiveBg !== 'rgba(0, 0, 0, 0)' &&
-        snap.panelRect[2] === 680 && snap.panelRadius === '8px' &&
-        snap.panelPadding === '20px' && snap.panelBg !== 'rgba(0, 0, 0, 0)' &&
+        snap.panelRect[0] === 358 && snap.panelRect[2] === 680 &&
+        snap.panelRadius === '8px' && snap.panelBorderWidth === '0px' &&
+        snap.panelPadding === '20px 24px' && snap.panelBg !== 'rgba(0, 0, 0, 0)' &&
         snap.settingsH2Size === '16px' && snap.settingsH2Weight === '500' &&
         snap.settingsInputRadius === '4px' && snap.settingsInputHeight === 40 &&
         snap.saveButtonRadius === '20px';
-    check('wide settings view uses the native settings two-column layout (240px sticky nav with selected pill + centered 680px cards, 8px radius/20px padding, 16px/500 headings)',
+    check('wide settings view matches chrome://settings geometry: flush-left 266px sticky nav with icons, 92px gap, 680px card column at x=358 with flat borderless cards, header search and 设置 title',
           settingsOk, JSON.stringify({cols: snap.settingsCols, gap: snap.settingsGap, nav: snap.navRect,
-                                      navActive: snap.navActive, panel: snap.panelRect, panelBg: snap.panelBg,
+                                      navIcons: snap.navIconCount, searchVisible: snap.searchVisible,
+                                      title: snap.titleText, navActive: snap.navActive,
+                                      panel: snap.panelRect, panelBg: snap.panelBg,
+                                      panelBorder: snap.panelBorderWidth, panelPadding: snap.panelPadding,
                                       h2: snap.settingsH2Size + '/' + snap.settingsH2Weight,
                                       input: snap.settingsInputHeight + '/' + snap.settingsInputRadius}));
 
@@ -259,37 +284,81 @@ async function main() {
     check('clicking a settings nav item scrolls the matching section into view and moves the selected pill',
           navOk, JSON.stringify({active: snap.navActive, policyTop: snap.policyTop, scrollY: snap.scrollY}));
 
-    // 4) Narrow (400px floating panel) settings layout.
-    await c.send('Emulation.setDeviceMetricsOverride', {width: 400, height: 720, deviceScaleFactor: 1, mobile: false});
+    // 3b) Settings search filters the nav and panels; no-match shows empty hint; clearing restores all.
+    await c.ev(`(() => {
+      window.scrollTo(0, 0);
+      const el = document.getElementById('settings-search');
+      el.value = '本地数据加密';
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      return true;
+    })()`);
+    snap = await waitUi(c, (s) => s.visibleNavCount === 1 && s.visiblePanelCount === 1 &&
+        JSON.stringify(s.navActive) === '["privacy-panel"]', 5000);
+    const filterOk = snap.visibleNavCount === 1 && snap.visiblePanelCount === 1 &&
+        snap.settingsEmptyHidden === true &&
+        JSON.stringify(snap.navActive) === '["privacy-panel"]';
+    await c.ev(`(() => {
+      const el = document.getElementById('settings-search');
+      el.value = 'no-such-setting-xyz';
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      return true;
+    })()`);
+    snap = await waitUi(c, (s) => s.visibleNavCount === 0 && s.visiblePanelCount === 0 &&
+        s.settingsEmptyHidden === false, 5000);
+    const noMatchOk = snap.visibleNavCount === 0 && snap.visiblePanelCount === 0 &&
+        snap.settingsEmptyHidden === false;
+    await c.ev(`(() => {
+      const el = document.getElementById('settings-search');
+      el.value = '';
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      window.scrollTo(0, 0);
+      return true;
+    })()`);
+    snap = await waitUi(c, (s) => s.visibleNavCount === 12 && s.visiblePanelCount === 12 &&
+        s.settingsEmptyHidden === true && JSON.stringify(s.navActive) === '["settings-llm"]', 5000);
+    const clearOk = snap.visibleNavCount === 12 && snap.visiblePanelCount === 12 &&
+        snap.settingsEmptyHidden === true && JSON.stringify(snap.navActive) === '["settings-llm"]';
+    check('header search filters settings nav/panels (本地数据加密 → 1 match), shows 没有匹配的设置项 on no match, and clearing restores all 12 sections',
+          filterOk && noMatchOk && clearOk,
+          JSON.stringify({filterOk, noMatchOk, clearOk, navActive: snap.navActive}));
+
+    // 4) Narrow (360px native side-panel width) settings layout.
+    await c.send('Emulation.setDeviceMetricsOverride', {width: 360, height: 760, deviceScaleFactor: 1, mobile: false});
     await sleep(500);
     await c.ev(`(() => { document.querySelector('#tab-settings').click(); window.scrollTo(0, 0); return true; })()`);
     await sleep(400);
-    snap = await waitUi(c, (s) => s.w === 400 && s.settingsDisplay === 'grid' && s.panelRect[2] <= 380);
+    snap = await waitUi(c, (s) => s.w === 360 && s.settingsDisplay === 'grid' && s.panelRect[2] <= 344);
     const narrowCols = String(snap.settingsCols).split(/\s+/).filter(Boolean);
-    const narrowSettingsOk = snap.headerH === 48 && snap.openPanelDisplay === 'none' &&
+    const narrowSettingsOk = snap.headerH === 40 && snap.titleText === '设置' &&
+        snap.openPanelDisplay === 'none' && snap.searchVisible === false &&
         snap.docOverflow <= 1 && narrowCols.length === 1 &&
         snap.navFlexDirection === 'row' && snap.navScrollable &&
-        snap.navRect[2] <= 380 && snap.navFirstH === 32 &&
-        snap.panelRect[2] <= 360 && snap.panelRadius === '8px' &&
-        snap.tabsRight <= 400;
-    check('narrow settings view collapses the nav into a horizontal scroll strip, fits cards to 400px with 48px toolbar and zero horizontal overflow',
+        snap.navRect[2] <= 344 && snap.navFirstH === 30 &&
+        snap.panelRect[2] <= 344 && snap.panelRadius === '8px' &&
+        snap.panelBorderWidth === '0px' && snap.tabsRight <= 360;
+    check('narrow settings view uses the 40px side-panel bar (title 设置, search hidden), horizontal icon chip strip, fits cards in 360px with zero horizontal overflow',
           narrowSettingsOk, JSON.stringify({w: snap.w, headerH: snap.headerH, overflow: snap.docOverflow,
                                            cols: snap.settingsCols, navDir: snap.navFlexDirection,
                                            navScrollable: snap.navScrollable, navRect: snap.navRect,
-                                           panel: snap.panelRect, navFirstH: snap.navFirstH,
-                                           tabsRight: snap.tabsRight}));
+                                           panel: snap.panelRect, panelRadius: snap.panelRadius,
+                                           panelBorder: snap.panelBorderWidth,
+                                           openPanel: snap.openPanelDisplay, searchVisible: snap.searchVisible,
+                                           searchDisplay: snap.searchDisplay, searchHidden: snap.searchHiddenAttr,
+                                           navFirstH: snap.navFirstH,
+                                           tabsRight: snap.tabsRight, title: snap.titleText}));
 
     // 5) Narrow task view fits too.
     await c.ev(`(() => { document.querySelector('#tab-task').click(); window.scrollTo(0, 0); return true; })()`);
     await sleep(350);
     snap = await waitUi(c, (s) => !s.viewSettingsShown);
-    const narrowTaskOk = snap.headerH === 48 && snap.openPanelDisplay === 'none' &&
-        snap.docOverflow <= 1 && snap.tabsRight <= 400 &&
+    const narrowTaskOk = snap.headerH === 40 && snap.titleText === '任务' &&
+        snap.openPanelDisplay === 'none' && snap.searchVisible === false &&
+        snap.docOverflow <= 1 && snap.tabsRight <= 360 &&
         snap.buttonRadius === '20px' && snap.inputRadius === '4px';
-    check('narrow task view has 48px toolbar, fits its tabs/controls in 400px and has no horizontal overflow',
+    check('narrow task view uses the 40px side-panel bar (title 任务, search hidden), fits its tabs/controls in 360px and has no horizontal overflow',
           narrowTaskOk, JSON.stringify({headerH: snap.headerH, overflow: snap.docOverflow,
                                         tabsRight: snap.tabsRight, buttonRadius: snap.buttonRadius,
-                                        inputRadius: snap.inputRadius}));
+                                        inputRadius: snap.inputRadius, title: snap.titleText}));
 
     const failed = checks.filter((x) => !x.ok);
     log(`summary: ${checks.length - failed.length}/${checks.length} checks passed`);

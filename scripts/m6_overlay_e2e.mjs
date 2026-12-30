@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Copyright 2026 The Zsubera Authors
 // Floating Agent overlay + collapsed trace/audit E2E:
-//   - opening the agent panel from an agent tab shows a floating overlay
-//     WebContents (~440px wide) instead of a docked side panel
+//   - opening the agent panel from an agent tab shows a right-docked overlay
+//     WebContents (native side-panel width, ~360px) instead of a docked panel
 //   - the page underneath keeps its full width (innerWidth unchanged)
 //   - trace and audit replay are collapsed by default and expand on demand
 //   - starting a task from the overlay hides the overlay (the page stays full
@@ -318,8 +318,8 @@ async function main() {
       hasTrace: Boolean(document.querySelector('#trace-section')),
       hasAudit: Boolean(document.querySelector('#audit-section')),
     })`));
-    check('opening the agent panel shows a right-docked overlay WebContents (380-460px wide)',
-          overlayInfo.w >= 380 && overlayInfo.w <= 460 && overlayInfo.hasTrace &&
+    check('opening the agent panel shows a right-docked overlay WebContents (native side-panel width 340-400px)',
+          overlayInfo.w >= 340 && overlayInfo.w <= 400 && overlayInfo.hasTrace &&
           overlayInfo.hasAudit,
           JSON.stringify(overlayInfo));
 
