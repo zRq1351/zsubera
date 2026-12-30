@@ -84,9 +84,8 @@ const READ = `(() => {
     w: innerWidth, h: innerHeight,
     docOverflow: document.documentElement.scrollWidth - innerWidth,
     headerH: Math.round(rect('header')[3]),
-    titleText: (q('#page-title') || {}).textContent || '',
-    titleSize: style('h1', 'fontSize'),
-    titleWeight: style('h1', 'fontWeight'),
+    hasVisiblePageHeading: Boolean(q('header h1')),
+    activeTabText: qa('.tab.active').map((b) => (b.textContent || '').trim()).join(','),
     titleFont: style('body', 'fontFamily'),
     bodyFontSize: style('body', 'fontSize'),
     pageBg: style('body', 'backgroundColor'),
@@ -235,15 +234,15 @@ async function main() {
 
     // 1) Wide task view follows native Chrome toolbar/control metrics.
     let snap = await waitUi(c, (s) => s.headerH === 56);
-    const taskOk = snap.headerH === 56 && snap.titleText === '任务' &&
-        snap.titleSize === '22px' &&
-        snap.titleWeight === '500' && /Segoe UI/i.test(snap.titleFont) &&
+    const taskOk = snap.headerH === 56 && snap.hasVisiblePageHeading === false &&
+        snap.activeTabText === '任务' && /Segoe UI/i.test(snap.titleFont) &&
         snap.bodyFontSize === '13px' && snap.docOverflow <= 1 &&
         snap.tabUnderline !== 'rgba(0, 0, 0, 0)' &&
-        snap.buttonRadius === '20px' && snap.inputRadius === '4px' &&
+        snap.buttonRadius === '18px' && snap.inputRadius === '4px' &&
         snap.inputHeight >= 40 && snap.openPanelDisplay !== 'none';
-    check('wide task view uses the native Chrome toolbar/typography/control metrics (56px bar, 22px/500 title, Segoe UI, underlined tab, pill buttons, 4px inputs)',
-          taskOk, JSON.stringify({headerH: snap.headerH, titleSize: snap.titleSize, titleWeight: snap.titleWeight,
+    check('wide task view uses the native Chrome toolbar/typography/control metrics (56px bar with single tab row, no duplicate title, Segoe UI, underlined tab, filled pill primary button, 4px inputs)',
+          taskOk, JSON.stringify({headerH: snap.headerH, activeTab: snap.activeTabText,
+                                  visibleHeading: snap.hasVisiblePageHeading,
                                   font: snap.titleFont.slice(0, 40), underline: snap.tabUnderline,
                                   buttonRadius: snap.buttonRadius, inputRadius: snap.inputRadius,
                                   inputHeight: snap.inputHeight, overflow: snap.docOverflow}));
@@ -253,7 +252,8 @@ async function main() {
     snap = await waitUi(c, (s) => s.viewSettingsShown && s.settingsDisplay === 'grid' && s.panelRect[2] > 0);
     const cols = String(snap.settingsCols).split(/\s+/).filter(Boolean);
     const settingsOk = snap.viewSettingsShown && snap.settingsDisplay === 'grid' &&
-        snap.titleText === '设置' && snap.searchVisible === true &&
+        snap.hasVisiblePageHeading === false && snap.activeTabText === '设置' &&
+        snap.searchVisible === true &&
         cols.length === 2 && cols[0] === '266px' && cols[1] === '680px' &&
         snap.settingsGap === '92px' && snap.navPosition === 'sticky' &&
         snap.navRect[0] === 0 && snap.navRect[2] === 266 && snap.navCount === 12 &&
@@ -266,11 +266,11 @@ async function main() {
         snap.panelPadding === '20px 24px' && snap.panelBg !== 'rgba(0, 0, 0, 0)' &&
         snap.settingsH2Size === '16px' && snap.settingsH2Weight === '500' &&
         snap.settingsInputRadius === '4px' && snap.settingsInputHeight === 40 &&
-        snap.saveButtonRadius === '20px';
-    check('wide settings view matches chrome://settings geometry: flush-left 266px sticky nav with icons, 92px gap, 680px card column at x=358 with flat borderless cards, header search and 设置 title',
+        snap.saveButtonRadius === '18px';
+    check('wide settings view matches chrome://settings geometry: flush-left 266px sticky nav with icons, 92px gap, 680px card column at x=358 with flat borderless cards, header search and no duplicate title',
           settingsOk, JSON.stringify({cols: snap.settingsCols, gap: snap.settingsGap, nav: snap.navRect,
                                       navIcons: snap.navIconCount, searchVisible: snap.searchVisible,
-                                      title: snap.titleText, navActive: snap.navActive,
+                                      visibleHeading: snap.hasVisiblePageHeading, navActive: snap.navActive,
                                       panel: snap.panelRect, panelBg: snap.panelBg,
                                       panelBorder: snap.panelBorderWidth, panelPadding: snap.panelPadding,
                                       h2: snap.settingsH2Size + '/' + snap.settingsH2Weight,
@@ -329,14 +329,15 @@ async function main() {
     await sleep(400);
     snap = await waitUi(c, (s) => s.w === 360 && s.settingsDisplay === 'grid' && s.panelRect[2] <= 344);
     const narrowCols = String(snap.settingsCols).split(/\s+/).filter(Boolean);
-    const narrowSettingsOk = snap.headerH === 40 && snap.titleText === '设置' &&
+    const narrowSettingsOk = snap.headerH === 40 && snap.hasVisiblePageHeading === false &&
+        snap.activeTabText === '设置' &&
         snap.openPanelDisplay === 'none' && snap.searchVisible === false &&
         snap.docOverflow <= 1 && narrowCols.length === 1 &&
         snap.navFlexDirection === 'row' && snap.navScrollable &&
         snap.navRect[2] <= 344 && snap.navFirstH === 30 &&
         snap.panelRect[2] <= 344 && snap.panelRadius === '8px' &&
         snap.panelBorderWidth === '0px' && snap.tabsRight <= 360;
-    check('narrow settings view uses the 40px side-panel bar (title 设置, search hidden), horizontal icon chip strip, fits cards in 360px with zero horizontal overflow',
+    check('narrow settings view uses the 40px side-panel bar (single tab row, search hidden), horizontal icon chip strip, fits cards in 360px with zero horizontal overflow',
           narrowSettingsOk, JSON.stringify({w: snap.w, headerH: snap.headerH, overflow: snap.docOverflow,
                                            cols: snap.settingsCols, navDir: snap.navFlexDirection,
                                            navScrollable: snap.navScrollable, navRect: snap.navRect,
@@ -344,21 +345,22 @@ async function main() {
                                            panelBorder: snap.panelBorderWidth,
                                            openPanel: snap.openPanelDisplay, searchVisible: snap.searchVisible,
                                            searchDisplay: snap.searchDisplay, searchHidden: snap.searchHiddenAttr,
-                                           navFirstH: snap.navFirstH,
-                                           tabsRight: snap.tabsRight, title: snap.titleText}));
+                                           navFirstH: snap.navFirstH, activeTab: snap.activeTabText,
+                                           tabsRight: snap.tabsRight}));
 
     // 5) Narrow task view fits too.
     await c.ev(`(() => { document.querySelector('#tab-task').click(); window.scrollTo(0, 0); return true; })()`);
     await sleep(350);
     snap = await waitUi(c, (s) => !s.viewSettingsShown);
-    const narrowTaskOk = snap.headerH === 40 && snap.titleText === '任务' &&
+    const narrowTaskOk = snap.headerH === 40 && snap.hasVisiblePageHeading === false &&
+        snap.activeTabText === '任务' &&
         snap.openPanelDisplay === 'none' && snap.searchVisible === false &&
         snap.docOverflow <= 1 && snap.tabsRight <= 360 &&
-        snap.buttonRadius === '20px' && snap.inputRadius === '4px';
-    check('narrow task view uses the 40px side-panel bar (title 任务, search hidden), fits its tabs/controls in 360px and has no horizontal overflow',
+        snap.buttonRadius === '18px' && snap.inputRadius === '4px';
+    check('narrow task view uses the 40px side-panel bar (single tab row, search hidden), fits its tabs/controls in 360px and has no horizontal overflow',
           narrowTaskOk, JSON.stringify({headerH: snap.headerH, overflow: snap.docOverflow,
                                         tabsRight: snap.tabsRight, buttonRadius: snap.buttonRadius,
-                                        inputRadius: snap.inputRadius, title: snap.titleText}));
+                                        inputRadius: snap.inputRadius, activeTab: snap.activeTabText}));
 
     const failed = checks.filter((x) => !x.ok);
     log(`summary: ${checks.length - failed.length}/${checks.length} checks passed`);
