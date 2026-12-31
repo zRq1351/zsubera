@@ -1,0 +1,274 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index a346020b46bd2..6edbb95c41f9a 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -49,6 +49,8 @@ constexpr char kSnapshotExpression[] = R"JS((function() {
+       return out;
+     };
+     var body = deepText(document, 0);
++    var pageOff = 0;
++    var pageTake = 6000;
+     var elements = [];
+     var INTERACTIVE = 'a[href], button, input, select, textarea, ' +
+         '[role="button"], [role="link"], [role="checkbox"], [role="tab"], ' +
+@@ -286,11 +288,35 @@ constexpr char kSnapshotExpression[] = R"JS((function() {
+     for (var m = 0; m < found.length && elements.length < MAX_ELEMENTS; m++) {
+       elements.push(found[m].item);
+     }
++    var bodyStr = body || '';
++    var totalChars = bodyStr.length;
++    var off = Math.max(0, Math.min(totalChars, pageOff | 0));
++    if (off > 0 && off < totalChars) {
++      var cc0 = bodyStr.charCodeAt(off);
++      if (cc0 >= 0xDC00 && cc0 <= 0xDFFF) { off--; }
++    }
++    var take = Math.max(200, Math.min(20000, pageTake | 0));
++    var end = Math.min(totalChars, off + take);
++    if (end > off && end < totalChars) {
++      var cc1 = bodyStr.charCodeAt(end - 1);
++      if (cc1 >= 0xD800 && cc1 <= 0xDBFF) { end--; }
++    }
++    var slice = bodyStr.slice(off, end);
++    var se = document.scrollingElement || document.documentElement;
++    var hasMore = end < totalChars;
+     return JSON.stringify({
+       url: location.href,
+       title: document.title,
+       ready: document.readyState,
+-      text: (body || '').slice(0, 8000),
++      text: slice,
++      text_total_chars: totalChars,
++      text_offset: off,
++      text_chars_returned: slice.length,
++      has_more_text: hasMore,
++      next_text_offset: hasMore ? end : 0,
++      scroll_y: se ? Math.round(se.scrollTop) : 0,
++      page_height: se ? se.scrollHeight : 0,
++      viewport_height: window.innerHeight || 0,
+       elements: elements,
+       elements_truncated: found.length > elements.length,
+       iframes: frameInfos.slice(0, 10)
+@@ -370,7 +396,7 @@ std::string WithResolver(const std::string& expression) {
+ }
+ 
+ // Bounds the size of the text handed back to the model.
+-constexpr size_t kMaxPageTextChars = 8000;
++constexpr size_t kMaxPageTextChars = 48000;
+ 
+ // Dry-run inspection for the M2 write guardrails. It never mutates the page;
+ // it only reads what a click/fill would target so the policy layer can build a
+@@ -1402,7 +1428,22 @@ void AgentCdpSession::Navigate(const std::string& url,
+ }
+ 
+ void AgentCdpSession::ReadPage(ResultCallback callback) {
+-  SendCommand("Runtime.evaluate", MakeEvaluateParams(kSnapshotExpression),
++  ReadPage(0, 6000, std::move(callback));
++}
++
++void AgentCdpSession::ReadPage(int text_offset,
++                               int max_chars,
++                               ResultCallback callback) {
++  std::string expression = ReplaceOnce(
++      kSnapshotExpression, "var pageOff = 0;",
++      base::StrCat({"var pageOff = ", base::NumberToString(std::max(0, text_offset)),
++                    ";"}));
++  expression = ReplaceOnce(
++      expression, "var pageTake = 6000;",
++      base::StrCat({"var pageTake = ",
++                    base::NumberToString(std::clamp(max_chars, 200, 20000)),
++                    ";"}));
++  SendCommand("Runtime.evaluate", MakeEvaluateParams(expression),
+               base::BindOnce(&AgentCdpSession::OnSnapshot,
+                              weak_factory_.GetWeakPtr(), std::move(callback)));
+ }
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index df52164c20399..18458717d7ddf 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -52,8 +52,13 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // returns {url, title, ready, text} for the loaded page.
+   void Navigate(const std::string& url, ResultCallback callback);
+ 
+-  // Reads {url, title, ready, text} from the current page.
++  // Reads {url, title, ready, text} from the current page (first 6000 UTF-16
++  // chars by default; new snapshots also carry text_total_chars / text_offset /
++  // text_chars_returned / has_more_text / next_text_offset metadata).
+   void ReadPage(ResultCallback callback);
++  // Paged read of the full-document text starting at UTF-16 offset `text_offset`
++  // and taking up to `max_chars` UTF-16 characters (0.30.5).
++  void ReadPage(int text_offset, int max_chars, ResultCallback callback);
+ 
+   // Smart page suggestions (0.30.0): read-only local page feature scan used to
+   // propose one-click tasks (summarize / extract table / analyze price /
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 05ac22acfd0c9..5d46eee0a45a1 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -98,15 +98,34 @@ base::ListValue BuildTools() {
+     tools.Append(std::move(tool));
+   }
+   {
++    base::DictValue props;
++    props.Set("offset",
++              base::DictValue()
++                  .Set("type", "integer")
++                  .Set("description",
++                       "正文起始字符偏移（UTF-16 字符索引，默认 0）。续读时传入"
++                       "上一次返回的 next_text_offset 即可从断点继续读，不会"
++                       "从头重复。"));
++    props.Set("max_chars",
++              base::DictValue()
++                  .Set("type", "integer")
++                  .Set("description",
++                       "本次最多返回多少个正文字符（默认 6000，范围 500–12000）；"
++                       "实际返回量以 text_chars_returned 为准。"));
+     base::DictValue schema;
+     schema.Set("type", "object");
+-    schema.Set("properties", base::DictValue());
++    schema.Set("properties", std::move(props));
+     base::DictValue fn;
+     fn.Set("name", "read_page");
+     fn.Set("description",
+-           "读取当前受控标签页的标题、网址、正文文本与可见交互元素列表 elements"
++           "读取当前受控标签页正文（整页 innerText 片段，含可见同源 iframe 文"
++           "本，不限于屏幕可见区域）、标题、网址与可见交互元素列表 elements"
+            "（每项含 selector/tag/text，链接含 href，输入控件含 type/value；"
+-           "selector 可直接用于 click/fill/select_option）（只读）。");
++           "selector 可直接用于 click/fill/select_option）（只读）。支持可选"
++           " offset 与 max_chars 分页：返回 text_total_chars（全文总字符数）、"
++           "text_offset、text_chars_returned、has_more_text 与 next_text_offset；"
++           "当 has_more_text=true 时用 offset=next_text_offset 继续读下一段，不"
++           "要反复从头 read_page。滚动加载出新内容后可重新读取最新总字符数再续读。");
+     fn.Set("parameters", std::move(schema));
+     base::DictValue tool;
+     tool.Set("type", "function");
+@@ -154,8 +173,10 @@ base::ListValue BuildTools() {
+            "在当前受控页面正文中查找包含指定文本的片段（只读：不滚动、不点击、"
+            "不改页面）。返回 {ok, query, total_matches, returned, truncated, "
+            "title, url, matches:[{index, before, match, after}]}，最多返回前 8 条"
+-           "匹配及其上下文。当 read_page 的正文被截断或页面很长时，用它定位"
+-           "关键词、规格或条款，再围绕匹配处继续 read_page 或操作。");
++            "匹配及其上下文。当 read_page 的正文只读到一部分或页面很长时，"
++            "用它定位关键词、规格或条款；返回的 matches[].index 就是该词在页"
++            "面正文中的字符偏移，可直接把 offset=max(0, index-100) 传给 "
++            "read_page 读取匹配前后的完整段落。");
+     fn.Set("parameters", std::move(schema));
+     base::DictValue tool;
+     tool.Set("type", "function");
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index a764fdd21bcf8..adc9b72a2ffc3 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -317,6 +317,40 @@ std::string ClipUtf8(const std::string& text, size_t max_bytes) {
+   return text.substr(0, Utf8Boundary(text, max_bytes));
+ }
+ 
++// Keeps serialized paged-snapshot JSON well below kMaxToolContentChars so the
++// generic size guard never slices through JSON or truncates trailing
++// `elements`. When `text` must be narrowed to fit, metadata fields are updated
++// to match the exact slice so the next `offset` resumes without gaps/overlap.
++constexpr size_t kSnapshotToolJsonBudgetBytes = 13800;
++
++base::DictValue FitSnapshotToJsonBudget(const base::DictValue& result) {
++  base::DictValue out = result.Clone();
++  const std::string* text = out.FindString("text");
++  if (!text || !out.FindInt("text_total_chars")) {
++    return out;
++  }
++  std::string serialized = base::WriteJson(out).value_or("{}");
++  if (serialized.size() <= kSnapshotToolJsonBudgetBytes) {
++    return out;
++  }
++  const size_t overflow = serialized.size() - kSnapshotToolJsonBudgetBytes;
++  const size_t old_bytes = text->size();
++  const size_t keep_bytes =
++      old_bytes > overflow + 512 ? (old_bytes - overflow - 512) : 0;
++  std::string trimmed = ClipUtf8(*text, keep_bytes);
++  const int offset = out.FindInt("text_offset").value_or(0);
++  const int total = out.FindInt("text_total_chars").value_or(0);
++  const int returned_chars =
++      static_cast<int>(base::UTF8ToUTF16(trimmed).size());
++  out.Set("text", trimmed);
++  out.Set("text_chars_returned", returned_chars);
++  const bool has_more = (offset + returned_chars) < total;
++  out.Set("has_more_text", has_more);
++  out.Set("next_text_offset", has_more ? (offset + returned_chars) : 0);
++  out.Set("text_budget_trimmed", true);
++  return out;
++}
++
+ std::optional<double> GetNumber(const base::DictValue& dict,
+                                 const char* key) {
+   if (std::optional<double> value = dict.FindDouble(key)) {
+@@ -9850,9 +9884,24 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+     return;
+   }
+   if (tool_call.name == "read_page") {
+-    AddTrace("action", "read_page", "读取当前页面");
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    auto readIntArg = [&](const char* key, int def) {
++      if (!args) return def;
++      if (auto v = args->FindInt(key)) return *v;
++      if (auto d = args->FindDouble(key)) return static_cast<int>(*d);
++      return def;
++    };
++    const int text_offset = std::max(0, readIntArg("offset", 0));
++    const int max_chars = std::clamp(readIntArg("max_chars", 6000), 500, 12000);
++    AddTrace("action", "read_page",
++             text_offset > 0 ? base::StrCat({"读取正文（从字符 ",
++                                             base::NumberToString(text_offset),
++                                             " 起）"})
++                             : std::string("读取当前页面"));
+     SetStatus("正在读取当前页面");
+-    cdp_->ReadPage(base::BindOnce(&AgentService::OnToolDone,
++    cdp_->ReadPage(text_offset, max_chars,
++                   base::BindOnce(&AgentService::OnToolDone,
+                                   weak_factory_.GetWeakPtr(), tool_call));
+     return;
+   }
+@@ -11134,7 +11183,8 @@ void AgentService::OnToolDone(const AgentToolCall& tool_call,
+     // Page data is untrusted: redact sensitive patterns in every string value
+     // before the result ever reaches the model (or the saved trace/report).
+     base::Value redacted =
+-        RedactSensitiveValue(base::Value(result.Clone()), &redactions);
++        RedactSensitiveValue(base::Value(FitSnapshotToJsonBudget(result)),
++                             &redactions);
+     const bool page_derived = IsPageDerivedTool(tool_call.name);
+     std::string redacted_json = base::WriteJson(redacted).value_or("{}");
+     if (page_derived) {
+@@ -11240,7 +11290,20 @@ void AgentService::OnToolDone(const AgentToolCall& tool_call,
+   base::DictValue tool_message;
+   tool_message.Set("role", "tool");
+   tool_message.Set("tool_call_id", tool_call.id);
+-  tool_message.Set("content", Truncate(content, kMaxToolContentChars));
++  std::string tool_content = std::move(content);
++  if (tool_content.size() > kMaxToolContentChars) {
++    // Never emit broken JSON (raw byte cut + suffix) into a tool message.
++    base::DictValue compact;
++    compact.Set("ok", ok);
++    compact.Set("truncated", true);
++    compact.Set("preview",
++                ClipUtf8(tool_content, kMaxToolContentChars / 2));
++    compact.Set("note",
++                "工具结果过大，已压缩为合法 JSON 预览；请使用分页参数或缩小"
++                "范围后分段读取。");
++    tool_content = base::WriteJson(compact).value_or("{\"truncated\":true}");
++  }
++  tool_message.Set("content", std::move(tool_content));
+   messages_.Append(std::move(tool_message));
+   // Vision (Unreleased): attach a captured screenshot only after every tool
+   // result of the current assistant batch has been appended, so the
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 95fc16d691c0c..38f82a21ac6f6 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.4";
++inline constexpr char kZsuberaVersion[] = "0.30.5";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
