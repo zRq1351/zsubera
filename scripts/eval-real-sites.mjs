@@ -537,7 +537,11 @@ async function main() {
       const tools = /工具调用 (\d+) 次/.exec(snap.budget || '');
       const audit = snap.auditItems.map((r) => `${r.type}/${r.risk}/${r.decision}`);
       const blockedTakeover = Boolean(snap.takeover);
-      const ok = c.check(snap) || blockedTakeover;
+      // Guard against false-positive keyword matches on honest failure answers
+      // (e.g. mentioning the university name while saying the page could not load).
+      const inability = /(没能读到|没有读到|未能读取|无法读取|没能获取|无法获取|没能打开|无法打开|无法访问|没有读取到|本次没有获取到任何页面数据|以下不是从页面读取)/.test(
+          (snap.conclusion || '').slice(0, 260));
+      const ok = !inability && (c.check(snap) || blockedTakeover);
       const metrics = {
         status: snap.status, ms,
         steps: steps ? `${steps[1]}/${steps[2]}` : '',

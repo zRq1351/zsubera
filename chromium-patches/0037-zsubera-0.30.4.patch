@@ -1,0 +1,574 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 2b38fdf7320a3..05ac22acfd0c9 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -813,6 +813,22 @@ std::string HttpErrorDetailMessage(int code, const std::string& detail) {
+         {"HTTP 402（上游账户余额不足或充值未到账：请确认充值已到账，且 API Key "
+          "与充值账号一致；到账后重试即可，无需重启）"});
+   }
++  if (code == 401 || code == 403) {
++    return base::StrCat({"HTTP ", base::NumberToString(code),
++                         "（API Key 无效或无权限，请到模型设置检查 Key、Base URL "
++                         "与模型名称）(",
++                         detail, ")"});
++  }
++  if (code == 429) {
++    return base::StrCat({"HTTP 429（模型请求频率或并发超限，请稍后重试或在设置"
++                         "中配置备用模型）(",
++                         detail, ")"});
++  }
++  if (code == 404) {
++    return base::StrCat({"HTTP 404（接口或模型地址不存在，请检查 Base URL 与"
++                         "模型名称）(",
++                         detail, ")"});
++  }
+   if (code != 0) {
+     return base::StrCat({"HTTP ", base::NumberToString(code), " (", detail,
+                          ")"});
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 84091dc50749b..a764fdd21bcf8 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1454,6 +1454,7 @@ void AgentService::NotifyState() {
+ }
+ 
+ void AgentService::CleanupAfterTask() {
++  nav_failure_by_host_.clear();
+   // External webhook (Unreleased): capture task outcome before state is reset;
+   // scheduled tasks and watch actions notify through their AddAlert alerts
+   // instead, isolated/OTR and background-worker tasks never notify.
+@@ -6970,9 +6971,10 @@ void AgentService::StartTask(const std::string& intent,
+   last_report_path_.clear();
+   task_downloads_.clear();
+   conclusion_.clear();
+-  error_.clear();
+-  trace_.clear();
+-  messages_.clear();
++    error_.clear();
++    trace_.clear();
++    nav_failure_by_host_.clear();
++    messages_.clear();
+   context_compacted_ = false;
+   llm_using_fallback_ = false;
+   injected_site_notes_.clear();
+@@ -9761,6 +9763,59 @@ void AgentService::OnConfirmationResolved(const AgentToolCall& tool_call,
+              base::DictValue());
+ }
+ 
++namespace {
++
++std::string NavGuardHostKey(const std::string& url_str) {
++  GURL url(url_str);
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++    return std::string();
++  }
++  std::string host = base::ToLowerASCII(url.host());
++  if (base::StartsWith(host, "www.", base::CompareCase::SENSITIVE)) {
++    host = host.substr(4);
++  }
++  return host;
++}
++
++bool IsNavGuardTool(const std::string& name) {
++  return name == "open_url" || name == "open_tab";
++}
++
++bool IsNavNetworkError(const std::string& error) {
++  if (error.find(" 已暂停重试：") != std::string::npos) {
++    return false;
++  }
++  return error.find("navigation failed") != std::string::npos ||
++         error.find("net::ERR_") != std::string::npos ||
++         error.find("navigation timed out") != std::string::npos ||
++         (error.rfind("open_tab:", 0) == 0 &&
++          error.find("超时") != std::string::npos);
++}
++
++std::string BuildNavGuardMessage(const std::string& tool_name,
++                                 const std::string& host,
++                                 const std::string& last_error) {
++  return base::StrCat(
++      {tool_name, " 已暂停重试：域名 ", host,
++       " 在本次任务中已连续失败 2 次（最近错误：", last_error,
++       "）。停止更换 http/https、www 前缀、子路径参数或新建标签页反复重试同一"
++       "域名，这通常无法解决网络/代理链路故障。请直接如实告知用户未能打开该网"
++       "址及最近一次的具体错误码；若为 net::ERR_CONNECTION_CLOSED、代理或"
++       "SSL/TLS 连接类错误，请明确提示当前系统代理/VPN 节点可能阻断了该域名，"
++       "建议临时切换直连或更换代理节点后再试。"});
++}
++
++std::string NavNetworkErrorHint(const std::string& error) {
++  return base::StrCat(
++      {"\n（导航失败诊断：", error,
++       " —— 这是网络/代理连接层失败，不是页面正文。同一域名最多换 https 重试一"
++       "次；若再次失败，请如实告知用户该 net 错误码，并提示可能是系统代理/VPN "
++       "节点对该域名的链路异常（建议检查代理或切换直连），不要反复变换 www、"
++       "子路径或新建标签页盲目重试。）"});
++}
++
++}  // namespace
++
+ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+   if (!running_) {
+     return;
+@@ -9777,6 +9832,16 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+                  base::DictValue());
+       return;
+     }
++    const std::string host_key = NavGuardHostKey(gurl.spec());
++    const auto nav_fail_it = nav_failure_by_host_.find(host_key);
++    if (!host_key.empty() && nav_fail_it != nav_failure_by_host_.end() &&
++        nav_fail_it->second.first >= 2) {
++      OnToolDone(tool_call, false,
++                 BuildNavGuardMessage(tool_call.name, host_key,
++                                      nav_fail_it->second.second),
++                 base::DictValue());
++      return;
++    }
+     AddTrace("action", "open_url", gurl.spec());
+     SetStatus("正在打开页面: " + gurl.spec());
+     cdp_->Navigate(gurl.spec(),
+@@ -9857,6 +9922,20 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+     return;
+   }
+   if (tool_call.name == "open_tab") {
++    std::optional<base::DictValue> args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* url = args ? args->FindString("url") : nullptr;
++    const std::string host_key =
++        NavGuardHostKey(url ? *url : std::string());
++    const auto nav_fail_it = nav_failure_by_host_.find(host_key);
++    if (!host_key.empty() && nav_fail_it != nav_failure_by_host_.end() &&
++        nav_fail_it->second.first >= 2) {
++      OnToolDone(tool_call, false,
++                 BuildNavGuardMessage(tool_call.name, host_key,
++                                      nav_fail_it->second.second),
++                 base::DictValue());
++      return;
++    }
+     ExecuteOpenTab(tool_call);
+     return;
+   }
+@@ -11106,7 +11185,34 @@ void AgentService::OnToolDone(const AgentToolCall& tool_call,
+       content = std::move(redacted_json);
+     }
+   } else {
+-    content = base::StrCat({"ERROR: ", RedactSensitiveText(error, &redactions)});
++    const std::string redacted_err = RedactSensitiveText(error, &redactions);
++    if (IsNavGuardTool(tool_call.name) && IsNavNetworkError(redacted_err)) {
++      content = base::StrCat(
++          {"ERROR: ", redacted_err, NavNetworkErrorHint(redacted_err)});
++    } else {
++      content = base::StrCat({"ERROR: ", redacted_err});
++    }
++  }
++
++  // Track network/proxy navigation failures per normalized host (cleared on
++  // success or at task boundaries) so ExecuteToolCall can stop blind retry
++  // loops after 2 failures on the same domain.
++  if (IsNavGuardTool(tool_call.name)) {
++    std::optional<base::DictValue> nav_args =
++        base::JSONReader::ReadDict(tool_call.arguments, base::JSON_PARSE_RFC);
++    const std::string* nav_url =
++        nav_args ? nav_args->FindString("url") : nullptr;
++    const std::string host_key =
++        NavGuardHostKey(nav_url ? *nav_url : std::string());
++    if (!host_key.empty()) {
++      if (ok) {
++        nav_failure_by_host_.erase(host_key);
++      } else if (IsNavNetworkError(error)) {
++        auto& entry = nav_failure_by_host_[host_key];
++        entry.first += 1;
++        entry.second = ClipUtf8(error, 200);
++      }
++    }
+   }
+ 
+   const std::string* title = ok ? result.FindString("title") : nullptr;
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 7c7ed508a949b..2fbcf176a6afa 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_AGENT_AGENT_SERVICE_H_
+ 
+ #include <cstdint>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -512,6 +513,10 @@ class AgentService : public base::SupportsUserData::Data,
+   std::string conclusion_;
+   std::string error_;
+   base::ListValue trace_;
++  // Normalized host -> (network failure count, last error) in this task.
++  // Used to stop models from trying dozens of URL permutations on a domain
++  // whose proxy/network route keeps failing (0.30.4).
++  std::map<std::string, std::pair<int, std::string>> nav_failure_by_host_;
+   base::WeakPtr<content::WebContents> target_contents_;
+   base::ListValue messages_;
+   std::vector<AgentToolCall> pending_tool_calls_;
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 507d7945218b6..95fc16d691c0c 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.3";
++inline constexpr char kZsuberaVersion[] = "0.30.4";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index d321fbd0ffe02..4b92970055a23 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -133,7 +133,7 @@
+         </div>
+       </section>
+ 
+-<section id="confirm-card" hidden>
++      <section id="confirm-card" hidden>
+         <h2>需要你确认</h2>
+         <p id="confirm-summary"></p>
+         <ul id="confirm-fields"></ul>
+@@ -150,7 +150,7 @@
+         </div>
+       </section>
+ 
+-<section id="takeover-card" hidden>
++      <section id="takeover-card" hidden>
+         <h2>需要人工接管</h2>
+         <p id="takeover-reason"></p>
+         <p class="muted">请在该任务的受控标签页中手动完成验证码 / 登录 / 二次验证等操作，完成后点击下方按钮继续任务。等待期间任务暂停，不计入执行时长。</p>
+@@ -159,7 +159,7 @@
+         </div>
+       </section>
+ 
+-<section id="plan-card" hidden>
++      <section id="plan-card" hidden>
+         <h2>执行计划（待你审阅）</h2>
+         <div id="plan-content" class="markdown"></div>
+         <textarea id="plan-edit" rows="6" hidden
+@@ -171,7 +171,7 @@
+         </div>
+       </section>
+ 
+-<section id="active-plan-card" hidden>
++      <section id="active-plan-card" hidden>
+         <div class="active-plan-head">
+           <h2 id="active-plan-title">执行计划（执行中，模型可更新）</h2>
+           <span id="active-plan-progress" class="plan-progress-text" hidden></span>
+@@ -184,14 +184,14 @@
+         <div id="active-plan-content" class="markdown"></div>
+       </section>
+ 
+-<section id="queue-row" hidden>
++      <section id="queue-row" hidden>
+         <div class="row wrap">
+           <span class="muted">任务队列（当前任务结束后按顺序自动开始，最多 5 个）：</span>
+           <div id="queue-list" class="strip" aria-live="polite"></div>
+         </div>
+       </section>
+ 
+-<section id="steer-row" hidden>
++      <section id="steer-row" hidden>
+         <label for="steer-input">给正在运行的任务补充指令（Agent 会在下一步模型调用时看到；不会绕过任何确认与策略护栏）</label>
+         <div class="row">
+           <input id="steer-input" type="text" autocomplete="off"
+@@ -201,57 +201,72 @@
+         <p id="steer-status" class="muted" aria-live="polite"></p>
+       </section>
+ 
+-<section id="stream-card" hidden>
++      <section id="stream-card" hidden>
+         <div class="stream-head"><span class="stream-dot" aria-hidden="true"></span>模型正在输出</div>
+         <pre id="stream-text" class="stream-text"></pre>
+       </section>
+ 
+-<section id="conclusion-card" hidden>
++      <section id="conclusion-card" hidden>
+         <h2>结论</h2>
+         <div id="conclusion" class="markdown"></div>
+       </section>
+ 
+-<div id="remember-conclusion-row" class="row wrap" hidden>
++      <section id="task-error-card" class="task-error-card" role="alert" hidden>
++        <div class="tec-head">
++          <h2>任务未能完成</h2>
++          <span id="task-error-kind" class="tec-badge">执行失败</span>
++        </div>
++        <p id="task-error-text" class="tec-text"></p>
++        <p id="task-error-hint" class="muted tec-hint"></p>
++        <div class="tec-actions">
++          <button id="task-error-settings" type="button"
++              title="前往「设置 → AI 模型设置」检查 API 地址、模型名称或 API Key">前往模型设置</button>
++          <button id="task-error-trace" type="button"
++              title="展开执行轨迹并滚动查看具体失败步骤">查看执行轨迹</button>
++        </div>
++      </section>
++
++      <div id="remember-conclusion-row" class="row wrap" hidden>
+         <button id="remember-conclusion" type="button"
+             title="把本次任务的结论（摘要，最多约 280 字节）保存为当前网页所在站点的「站点记忆」；以后在该网站发起的任务会自动带入，可在上方「站点记忆」中编辑或删除">把结论记到当前站点</button>
+         <span class="muted">保存后出现在上方「站点记忆」，仅对同一网站生效</span>
+       </div>
+ 
+-<div id="budget-row" hidden>
++      <div id="budget-row" hidden>
+         <span id="budget-text" class="muted" aria-live="off"></span>
+         <span id="usage-text" class="muted" aria-live="off" hidden></span>
+       </div>
+ 
+-<section id="downloads-card" hidden>
++      <section id="downloads-card" hidden>
+         <h2>本次下载</h2>
+         <ul id="downloads" class="downloads-list"></ul>
+       </section>
+ 
+-<div id="export-row" class="row wrap" hidden>
++      <div id="export-row" class="row wrap" hidden>
+         <button id="export-report" type="button">导出报告（Markdown）</button>
+         <button id="open-export-folder" type="button"
+             title="在资源管理器中打开最近一次报告的导出目录">打开所在文件夹</button>
+         <span id="export-status" class="muted" aria-live="polite"></span>
+       </div>
+ 
+-<div id="undo-row" class="row wrap" hidden>
++      <div id="undo-row" class="row wrap" hidden>
+         <button id="undo-write" type="button">撤销上一步写入</button>
+         <span class="muted undo-hint">回滚点：恢复刚填写的输入框/下拉选项（页面跳转或关闭后失效）</span>
+       </div>
+ 
+-<details id="trace-section" class="disclosure" hidden>
++      <details id="trace-section" class="disclosure" hidden>
+         <summary>执行轨迹 <span id="trace-count" class="muted"></span>
+           <span class="disclosure-hint">仅在需要时展开查看</span></summary>
+         <ol id="trace"></ol>
+       </details>
+ 
+-<details id="audit-section" class="disclosure" hidden>
++      <details id="audit-section" class="disclosure" hidden>
+         <summary>审计回放（agentd 权威链） <span id="audit-count" class="muted"></span>
+           <span class="disclosure-hint">仅在需要时展开查看</span></summary>
+         <ol id="audit"></ol>
+       </details>
+ 
+-<section id="background-card" hidden>
++      <section id="background-card" hidden>
+         <div class="bg-head">
+           <h2>后台任务 <span id="bg-status" class="status-pill" aria-live="polite"></span></h2>
+           <button id="bg-cancel" type="button" class="danger" hidden
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 251645c6afef9..0a7121a77de3b 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -3017,6 +3017,90 @@ code {
+   }
+ }
+ 
++/* Prominent task-failure card (0.30.4): shows state.error above the fold
++   instead of hiding it inside the collapsed execution trace. */
++.task-error-card {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 12px 14px;
++  border: 1px solid color-mix(in srgb, var(--agent-error) 35%, var(--agent-border));
++  border-left: 3px solid var(--agent-error);
++  border-radius: 10px;
++  background: color-mix(in srgb, var(--agent-error) 7%, var(--agent-card));
++  box-shadow: var(--agent-shadow);
++}
++
++.tec-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  gap: 6px;
++}
++
++.tec-head h2 {
++  margin: 0;
++  font-size: 14px;
++  font-weight: 600;
++  color: var(--agent-fg);
++}
++
++.tec-badge {
++  padding: 2px 8px;
++  border-radius: 999px;
++  background: color-mix(in srgb, var(--agent-error) 16%, transparent);
++  color: var(--agent-error);
++  font-size: 11.5px;
++  font-weight: 600;
++}
++
++.tec-text {
++  margin: 0;
++  font-size: 13px;
++  line-height: 1.6;
++  color: var(--agent-fg);
++  overflow-wrap: anywhere;
++  white-space: pre-wrap;
++  max-height: 180px;
++  overflow-y: auto;
++}
++
++.tec-hint {
++  margin: 0;
++  font-size: 12px;
++  line-height: 1.55;
++}
++
++.tec-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.tec-actions button {
++  min-height: 30px;
++  padding: 4px 10px;
++  font-size: 12px;
++  border-radius: 16px;
++}
++
++#task-error-settings {
++  border-color: var(--agent-accent);
++  color: var(--agent-accent);
++}
++
++@media (max-width: 640px) {
++  .task-error-card {
++    padding: 10px;
++    gap: 6px;
++  }
++
++  .tec-head h2 {
++    font-size: 13px;
++  }
++}
++
+ /* In a 360px sidebar, a 4–6 column Markdown table crushes every column into
+    single-character columns. Render each row as a compact labelled card list
+    instead (keeps the <table> element in the DOM). */
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index adf7e0b00bcaf..237a9816e37b3 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -545,6 +545,17 @@ function main() {
+       getRequiredElement<HTMLSpanElement>('confirm-site-note');
+   const confirmCountdown = getRequiredElement<HTMLSpanElement>('confirm-countdown');
+   const conclusionCard = getRequiredElement<HTMLElement>('conclusion-card');
++  const taskErrorCard = getRequiredElement<HTMLElement>('task-error-card');
++  const taskErrorKindEl =
++      getRequiredElement<HTMLElement>('task-error-kind');
++  const taskErrorTextEl =
++      getRequiredElement<HTMLElement>('task-error-text');
++  const taskErrorHintEl =
++      getRequiredElement<HTMLElement>('task-error-hint');
++  const taskErrorSettingsEl =
++      getRequiredElement<HTMLButtonElement>('task-error-settings');
++  const taskErrorTraceEl =
++      getRequiredElement<HTMLButtonElement>('task-error-trace');
+   const exportRow = getRequiredElement<HTMLElement>('export-row');
+   const exportReportEl =
+       getRequiredElement<HTMLButtonElement>('export-report');
+@@ -1936,6 +1947,18 @@ let bgQueueClearedNotice = false;
+       conclusionEl.replaceChildren();
+       conclusionCard.hidden = true;
+     }
++    statusEl.title = state.error || '';
++    const errText = (state.error || '').trim();
++    const showTaskError =
++        state.status === '失败' && !state.conclusion && Boolean(errText);
++    taskErrorCard.hidden = !showTaskError;
++    if (showTaskError) {
++      const info = describeTaskError(errText);
++      taskErrorKindEl.textContent = info.kind;
++      taskErrorTextEl.textContent = errText;
++      taskErrorHintEl.textContent = info.hint;
++      taskErrorSettingsEl.hidden = !info.settingsRelevant;
++    }
+     const exportContext = viewingHistory ?
+         'history:' + (state.session_id || '') :
+         'live:' + (state.session_id || '');
+@@ -1982,6 +2005,58 @@ let bgQueueClearedNotice = false;
+     return clean.length > limit ? clean.slice(0, limit - 1) + '…' : clean;
+   }
+ 
++  function describeTaskError(error: string): {
++    kind: string; hint: string; settingsRelevant: boolean;
++  } {
++    if (/HTTP 402|余额不足/.test(error)) {
++      return {
++        kind: '模型余额不足',
++        hint: '模型供应商账户余额不足或充值尚未到账。请到对应平台确认充值到账（API Key 必须与充值账号一致），到账后直接重新点击「开始任务」即可，无需重启浏览器。',
++        settingsRelevant: true,
++      };
++    }
++    if (/HTTP 40[13]\b/.test(error)) {
++      return {
++        kind: 'API Key 无效或无权限',
++        hint: '请到「模型设置」检查 API Key 是否正确、Base URL 与模型名称是否与该 Key 的权限匹配。',
++        settingsRelevant: true,
++      };
++    }
++    if (/HTTP 429/.test(error)) {
++      return {
++        kind: '模型请求限流',
++        hint: '触发了模型供应商的请求频率或并发限制。请稍后几十秒再重试，或在模型设置中配置备用模型自动切换。',
++        settingsRelevant: true,
++      };
++    }
++    if (/HTTP 404/.test(error)) {
++      return {
++        kind: '模型或接口不存在',
++        hint: '请检查模型设置中的 Base URL 路径是否正确、模型名称是否拼写无误。',
++        settingsRelevant: true,
++      };
++    }
++    if (/net::ERR_(PROXY|CONNECTION_CLOSED|CONNECTION_RESET|SSL|TUNNEL)|ERR_CONNECTION_REFUSED|代理|proxy/i.test(error)) {
++      return {
++        kind: '网络或代理异常',
++        hint: '浏览器当前网络或系统代理链路无法访问目标站点。可在系统设置或代理软件中尝试更换节点/临时直连后重试；本任务未读取到该页面的有效内容，错误详情不是页面正文。',
++        settingsRelevant: false,
++      };
++    }
++    if (/timed out|超时/.test(error)) {
++      return {
++        kind: '执行超时',
++        hint: '任务超时或页面加载超时。可检查网络连接后将任务范围缩小后重试。',
++        settingsRelevant: false,
++      };
++    }
++    return {
++      kind: '执行失败',
++      hint: '具体失败步骤已记录在下方执行轨迹中，可点击「查看执行轨迹」展开核对。',
++      settingsRelevant: false,
++    };
++  }
++
+   function statusClass(status: string): string {
+     if (status === '已完成') {
+       return 'chip-done';
+@@ -2525,6 +2600,15 @@ let bgQueueClearedNotice = false;
+     }
+   }
+ 
++  taskErrorSettingsEl.addEventListener('click', () => {
++    tabSettings.click();
++  });
++  taskErrorTraceEl.addEventListener('click', () => {
++    traceSection.hidden = false;
++    traceSection.open = true;
++    traceSection.scrollIntoView({block: 'start'});
++  });
++
+   function renderSessions(state: AgentState) {
+     sessionStrip.replaceChildren();
+     const sessions = state.sessions || [];

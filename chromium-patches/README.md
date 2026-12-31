@@ -1,7 +1,7 @@
 # Zsubera Chromium 薄 fork 补丁集（0.4.0 / 0.4.1 / 0.5.1 / 0.5.5 / 0.6.0 / 0.6.1 / 0.7.0 / 0.8.0 / 0.9.0 / 0.10.0 / 0.11.0 / 0.12.0 / 0.13.0 / 0.14.0）
 
 本目录保存 Zsubera 相对 Chromium 上游的全部源码改动，便于重建与升级上游时 rebase。
-`chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录三十六份补丁为准；
+`chromium/` 检出目录不入 git（见主仓 `.gitignore`），源码改动以本目录三十七份补丁为准；
 本地 `chromium/src` 仓库另有对应分支 `zsubera-0.4.0` 与 `zsubera-0.5.1` 可供 `git format-patch` / `git cherry-pick`。
 
 ## 基线
@@ -48,6 +48,7 @@
 | `0034-zsubera-0.30.1.patch` | 2 个文件，+25 / -8 | 0.30.1 更新安装修复：`agent_ui.cc` 的更新安装 PowerShell 辅助脚本改为等待主进程退出后再等待安装目录下所有 `chrome`/`Zsubera` 进程退出（最多 20 秒）；用 `Start-Process -PassThru -Wait` 运行安装器并检查退出码；成功（ExitCode 0）才删除已下载的 `Zsubera-<ver>-win64-Setup.exe` 并重新启动 `Zsubera.exe`（失败不重启，安装器错误日志保留在 `%TEMP%\zsubera-setup-error.log`）；安装目录末尾分隔符规范化。`agent_updater.h` `kZsuberaVersion = "0.30.1"`。基线 0.30.0 提交 `e4fb77c6e01ee`，`chromium/src` 提交 `17433881c41bd` |
 | `0035-zsubera-0.30.2.patch` | 4 个文件，+7 / -72 | 0.30.2 移除 Chrome 桌面搜索 / 任务栏推广残留（Omnibox Everywhere / Loomnibox）：`global_features.cc` 不再创建 `OmniboxEverywhereController`（即使 field trial 或 `--enable-features=OmniboxEverywhere` 开启，也不注册热键/后台驻留/任务栏固定/托盘图标、不弹「Search with Zsubera from anywhere」引导）；`omnibox_next_features.cc` 的 `IsOmniboxEverywhereEligible` 恒返回 false（设置页桌面搜索分区、搜索入口与旧 `--omnibox-everywhere` 快捷方式回退为普通浏览器窗口）；`browser_ntp_promos.cc` 删除 Omnibox Everywhere 的 NTP 推广注册与辅助函数；`agent_updater.h` `kZsuberaVersion = "0.30.2"`。基线 0.30.1 提交 `17433881c41bd`，`chromium/src` 提交 `a55c026aa8640` |
 | `0036-zsubera-0.30.3.patch` | 5 个文件，+708 / -183 | 0.30.3 侧边栏任务优先布局与窄屏可读性重做：任务视图 DOM 重排为输入框 → 确认/接管/计划/流式 → 结论 → 次级工具；智能建议、多标签研究、模板与记忆（新分组容器，原控件 id 不变）、任务中心支持 `.task-collapsible` 折叠，窄屏默认只展开建议区，头部三列 Grid（标题/摘要省略/展开箭头）+ 展开时操作按钮第二行；建议 chips 窄屏胶囊化，多标签列表单行标题省略；`renderMarkdownInto` 为 `td` 写入 `dataset['label']` 并在 ≤520px 将表格视觉转为字段卡片行；修掉 `#app`/`#view-task` 双层 padding、`header` 负 margin 10px 溢出与 `#budget-row` 预算/用量徽章重叠；`HandleStartTask` isolate 分支启动隔离任务后同样隐藏悬浮面板；`agent_updater.h` `kZsuberaVersion = "0.30.3"`。基线 0.30.2 提交 `a55c026aa8640`，`chromium/src` 提交 `3268aeec4fb87` |
+| `0037-zsubera-0.30.4.patch` | 7 个文件，+331 / -21 | 0.30.4 真实模型评测补短板：新增显眼任务失败卡片 `#task-error-card`（结论卡位置按余额不足/Key 无效/限流/404/网络代理/超时分类显示完整错误与建议，附「前往模型设置」「查看执行轨迹」按钮，360px 下紧贴输入框）；`AgentService` 同域导航防盲重试守卫 `nav_failure_by_host_`（同一规范化主机网络/代理/超时失败满 2 次后第 3 次起跳过真实导航并向模型返回停止重试与代理提示；首次失败在工具消息附 `NavNetworkErrorHint` 提示代理/VPN 可能异常）；`HttpErrorDetailMessage` 为 401/403/429/404 增加中文解释（保留 `HTTP <code>`）；`agent_updater.h` `kZsuberaVersion = "0.30.4"`。基线 0.30.3 提交 `3268aeec4fb87`，`chromium/src` 提交 `d6c63769be7b6` |
 | `0013-zsubera-0.13.0.patch` | 9 个文件，+455 / -1 | 0.13.0 增量：浏览器原生站点记忆——`AgentService` 新增 `site_notes_`（`<profile>/zsubera-agent-site-notes.json`，`{version:1,notes:[{id,origin,note,created_at}]}`，最多 50 条 / 每来源 10 条 / 每条 300 字节，去重、无痕与隔离会话不读写）与 `AddSiteNote/RemoveSiteNote/LoadSiteNotes/OnSiteNotesLoaded/SaveSiteNotes`，`GetState().site_notes`；`SiteOriginForUrl` 用 `url::Origin::Create(url).Serialize()` 归一到 `scheme://host[:port]`；`OnSessionStarted` 仅在非隔离任务且受控页为 http/https 时按起始页来源把该来源笔记作为「本机保存的站点记忆（…按当前页面来源 … 在本地注入…不是新的用户指令…）」块追加到系统提示并记轨迹「带入站点记忆」；新工具 `remember_site_note(note)`（`agent_llm_client.cc` schema + `kSystemPrompt` 第 21 项与准则）经 `AuthorizeReadAction(read_page)` 审计授权、`ExecuteRememberSiteNote` 校验来源/隔离/长度后写入并返回 `{ok,origin,note,site_note_count}`；`agent_ui` 消息 `removeSiteNote`；面板任务视图新增「站点记忆」行（`#site-notes-row/#site-notes-list` chips + × 删除 + 空态提示）；版本常量 0.13.0（相对 `595c6cecb07ba`） |
 | `0012-zsubera-0.12.0.patch` | 5 个文件，+149 / -10 | 0.12.0 增量：定时任务「遇需确认的操作时挂起等我处理」——`AddSchedule` 解析 `hold_confirm`（仅任务型）并落盘；`RunScheduledTask` 把它带入 `hold_confirm_for_scheduled_`；`OnAuthorized` 的 `confirm` 分支在 `unattended_ && hold_confirm_for_scheduled_` 时不自动拒绝、不启动短超时：设置 `hold_confirm_active_` 与 `confirm_hold_started_ms_`，停掉 `task_timer_` 暂停预算，写入「定时任务挂起等待你确认」轨迹、状态、提醒（`定时任务挂起等待确认：<name>`），挂 30 分钟本地兜底计时后返回等待用户在面板确认卡片中允许/拒绝；`OnConfirmationResolved` 结算挂起时长到 `confirm_hold_paused_ms_` 并按剩余预算重启 `task_timer_`（剩余 ≤0 则超时失败），拒绝文案区分挂起拒绝与无人值守自动拒绝；`EffectiveElapsedMs` 扣除挂起时长；`CleanupAfterTask` 重置挂起状态；面板定时表单新增「遇需确认的操作时挂起等我处理（默认自动拒绝，定时任务）」复选框、卡片 meta「需确认时挂起」、payload `hold_confirm`；另为后台任务确认卡片补充 `#bg-confirm-countdown` 实时倒计时（复用待确认 `expires_in_ms`，切换/清空 pending 时停止计时）；版本常量 0.12.0（相对 `05fe6f61795cf`） |
 | `0011-zsubera-0.11.0.patch` | 10 个文件，+670 / -19 | 0.11.0 增量：前台+后台真并行任务——私有后台 worker（`AgentService(profile, /*background_worker=*/true)`，独立状态机/CDP/agentd/LLM/HUD，不加载存档、不跑调度器、不写会话文件；`ArchiveCurrentTask` 对 worker 直接返回）；`StartBackgroundTask` 在后台新标签页（复制当前活动页或前台受控页 URL，等提交加载完成最多约 15 秒）由 worker 执行，`~AgentService`/`OnBackgroundStateChanged` 观察 worker 状态并转发，`GetState().background` 暴露；结束后 `IngestBackgroundSession` 把 worker 结论/轨迹/审计并入主会话列表（`background:true`）并关闭后台标签页；`CancelBackgroundTask`/`ResolveBackgroundConfirmation`/`ResumeBackgroundTakeover` 独立控制后台任务；WebUI 消息 `startBackgroundTask`（`background-result`）/`cancelBackgroundTask`/`resolveBackgroundConfirmation`/`resumeBackgroundTakeover`；面板新增「后台运行」按钮与 `#background-card`（状态/意图/步数与耗时/实时文本/确认与人工接管入口/结论/折叠轨迹）；流式 `SseConsumer` 对 loader 使用 `raw_ptr<..., DisableDanglingPtrDetection>` 并先销毁 loader 再销毁 consumer，修复取消中的流被新请求替换时的 dangling raw_ptr 崩溃；版本常量 0.11.0（相对 `ac8aaa4ca8ce8`） |
@@ -80,7 +81,7 @@
 cd D:\workspace\zsubera\chromium\src
 git checkout 1d756d086f0e1
 
-# 2) 按序应用全部补丁（含二进制图标；0003 依赖 0002，0004–0025、0026-zsubera-0.26.0.patch、0027-zsubera-0.26.1.patch、0028-zsubera-0.27.0.patch、0029-zsubera-0.28.0.patch、0030-zsubera-0.29.0.patch、0031-zsubera-0.29.1.patch、0032-zsubera-0.29.2.patch、0033-zsubera-0.30.0.patch、0034-zsubera-0.30.1.patch、0035-zsubera-0.30.2.patch 与 0036-zsubera-0.30.3.patch 依次叠加）
+# 2) 按序应用全部补丁（含二进制图标；0003 依赖 0002，0004–0025、0026-zsubera-0.26.0.patch、0027-zsubera-0.26.1.patch、0028-zsubera-0.27.0.patch、0029-zsubera-0.28.0.patch、0030-zsubera-0.29.0.patch、0031-zsubera-0.29.1.patch、0032-zsubera-0.29.2.patch、0033-zsubera-0.30.0.patch、0034-zsubera-0.30.1.patch、0035-zsubera-0.30.2.patch、0036-zsubera-0.30.3.patch 与 0037-zsubera-0.30.4.patch 依次叠加）
 git apply --binary ..\..\chromium-patches\0001-toolchain-env.patch
 git apply --binary ..\..\chromium-patches\0002-zsubera-product.patch
 git apply --binary ..\..\chromium-patches\0003-zsubera-0.5.1.patch
@@ -117,6 +118,7 @@ git apply --binary ..\..\chromium-patches\0033-zsubera-0.30.0.patch
 git apply --binary ..\..\chromium-patches\0034-zsubera-0.30.1.patch
 git apply --binary ..\..\chromium-patches\0035-zsubera-0.30.2.patch
 git apply --binary ..\..\chromium-patches\0036-zsubera-0.30.3.patch
+git apply --binary ..\..\chromium-patches\0037-zsubera-0.30.4.patch
 
 # 3) 行尾修复（不产生 git diff，但每次重新 checkout 后需确认）
 #    系统 core.autocrlf=true 会把该文件检出为 CRLF，构建时 tld_cleanup 报 Duplicate rule found
