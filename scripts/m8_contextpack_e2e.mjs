@@ -85,7 +85,9 @@ function startLlm(calls) {
         if (tools.length < 4) {
           reply({role: 'assistant', content: '', tool_calls: [{
             id: 'tk-read-' + (tools.length + 1), type: 'function',
-            function: {name: 'read_page', arguments: '{}'},
+            // force:true bypasses read_page "unchanged" dedup so this test can
+            // exercise context compaction with four identical full snapshots.
+            function: {name: 'read_page', arguments: JSON.stringify({force: true})},
           }]});
           return;
         }
@@ -236,12 +238,14 @@ async function main() {
     const r2 = toolsOf(2);
     const r2First = r2[0] ? toolText(r2[0]) : '';
     const r2Last = r2[1] ? toolText(r2[1]) : '';
-    check('once over the limit the earliest tool result is replaced by a short summary (short text with 较早的工具结果已压缩, tool_call_id kept) while the latest one stays full',
+    check('once over the limit the earliest tool result is replaced by a short structured summary (title/url + JSON fields, tool_call_id kept) while the latest one stays full',
           r2.length === 2 && r2First.includes(COMPACT_MARK) && r2First.includes('如需精确内容请重新读取页面') &&
-          r2First.length < 800 &&
+          r2First.length < 800 && r2First.includes('title=') &&
+          r2First.includes('elements_count') &&
           Boolean(r2[0].tool_call_id) && String(r2[0].role) === 'tool' &&
           r2Last.length > 1500 && !r2Last.includes(COMPACT_MARK),
           JSON.stringify({firstCompressed: r2First.includes(COMPACT_MARK), firstBytes: r2First.length,
+                          structured: r2First.includes('elements_count'),
                           lastBytes: r2Last.length, callId: r2[0] && r2[0].tool_call_id}));
 
     const last = calls.length - 1;

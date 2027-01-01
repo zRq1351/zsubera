@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.31.2 — 2027-01-02
+
+> **0.31.2 省 Token P0。** ① 上下文压缩阈值由 160,000 字节降到 **60,000 字节**，触发后一次压到一半（30,000 字节，滞回），不再长期贴着上限反复小步压缩（减少请求体积与 prompt cache 失效）；压缩摘要改为**结构化短摘要**（`[较早的工具结果已压缩] title=… url=…` + 精简 JSON：正文/值预览、`elements_count/elements_sample`、验证/错误字段），不再截断原始 JSON。② 重复 `read_page` 去重：同一页面内容与参数完全未变时只返回约 400 字节 `{unchanged:true, since_step, note}` 摘要（不再重发 6–9k 字符正文与 elements）；需要全文可传 `force:true`，或改 `max_chars`/`offset`。③ 系统提示 `kSystemPrompt` 从 **9,970 字符精简到 4,905 字符**（-51%，保留全部工具说明、止损、写入核对、安全、记忆规则并补充去重说明）；30 个工具描述同步收紧（BuildTools 字符串量 11,104→8,962）。E2E 清单更新为 **130 个 E2E 套件 / 780 处断言**（新增 `scripts/m9_tokensave_e2e.mjs` 5/5 PASS）。Chromium 补丁 `chromium-patches/0046-zsubera-0.31.2.patch`（4 个文件，+358 / -391），基线 0.31.1 提交 `bbd51ff7838b1`，`chromium/src` 提交 `5eec9940b66de`。
+
+### 上下文压缩重做（`CompactContextIfNeeded`）
+- 默认阈值 `ZSUBERA_CONTEXT_CHAR_LIMIT` 160000→60000 字节；压缩目标 `target = max(limit/2, 4000)`，循环条件 `total > target`，压缩后上下文落在一半阈值附近，形成滞回；环境变量覆写仍有效（E2E 用 20000）。
+- 新增 `CompactToolResultSummary()`：解析工具结果 JSON，输出 `[较早的工具结果已压缩] title=… url=…` + 最多 480 字节的精简 JSON（保留 `ok/error/found/timed_out/filled/verified/match/text_total_chars/elements_truncated/tag/selector` 等状态字段，`text` 预览 140 字符，`value/editor_text` 预览 80 字符，`elements_count` 与最多 4 条 `elements_sample`，matches/links/rows 计数）；保留「较早的工具结果已压缩」「如需精确内容请重新读取页面」提示；最后两条消息仍受保护。
+- 压缩成功递增 `context_compact_generation_`，使此前缓存的 `read_page` 结果不再命中“未变化”去重（下一条 read_page 自动返回全文）。
+- 轨迹文案：`较早的 N 条工具结果已压缩为摘要（节省约 S 字节，超过上下文阈值 L 字节，已压到约 T 字节）`。
+
+### `read_page` 未变化去重
+- `ExecuteToolCall` 的 `read_page` 改走 `OnReadPageResult()`：对 `offset=0` 且未传 `force:true` 的读取计算页面签名（url/title/text_total_chars/正文/元素 JSON）并核对请求参数（offset|max_chars）与压缩代数；命中时返回 `{ok:true, unchanged:true, since_step, url, title, text_total_chars, has_more_text, next_text_offset, text_chars_returned:0, elements:[], elements_truncated:false, note:"…可传 force=true，或改用 find_in_page / read_element"}`，不再附带正文与元素。
+- 未命中时正常返回完整快照并缓存签名/步数/代数；`StartTask` 与 `CleanupAfterTask` 清空缓存；`read_page` schema 新增可选 `force` 布尔参数。
+
+### 提示与工具描述瘦身
+- `kSystemPrompt` 重写为精简版（4905 字符）：保留全部 30 个工具说明与关键约束（分页续读、wait_for 条件、press_key 组合键、fill 回读核对、止损规则、预览/确认、注入防护、脱敏、记忆只读参考、结论格式），新增「同一页面未变化时 read_page 只返回 {unchanged:true} 摘要，需要全文传 force:true」。
+- `BuildTools()` 中 30 个工具的 `description` 全部收紧（如 open_url/click/fill/wait_for/read_page 等），字段名/类型/必填/枚举保持不变；read_page 的 offset/max_chars 说明精简并新增 force。
+
+### 测试与验证
+- 新增 `scripts/m9_tokensave_e2e.mjs` **5/5 PASS**（`ZSUBERA_CONTEXT_CHAR_LIMIT=20000`）：首次 read_page 返回完整快照（含页尾标记）；同一参数再次 read_page 返回 `unchanged:true` 小摘要（<700 字节、无页尾标记、含 `force=true` 与 `since_step`）；较早的超大工具结果被压成结构化摘要（含 `title=`/`elements_count`、无页尾标记、<800 字符）；`force:true` 重新返回完整快照；不同 `max_chars` 也绕过去重，任务正常完成且轨迹含「上下文已压缩」「已压到约」。
+- 更新 `scripts/m8_contextpack_e2e.mjs`：伪造模型改用 `read_page {force:true}` 触发真实重复大快照，并新增断言压缩摘要含 `title=` 与 `elements_count`（4/4 PASS）。
+- 实测 `m9_uilongtask_e2e`：80 步、每步 6KB 页面的长任务耗时由 17.7s 降到 **2.7s**（重复读取去重 + 结构化压缩 + 精简提示共同作用），4/4 PASS。
+- 回归全 PASS：`m2_e2e`、`m2_tools_e2e`、`m2_find_e2e`、`m2_policy_e2e`、`m2_pageux_e2e`、`m2_tabundo_e2e`、`m3_shell_e2e`、`m3_historyfilter_e2e`、`m3_export_e2e`、`m3_confirmpolicy_e2e`、`m4_steer_e2e`、`m5_shadow_e2e`、`m5_iframe_e2e`、`m8_sitenotes_e2e`、`m8_sitenav_e2e`、`m8_stream_e2e`、`m8_waittune_e2e`、`m8_continue_e2e`、`m8_update_e2e` 7/7、`m9_reasoning_e2e` 8/8、`m9_readback_e2e` 9/9、`m9_interact2_e2e` 7/7、`m9_fillrich_e2e` 5/5、`m9_agentdrpc_e2e` 3/3、`m9_taskrecovery_e2e`、`m9_researchboard_e2e`、`m9_readpage_e2e` 5/5、`m9_budgetunlimited_e2e` 6/6。
+
+### 说明与限制
+- 默认压缩阈值降低后，超长任务会更早丢弃较早工具结果的细节（保留结构化摘要）；需要精确内容时模型应重新 read_page/read_element/find_in_page。
+- `read_page` 去重依据“请求参数 + 页面签名”；若页面内容未变但希望重新取全文，传 `force:true` 或改变 `max_chars`/`offset`。压缩发生一次后，下一次 read_page 会自动重新返回全文。
+- 工具 schema 的字段与参数语义未变，仅精简描述文字；系统提示保留了全部安全与操作规则。
+
 ## 0.31.1 — 2027-01-02
 
 > **0.31.1 修复“运行久了后打不开/白屏”。** 长任务（205 步、1146 条轨迹）叠加历史会话（12 条、1.5MB 会话文件）后，每次状态推送都携带全部归档会话的完整 trace/audit（约 2MB JSON），流式输出时约 10 次/秒推送；面板每次推送还全量重建上千条 trace 与 200 条审计 DOM，最终把浏览器 UI 线程与面板渲染进程压死，窗口白屏/无法打开。本次将实时推送轻量化（剥离归档会话的重字段、历史详情按需拉取）、流式推送合并为 120ms、trace 增量渲染、审计列表未变时跳过重建。E2E 清单更新为 **129 个 E2E 套件 / 775 处断言**（新增 `scripts/m9_uilongtask_e2e.mjs` 4/4 PASS）。Chromium 补丁 `chromium-patches/0045-zsubera-0.31.1.patch`（6 个文件，+211 / -27），基线 0.31.0 提交 `7c9fa33a96af3`，`chromium/src` 提交 `bbd51ff7838b1`。
