@@ -1,0 +1,263 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index b229e6cbabc14..4d13b2183e591 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -7174,6 +7174,7 @@ void AgentService::StartTask(const std::string& intent,
+     messages_.clear();
+   context_compacted_ = false;
+   context_compact_generation_ = 0;
++  agentd_session_retried_ = false;
+   last_read_page_signature_.clear();
+   last_read_page_address_.clear();
+   last_read_page_step_ = 0;
+@@ -7523,14 +7524,52 @@ bool AgentService::SteerTask(const std::string& text) {
+   return true;
+ }
+ 
++void AgentService::OnAgentdRestartFinished(bool ok, const std::string& error) {
++  if (!running_) {
++    return;
++  }
++  if (!ok) {
++    Fail("agentd 重启失败: " + error);
++    return;
++  }
++  AddTrace("agentd", "已重启 agentd 并重新连接命名管道",
++           "上次策略进程在 session.start 时管道断开，已启动新的 agentd 实例并"
++           "重新连接；正在重试建立策略会话");
++  SetStatus("正在建立策略会话");
++  agentd_->StartSession(
++      task_id_, "zsubera-profile",
++      base::BindOnce(&AgentService::OnSessionStarted,
++                     weak_factory_.GetWeakPtr()));
++}
++
+ void AgentService::OnSessionStarted(AgentdClient::RpcResult result) {
+   if (!running_) {
+     return;
+   }
+   if (!result.ok) {
++    const bool transport_error =
++        result.error.rfind("failed to write to agentd pipe", 0) == 0 ||
++        result.error == "agentd pipe is not connected" ||
++        result.error == "agentd is not started" ||
++        result.error.find("agentd exited") != std::string::npos;
++    if (transport_error && !agentd_session_retried_) {
++      // agentd died right after accepting the pipe connection: AgentdClient
++      // already reset itself, so launch a fresh agentd and retry session.start
++      // once instead of failing the task and leaving later tasks broken.
++      agentd_session_retried_ = true;
++      AddTrace("agentd", "策略进程连接中断，重启 agentd 并重试建立会话",
++               ClipUtf8(result.error, 200));
++      SetStatus("正在重启 agentd");
++      agentd_->EnsureStarted(
++          profile_,
++          base::BindOnce(&AgentService::OnAgentdRestartFinished,
++                         weak_factory_.GetWeakPtr()));
++      return;
++    }
+     Fail("agentd session.start 失败: " + result.error);
+     return;
+   }
++  agentd_session_retried_ = false;
+   const std::string* session_id = result.result.FindString("session_id");
+   AddTrace("agentd", "策略会话已建立",
+            base::StrCat({"session_id=", session_id ? *session_id : "",
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 464d45c9bc5c2..515b36c51801f 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -319,7 +319,11 @@ class AgentService : public base::SupportsUserData::Data,
+   int memory_sessions_ = 0;
+ 
+   void OnAgentdStarted(bool ok, const std::string& error);
++  // session.start transport retry after agentd died right after connect
++  // (0.31.5): restarts agentd once and resends session.start.
++  void OnAgentdRestartFinished(bool ok, const std::string& error);
+   void OnSessionStarted(AgentdClient::RpcResult result);
++  bool agentd_session_retried_ = false;
+   void RunPlanTurn();
+   void OnPlanResponse(AgentLlmResult result);
+   void RunModelTurn();
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index a0dc3fb1c241d..13f35630fba52 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.31.4";
++inline constexpr char kZsuberaVersion[] = "0.31.5";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/agent/agentd_client.cc b/chrome/browser/agent/agentd_client.cc
+index 650cd8b715e00..3dfb0d50a6ddf 100644
+--- a/chrome/browser/agent/agentd_client.cc
++++ b/chrome/browser/agent/agentd_client.cc
+@@ -37,6 +37,17 @@ constexpr DWORD kPipeTimeoutMs = 15000;
+ // responses can be tens of KB, so do not cap lines at a few read chunks.
+ constexpr size_t kMaxResponseLineBytes = 8 * 1024 * 1024;
+ 
++// Transport failures after which the agentd process/pipe is considered dead
++// (so the client is reset and a fresh agentd is launched for the next call;
++// 0.31.5). A read timeout without an exit marker is left alone in case the
++// process is merely slow.
++bool IsTransportResetError(const std::string& error) {
++  return error.rfind("failed to write to agentd pipe", 0) == 0 ||
++         error == "agentd pipe is not connected" ||
++         error == "agentd is not started" ||
++         error.find("agentd exited") != std::string::npos;
++}
++
+ std::string GetEnvString(base::cstring_view name) {
+   std::unique_ptr<base::Environment> env = base::Environment::Create();
+   if (env) {
+@@ -175,6 +186,19 @@ struct AgentdClient::Shared : public base::RefCountedThreadSafe<Shared> {
+       out.error = "agentd pipe is not connected";
+       return out;
+     }
++    // When the pipe breaks, report whether agentd already exited (and with
++    // which code) so the failure is diagnosable instead of a bare write error.
++    auto exit_suffix = [this]() -> std::string {
++      if (!process) {
++        return std::string();
++      }
++      DWORD code = 0;
++      if (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE) {
++        return base::StrCat({" (agentd exited, code=",
++                             base::NumberToString(code), ")"});
++      }
++      return std::string();
++    };
+     base::DictValue request;
+     request.Set("jsonrpc", "2.0");
+     request.Set("id", id);
+@@ -187,12 +211,13 @@ struct AgentdClient::Shared : public base::RefCountedThreadSafe<Shared> {
+     }
+     json->push_back('\n');
+     if (!WriteAll(pipe, *json)) {
+-      out.error = "failed to write to agentd pipe";
++      out.error = base::StrCat({"failed to write to agentd pipe", exit_suffix()});
+       return out;
+     }
+     std::string line;
+     if (!ReadLine(pipe, &incoming, &line)) {
+-      out.error = "timed out or failed reading agentd response";
++      out.error = base::StrCat(
++          {"timed out or failed reading agentd response", exit_suffix()});
+       return out;
+     }
+     std::optional<base::DictValue> response =
+@@ -251,6 +276,8 @@ void AgentdClient::EnsureStarted(Profile* profile, EnsureCallback callback) {
+   const std::string policy_path = GetEnvString("ZSUBERA_POLICY_FILE");
+   const std::string audit_path =
+       profile->GetPath().AppendASCII("zsubera-agentd-audit.jsonl").AsUTF8Unsafe();
++  const std::string log_path =
++      profile->GetPath().AppendASCII("zsubera-agentd.log").AsUTF8Unsafe();
+   // The pipe name must be unique per agentd *instance*, not just per browser
+   // PID: Windows reuses PIDs, and an orphaned agentd.exe from a force-killed
+   // browser could still own "pipe\\zsubera-agent-<pid>" with its old token,
+@@ -268,7 +295,7 @@ void AgentdClient::EnsureStarted(Profile* profile, EnsureCallback callback) {
+       {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
+        base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+       base::BindOnce(&AgentdClient::StartWorker, env_exe, pipe_name, token_,
+-                     policy_path, audit_path),
++                     policy_path, audit_path, log_path),
+       base::BindOnce(&AgentdClient::OnStartFinished,
+                      weak_factory_.GetWeakPtr(), std::move(callback)));
+ }
+@@ -279,7 +306,8 @@ AgentdClient::StartOutcome AgentdClient::StartWorker(
+     const std::string& pipe_name,
+     const std::string& token,
+     const std::string& env_policy,
+-    const std::string& audit_path) {
++    const std::string& audit_path,
++    const std::string& log_path) {
+   StartOutcome outcome;
+   base::FilePath exe_path;
+   if (!env_exe.empty()) {
+@@ -321,13 +349,45 @@ AgentdClient::StartOutcome AgentdClient::StartWorker(
+ 
+   std::wstring exe = exe_path.value();
+   std::wstring cmdline = cmd.GetCommandLineString();
++  // Redirect agentd stdout/stderr to zsubera-agentd.log so a process that
++  // exits right after launch leaves its reason on disk (0.31.5).
++  HANDLE log_handle = INVALID_HANDLE_VALUE;
++  HANDLE nul_handle = INVALID_HANDLE_VALUE;
+   STARTUPINFOW startup = {};
+   startup.cb = sizeof(startup);
++  BOOL inherit_handles = FALSE;
++  if (!log_path.empty()) {
++    SECURITY_ATTRIBUTES sa = {};
++    sa.nLength = sizeof(sa);
++    sa.bInheritHandle = TRUE;
++    log_handle = CreateFileW(base::UTF8ToWide(log_path).c_str(),
++                             FILE_APPEND_DATA,
++                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
++                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (log_handle != INVALID_HANDLE_VALUE) {
++      nul_handle = CreateFileW(L"NUL", GENERIC_READ,
++                               FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
++                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++      startup.dwFlags |= STARTF_USESTDHANDLES;
++      startup.hStdOutput = log_handle;
++      startup.hStdError = log_handle;
++      startup.hStdInput = nul_handle;
++      inherit_handles = TRUE;
++    }
++  }
+   PROCESS_INFORMATION info = {};
+   std::wstring mutable_cmdline = cmdline;
+-  if (!CreateProcessW(exe.c_str(), mutable_cmdline.data(), nullptr, nullptr,
+-                      FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup,
+-                      &info)) {
++  const BOOL created =
++      CreateProcessW(exe.c_str(), mutable_cmdline.data(), nullptr, nullptr,
++                     inherit_handles, CREATE_NO_WINDOW, nullptr, nullptr,
++                     &startup, &info);
++  if (log_handle != INVALID_HANDLE_VALUE) {
++    CloseHandle(log_handle);
++  }
++  if (nul_handle != INVALID_HANDLE_VALUE) {
++    CloseHandle(nul_handle);
++  }
++  if (!created) {
+     outcome.error = "failed to launch agentd.exe (error " +
+                     base::NumberToString(GetLastError()) + ")";
+     return outcome;
+@@ -391,9 +451,17 @@ void AgentdClient::SendRpc(const std::string& method,
+           [](base::WeakPtr<AgentdClient> self, RpcCallback cb,
+              RpcResult result) {
+             // If the client is gone (profile torn down) just drop the reply.
+-            if (self) {
+-              std::move(cb).Run(std::move(result));
++            if (!self) {
++              return;
++            }
++            if (!result.ok && IsTransportResetError(result.error)) {
++              // The agentd pipe/process is dead: drop it so the next
++              // EnsureStarted launches a fresh agentd instead of reusing a
++              // broken pipe forever (0.31.5).
++              self->started_ = false;
++              self->shared_.reset();
+             }
++            std::move(cb).Run(std::move(result));
+           },
+           weak_factory_.GetWeakPtr(), std::move(callback)));
+ }
+diff --git a/chrome/browser/agent/agentd_client.h b/chrome/browser/agent/agentd_client.h
+index ec6a762cbae8d..eb54a6b67f51c 100644
+--- a/chrome/browser/agent/agentd_client.h
++++ b/chrome/browser/agent/agentd_client.h
+@@ -87,7 +87,8 @@ class AgentdClient {
+                                   const std::string& pipe_name,
+                                   const std::string& token,
+                                   const std::string& policy_path,
+-                                  const std::string& audit_path);
++                                  const std::string& audit_path,
++                                  const std::string& log_path);
+ 
+   void OnStartFinished(EnsureCallback callback, StartOutcome outcome);
+   void SendRpc(const std::string& method,

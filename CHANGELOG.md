@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.31.5 — 2027-01-02
+
+> **0.31.5 修复 agentd 断管后无法恢复（报告 `task-1798843401640`）。** 报告显示 0.31.3 下任务在 `session.start` 时失败于「agentd session.start 失败: failed to write to agentd pipe」，0 步 0 秒、无审计；且 19 秒后的手动重试同样失败（同一浏览器进程）。原因：`AgentdClient` 在管道断开后仍保留 `started_=true` 与坏掉的 `shared_`，之后所有任务都复用死管道；同时 agentd 以 `CREATE_NO_WINDOW` 启动，stderr 被丢弃，无法得知进程为何退出。本次加入断管自愈、一次性 session.start 自动重试、agentd 日志重定向与退出码上报。E2E 清单更新为 **133 个 E2E 套件 / 792 处断言**（新增 `scripts/m9_agentdrestart_e2e.mjs` 2/2 PASS）。Chromium 补丁 `chromium-patches/0049-zsubera-0.31.5.patch`（5 个文件，+123 / -11），基线 0.31.4 提交 `81b6694b48066`，`chromium/src` 提交 `80936aa1d7f30`。
+
+### 根因与修复
+- **坏管道不重置**：`agentd_client.cc` 新增 `IsTransportResetError()`（写 agentd 管道失败 / `agentd pipe is not connected` / `agentd is not started` / 错误包含 `agentd exited`）；`SendRpc` 收到传输错误时在 UI 线程把 `started_` 置 false 并 `shared_.reset()`（关闭坏管道、销毁旧 agentd 进程），下一次 `EnsureStarted` 会启动新的 agentd。
+- **任务级自愈**：`agent_service.h/.cc` 新增 `agentd_session_retried_` 与 `OnAgentdRestartFinished()`；`OnSessionStarted` 遇到传输错误且本任务尚未重试时，记录轨迹「策略进程连接中断，重启 agentd 并重试建立会话」，调用 `agentd_->EnsureStarted()` 启动新 agentd，再重发 `session.start`，成功后记录「已重启 agentd 并重新连接命名管道」并继续原任务（每任务最多重试一次；非传输错误或重试仍失败才让任务失败）。
+- **可诊断性**：`Shared::Call` 在写/读失败时调用 `GetExitCodeProcess`，在错误文本后追加 `(agentd exited, code=N)`；`StartWorker` 新增 `log_path`，用可继承文件句柄 + `STARTF_USESTDHANDLES` 把 agentd 的 stdout/stderr 重定向到 `UserData\Default\zsubera-agentd.log`（NUL 作 stdin），`EnsureStarted` 传入 `profile->GetPath().AppendASCII("zsubera-agentd.log")`。下次若 agentd 异常退出，日志里会保留原因。
+- `agent_updater.h` `kZsuberaVersion = "0.31.5"`。
+
+### 测试与验证
+- 新增 `scripts/m9_agentdrestart_e2e.mjs` **2/2 PASS**：内置 C# mock agentd，首次启动在建立连接后立即 `Disconnect` 并退出（复现 `failed to write to agentd pipe`），后续启动正常；断言任务最终「已完成」、轨迹含「策略进程连接中断，重启 agentd 并重试建立会话」「已重启 agentd 并重新连接命名管道」「策略会话已建立」、mock 日志 2 次 launch（failOnce=1 断开一次、failOnce=0 成功）；第二个任务复用健康 agentd 正常完成且无重启轨迹、仍是 2 次 launch。
+- 回归全 PASS：`m9_agentdrpc_e2e` 3/3、`m9_memoryondemand_e2e` 5/5、`m8_update_e2e` 7/7。
+
+### 说明
+- 本次未能确认 0.31.3 那次 agentd 为何在连接后立刻退出（旧版无日志、无退出码）；0.31.5 起同类故障会自动重启恢复，并在 `zsubera-agentd.log` 与错误文本中留下退出码/原因，若再次出现可直接定位。
+- 重试仅针对 session.start 的传输错误（每任务一次）；策略会话建立后的其他 RPC 传输错误会重置客户端保证下一任务可恢复（当前任务按既有逻辑失败）。
+
 ## 0.31.4 — 2027-01-02
 
 > **0.31.4 安全版工具结果精简（P1）。** 按“无损优先、有损必须留退路”的原则：① `read_page` 仅在 true/非空时输出 `has_more_text`/`next_text_offset`/`elements_truncated`（截断时新增 `elements_total`）/`iframes`，空/false 字段省略；② `read_page` 的 `elements` 默认最多 20 个，新增 `max_elements`（1–80）可取回更多，截断时带 `elements_truncated:true` 与 `elements_total`；③ `fill` 成功（`verified:true`）时 `value`/`editor_text` 只回前 240 字符预览（带 `value_truncated`/`editor_text_truncated` 与完整 `value_chars`/`editor_text_chars`），失败/未验证仍返回 ≤4000 全量便于排错；④ `read_element` 保持 4000 字符上限不变，截图默认不降分辨率。E2E 清单更新为 **132 个 E2E 套件 / 790 处断言**（新增 `scripts/m9_resulttrim_e2e.mjs` 5/5 PASS）。Chromium 补丁 `chromium-patches/0048-zsubera-0.31.4.patch`（6 个文件，+76 / -26），基线 0.31.3 提交 `c00188160ba5f`，`chromium/src` 提交 `81b6694b48066`。
