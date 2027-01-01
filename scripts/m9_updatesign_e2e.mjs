@@ -73,11 +73,16 @@ function feeds() {
   };
 }
 
+// Built-in update source (0.30.7): the browser has no editable feed URL, so
+// this test overrides it with ZSUBERA_UPDATE_FEED_URL and switches the route
+// served at that URL for each scenario.
+const feedState = {route: '/signed.json'};
+
 function startFeedServer() {
   const routes = feeds();
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
-      const route = routes[req.url];
+      const route = req.url === '/update.json' ? routes[feedState.route] : null;
       if (!route) {
         res.writeHead(404); res.end(); return;
       }
@@ -142,7 +147,7 @@ const READ = `(() => {
     status: txt('#update-status'),
     statusError: st ? st.classList.contains('error') : false,
     installVisible: q('#update-install') ? !q('#update-install').hidden : false,
-    feedUrl: q('#update-feed-url') ? q('#update-feed-url').value : '',
+    feedInputPresent: Boolean(q('#update-feed-url')),
     requireSigned: q('#update-require-signed') ? q('#update-require-signed').checked : false,
     requireSignedStatus: txt('#update-require-signed-status'),
   };
@@ -182,6 +187,7 @@ async function main() {
   const env = {...process.env};
   delete env.ZSUBERA_EXPORT_DIR;
   Object.assign(env, {
+    ZSUBERA_UPDATE_FEED_URL: `${BASE}/update.json`,
     ZSUBERA_AGENTD_PATH: AGENTD, ZSUBERA_POLICY_FILE: POLICY,
     ZSUBERA_LLM_BASE_URL: 'http://127.0.0.1:1/v1',
     ZSUBERA_LLM_API_KEY: '[REDACTED]',
@@ -220,14 +226,17 @@ async function main() {
       checks.push({name, ok: Boolean(ok)});
       log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' - ' + extra : ''}`);
     };
-    const setFeed = async (url) => {
-      await cdp.ev(`(() => { const el = document.querySelector('#update-feed-url'); el.value = ${JSON.stringify(url)};
-        el.dispatchEvent(new Event('input', {bubbles: true})); return true; })()`);
+    const setFeed = async (route) => {
+      feedState.route = route;
+      await cdp.ev(`(() => { const s = document.querySelector('#update-status'); if (s) s.textContent = ''; return true; })()`);
     };
     const clickCheck = () => cdp.ev(`(() => { document.querySelector('#update-check').click(); return true; })()`);
 
+    check('update source is built in: no editable feed URL field in settings',
+          snap.feedInputPresent === false, JSON.stringify({feedInputPresent: snap.feedInputPresent}));
+
     // 1) Valid signature accepted.
-    await setFeed(`${BASE}/signed.json`);
+    await setFeed('/signed.json');
     await clickCheck();
     snap = await waitUi(cdp, (s) => s.status.includes('发现新版本 9.8.7'), 10000);
     check('a valid Ed25519-signed feed is accepted: 发现新版本 9.8.7 and 清单签名校验通过（Ed25519）, install button shown',
@@ -236,7 +245,7 @@ async function main() {
           JSON.stringify({status: snap.status, installVisible: snap.installVisible}));
 
     // 2) Tampered sha256 rejected.
-    await setFeed(`${BASE}/tampered.json`);
+    await setFeed('/tampered.json');
     await clickCheck();
     snap = await waitUi(cdp, (s) => s.status.includes('签名校验失败'), 8000);
     check('tampering sha256 (signature kept) is rejected: 更新源签名校验失败, error style, no install button',
@@ -245,22 +254,22 @@ async function main() {
           JSON.stringify({status: snap.status, error: snap.statusError, install: snap.installVisible}));
 
     // 3) Tampered url rejected.
-    await setFeed(`${BASE}/tampered-url.json`);
+    await setFeed('/tampered-url.json');
     await clickCheck();
-    snap = await waitUi(cdp, (s) => s.status.includes('签名校验失败') && s.feedUrl.includes('tampered-url'), 8000);
+    snap = await waitUi(cdp, (s) => s.status.includes('签名校验失败'), 8000);
     const tamperUrlOk = snap.status === '更新源签名校验失败：更新清单可能被篡改，已拒绝使用' && snap.statusError === true && snap.installVisible === false;
     // 4) Wrong algorithm rejected.
-    await setFeed(`${BASE}/badalg.json`);
+    await setFeed('/badalg.json');
     await clickCheck();
-    snap = await waitUi(cdp, (s) => s.status.includes('签名校验失败') && s.feedUrl.includes('badalg'), 8000);
+    snap = await waitUi(cdp, (s) => s.status.includes('签名校验失败'), 8000);
     check('tampering the download url or using sig_alg=rsa is also rejected with the signature error',
           tamperUrlOk && snap.status === '更新源签名校验失败：更新清单可能被篡改，已拒绝使用' && snap.installVisible === false,
           JSON.stringify({badalg: snap.status}));
 
     // 5) Unsigned feed accepted by default with a clear notice.
-    await setFeed(`${BASE}/unsigned.json`);
+    await setFeed('/unsigned.json');
     await clickCheck();
-    snap = await waitUi(cdp, (s) => s.status.includes('发现新版本 9.8.7') && s.feedUrl.includes('unsigned'), 10000);
+    snap = await waitUi(cdp, (s) => s.status.includes('发现新版本 9.8.7'), 10000);
     check('an unsigned feed is accepted by default and reported as 清单未签名（仅校验 HTTPS 与 SHA-256）',
           snap.status.includes('发现新版本 9.8.7') && snap.status.includes('清单未签名（仅校验 HTTPS 与 SHA-256）') &&
           !snap.statusError && snap.installVisible === true && snap.requireSigned === false,
@@ -272,13 +281,13 @@ async function main() {
       document.querySelector('#update-require-signed-save').click(); return true; })()`);
     snap = await waitUi(cdp, (s) => s.requireSignedStatus.includes('仅接受带 Ed25519 签名的更新清单'), 8000);
     const savedOk = snap.requireSignedStatus.includes('仅接受带 Ed25519 签名的更新清单') && !snap.requireSignedStatus.includes('失败');
-    await setFeed(`${BASE}/unsigned.json`);
+    await setFeed('/unsigned.json');
     await clickCheck();
     snap = await waitUi(cdp, (s) => s.status.includes('仅接受带签名的更新清单'), 8000);
     const unsignedRejected = snap.status === '已开启「仅接受带签名的更新清单」，但更新源未提供 Ed25519 签名' && snap.statusError === true && snap.installVisible === false;
-    await setFeed(`${BASE}/signed.json`);
+    await setFeed('/signed.json');
     await clickCheck();
-    snap = await waitUi(cdp, (s) => s.status.includes('发现新版本 9.8.7') && s.feedUrl.endsWith('/signed.json'), 10000);
+    snap = await waitUi(cdp, (s) => s.status.includes('发现新版本 9.8.7'), 10000);
     const signedStillOk = snap.status.includes('清单签名校验通过（Ed25519）') && snap.installVisible === true;
     check('enabling 仅接受带 Ed25519 签名的更新清单 rejects unsigned feeds with 已开启「仅接受带签名的更新清单」… while signed feeds still pass',
           savedOk && unsignedRejected && signedStillOk,

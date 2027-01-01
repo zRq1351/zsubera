@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Copyright 2026 The Zsubera Authors
-// Real end-to-end installUpdate helper flow E2E (0.30.6):
+// Real end-to-end installUpdate helper flow E2E (0.30.6+, built-in update source
+// overridden via ZSUBERA_UPDATE_FEED_URL since 0.30.7):
 //   Local HTTP feed -> click #update-check -> click #update-install -> browser
 //   downloads into UpdatesDir, verifies SHA-256, auto-sends installUpdate,
 //   closes -> PowerShell helper runs mock Setup.exe -> restarts Zsubera.exe.
@@ -93,6 +94,7 @@ async function launchChrome(installDir, userDataDir, tmpDir, debugPort) {
   ], {
     env: {
       ...process.env, TEMP: tmpDir, TMP: tmpDir, TMPDIR: tmpDir,
+      ZSUBERA_UPDATE_FEED_URL: `http://127.0.0.1:${FEED_PORT}/feed.json`,
       ZSUBERA_AGENTD_PATH: path.join(REPO, 'agentd', 'target', 'release', 'agentd.exe'),
       ZSUBERA_POLICY_FILE: path.join(REPO, 'policy.toml'), ZSUBERA_NO_SHELL_OPEN: '1',
     },
@@ -109,7 +111,7 @@ async function launchChrome(installDir, userDataDir, tmpDir, debugPort) {
   await cdp.open();
   let ready = false;
   for (let i = 0; i < 60; i++) {
-    ready = await cdp.ev(`Boolean(document.querySelector('#update-check')) && Boolean(document.querySelector('#update-feed-url')) && Boolean(document.querySelector('#view-settings')) && !document.querySelector('#view-settings').hidden`);
+    ready = await cdp.ev(`Boolean(document.querySelector('#update-check')) && Boolean(document.querySelector('#view-settings')) && !document.querySelector('#view-settings').hidden && !document.querySelector('#update-feed-url')`);
     if (ready) break;
     await sleep(300);
   }
@@ -117,9 +119,7 @@ async function launchChrome(installDir, userDataDir, tmpDir, debugPort) {
   return cdp;
 }
 
-async function clickUpdateFlow(cdp, feedUrl) {
-  await cdp.ev(`(() => { const el = document.querySelector('#update-feed-url'); el.value = ${JSON.stringify(feedUrl)}; el.dispatchEvent(new Event('input', {bubbles: true})); return true; })()`);
-  await sleep(1200);
+async function clickUpdateFlow(cdp) {
   await cdp.ev(`document.querySelector('#update-check').click(), true`);
   for (let i = 0; i < 30; i++) {
     await sleep(300);
@@ -198,7 +198,7 @@ async function main() {
     // Scenario A: success (exit 0).
     fs.writeFileSync(path.join(installDir, 'mock-setup-config.txt'), '99.88.77|0|600');
     const cdpA = await launchChrome(installDir, userDataDir, tmpDir, 19851);
-    await clickUpdateFlow(cdpA, `http://127.0.0.1:${FEED_PORT}/feed.json`);
+    await clickUpdateFlow(cdpA);
     const setupADst = path.join(updatesDir, 'Zsubera-99.88.77-win64-Setup.exe');
     let verA = '';
     for (let i = 0; i < 100; i++) {
@@ -225,7 +225,7 @@ async function main() {
     fs.writeFileSync(path.join(installDir, 'mock-setup-config.txt'), '99.88.88|7|400');
     const setupBDst = path.join(updatesDir, 'Zsubera-99.88.88-win64-Setup.exe');
     const cdpB = await launchChrome(installDir, userDataDir, tmpDir, 19852);
-    await clickUpdateFlow(cdpB, `http://127.0.0.1:${FEED_PORT}/feed.json`);
+    await clickUpdateFlow(cdpB);
     for (let i = 0; i < 100; i++) {
       await sleep(300);
       if (restartCount() >= 2 && fs.existsSync(path.join(updatesDir, 'install-failed.txt'))) break;

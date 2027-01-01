@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.30.7 — 2027-01-02
+
+> **0.30.7 更新源内置与设置页精简。** 更新源固定为编译进浏览器的 GitHub Releases 最新 `update.json`（`https://github.com/zRq1351/zsubera/releases/latest/download/update.json`），用户无需也无法修改：设置页移除「更新源地址」输入框，`zsubera.updater.feed_url` 偏好项不再注册、不再读取，`checkUpdate` 忽略渲染进程传入的地址参数（仅本地测试用 `ZSUBERA_UPDATE_FEED_URL` 环境变量覆盖测试源）。同时把 `chrome://agent` 设置页 13 个分区/小节的说明文案从大段文字压缩为每项一句，保留全部控件 id、状态提示与原有行为。E2E 清单更新为 **122 个 E2E 套件 / 732 处断言**。Chromium 补丁 `chromium-patches/0040-zsubera-0.30.7.patch`（6 个文件，+57 / -84），基线 0.30.6 提交 `569003e285efc`，`chromium/src` 提交 `96122adfbd6be`。
+
+### 更新源内置（GitHub Releases）
+
+- **后端锁定**：`agent_settings.cc` 的 `GetUpdateFeedUrl` 只返回内置 `kDefaultUpdateFeedUrl`（GitHub Releases 最新 `update.json`）；删除 `SaveUpdateFeedUrl`、`kUpdateFeedUrlPref` 偏好注册与设置字典中的 `update_feed_url` 字段；`AgentUIHandler::HandleCheckUpdate` 忽略前端参数，始终请求内置地址；`ZSUBERA_UPDATE_FEED_URL` 仅作为本地测试环境变量覆盖。
+- **界面移除入口**：`agent.html` 删除 `#update-feed-url` 标签与输入框，说明压缩为「当前版本 + 更新源已内置 + 下载后校验 SHA-256 与 Ed25519 签名」；`app.ts` 删除对应元素引用与 `checkUpdate` 的地址参数（改传空数组）；「仅接受带签名的更新清单（Ed25519）」开关保留。
+
+### 设置页说明精简
+
+- 将设置页 13 个分区（AI 模型、执行预算、账户余额、费用估算、任务报告、记忆与知识、扩展治理、只读模式、本地数据加密、数据备份与恢复、任务通知、软件更新、安全策略/审批记忆）以及策略模拟器的大段说明各压缩为一句，去掉重复提示与冗长限制列举；所有控件 `id`、按钮、状态节点与保存/查询/模拟行为不变。
+- 例：本地数据加密由 200+ 字压缩为「开启后用 Windows DPAPI 加密保存本地会话、记忆、定时任务等数据；API Key 始终存放在凭据管理器。」；软件更新由 300+ 字压缩为「当前版本：—。更新源已内置（GitHub Releases），下载后校验 SHA-256 与 Ed25519 签名。」
+
+### 测试与验证
+
+- 更新 E2E 测试改为用 `ZSUBERA_UPDATE_FEED_URL` 指向本地测试源（不再依赖界面输入框）：`m8_update_e2e` **7/7 PASS**（新增「设置页无可编辑更新源输入框」断言，服务端动态切换新版本/最新/篡改三种清单）、`m9_updateprogress_e2e` 5/5、`m9_updatesign_e2e` **7/7**（新增同上断言）、`m9_updateapply_e2e` 5/5（真实安装链路）。
+- 设置相关回归全 PASS：`m8_nativeui_e2e` 7/7（设置搜索/导航/窄屏布局）、`m8_extensions_e2e` PASS、`m3_budget_e2e` PASS、`m3_confirmpolicy_e2e` PASS、`m3_reportdir_e2e` PASS、`m3_autoexport_e2e` PASS、`m8_localencrypt_e2e` 4/4、`m8_memoryhub_e2e` 5/5、`m8_memoryexport_e2e` 4/4、`m8_hybridsearch_e2e` 5/5、`m8_balance_e2e` 5/5、`m8_costestimate_e2e` 3/3、`m8_fallbackendpoint_e2e` 4/4、`m4_onboarding_e2e` PASS。
+
+### 限制说明
+
+- 普通用户无法再改用自定义更新源（按需求内置为 GitHub Releases）；本地联调/自动化测试通过 `ZSUBERA_UPDATE_FEED_URL` 覆盖内置地址，仍然执行 HTTPS/本地回环校验、SHA-256 与 Ed25519 签名校验。
+- 旧版本已保存的 `zsubera.updater.feed_url` 偏好不再生效，会被忽略。
+
 ## 0.30.6 — 2027-01-02
 
 > **0.30.6 维护版修复：应用内更新「下载并安装」后浏览器不更新、手动重开还是旧版。** 0.30.5 及以前 `AgentUIHandler::HandleInstallUpdate` 用 `base::CommandLine::FromString` 组装 `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand <base64>` 启动更新辅助脚本；Chromium 的 `CommandLine` 把 `-WindowStyle` 视为无值开关、把 `Hidden` 视为位置参数，并在序列化时把开关排前面、位置参数排最后，实际命令行变成 `-windowstyle -encodedcommand Hidden`。PowerShell 绑定 `-WindowStyle` 失败，以退出码 `-196608` 在不到 200ms 内退出——此时浏览器尚未关闭，后续 Setup 从未执行、浏览器也从不重启，于是用户看到「新版本更新完毕/浏览器关闭」，手动再打开还是旧版。另外旧实现在 UI 线程同步 `base::WriteFile`，会触发 `thread_restrictions` FATAL DCHECK。0.30.6 改为：在 `ThreadPool` 的 `MayBlock` 工作线程把辅助脚本写成带 BOM 的 UTF-8 `.ps1` 文件（`<profile>/zsubera-updates/zsubera-update-helper.ps1`），用原始命令行字符串 `base::LaunchProcess(cmd, options)` 直接启动 PowerShell（不经过 `CommandLine` 解析与重排）。辅助脚本先在 45 秒内等待浏览器主进程退出，再在 25 秒内等待安装目录下剩余的 `chrome` / `Zsubera` / `chrome_proxy` 进程退出，然后用 `Start-Process -PassThru -Wait -WindowStyle Hidden` 运行下载的 Setup（`/S` + `/DIR="<安装目录>"`）：退出码 0 时删除 Setup 与日志；失败时写 `install-failed.txt` 与 `install-last.log`；**无论成功还是失败都会重新启动 `Zsubera.exe`（不存在时回退 `chrome.exe`）**，不再让用户卡在旧版本。新增真实端到端测试 `scripts/m9_updateapply_e2e.mjs` **5/5 PASS**，E2E 清单更新为 **122 个 E2E 套件 / 731 处断言**。Chromium 补丁 `chromium-patches/0039-zsubera-0.30.6.patch`（2 个文件，+166 / -80），基线 0.30.5 提交 `9797b643fb217`，`chromium/src` 提交 `569003e285efc`。

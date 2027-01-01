@@ -173,6 +173,7 @@ async function main() {
   delete env.ZSUBERA_VAULT_TARGET;
   Object.assign(env, {
     ZSUBERA_UPDATE_DRY_RUN: '1',
+    ZSUBERA_UPDATE_FEED_URL: `${BASE}/update.json`,
     ZSUBERA_AGENTD_PATH: AGENTD, ZSUBERA_POLICY_FILE: POLICY,
     ZSUBERA_LLM_BASE_URL: 'http://127.0.0.1:1/v1',
     ZSUBERA_LLM_MODEL: 'zsubera-fake-model',
@@ -215,8 +216,7 @@ async function main() {
     check('update progress bar exists and is hidden before starting a download',
           snap.progressShown === false,
           JSON.stringify({shown: snap.progressShown}));
-    await cdp.ev(`(() => { const el = document.querySelector('#update-feed-url'); el.value = ${JSON.stringify(`${BASE}/update.json`)};
-      el.dispatchEvent(new Event('input', {bubbles: true})); document.querySelector('#update-check').click(); return true; })()`);
+    await cdp.ev(`(() => { document.querySelector('#update-check').click(); return true; })()`);
     snap = await waitUi(cdp, (s) => s.status.includes('发现新版本 9.9.9'), 10000);
     check('checking the throttled feed reports 发现新版本 9.9.9 with install button while progress stays hidden',
           snap.status.includes('发现新版本 9.9.9') && snap.installVisible === true &&

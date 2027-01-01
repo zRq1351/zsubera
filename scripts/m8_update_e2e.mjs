@@ -40,28 +40,32 @@ const PAYLOAD_SHA = crypto.createHash('sha256').update(PAYLOAD).digest('hex');
 const log = (...args) => console.log('[m8-update-e2e]', ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// The update feed URL is built into the browser (0.30.7) and cannot be edited
+// from the settings page; this test overrides it with ZSUBERA_UPDATE_FEED_URL
+// and switches server modes to exercise new / up-to-date / tampered feeds.
+const feedState = {mode: 'new'};
+
 function startUpdateServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
-      if (req.url === '/update.json' || req.url === '/same.json') {
-        const version = req.url === '/update.json' ? '9.9.9' : '0.30.6';
-        const body = JSON.stringify({
-          version,
-          notes: '测试更新：新增示例功能与修复。',
-          url: `${BASE}/Zsubera-${version}-win64-Setup.exe`,
-          sha256: PAYLOAD_SHA,
-          size: PAYLOAD.length,
-        });
-        res.writeHead(200, {'Content-Type': 'application/json'});
-        res.end(body);
-        return;
-      }
-      if (req.url === '/bad.json') {
+      if (req.url === '/update.json') {
+        if (feedState.mode === 'same') {
+          res.writeHead(200, {'Content-Type': 'application/json'});
+          res.end(JSON.stringify({
+            version: '0.30.7', notes: '已是最新',
+            url: `${BASE}/Zsubera-0.30.7-win64-Setup.exe`,
+            sha256: PAYLOAD_SHA, size: PAYLOAD.length,
+          }));
+          return;
+        }
+        const bad = feedState.mode === 'bad';
         res.writeHead(200, {'Content-Type': 'application/json'});
         res.end(JSON.stringify({
-          version: '9.9.9', notes: 'bad hash',
+          version: '9.9.9',
+          notes: bad ? 'bad hash' : '测试更新：新增示例功能与修复。',
           url: `${BASE}/Zsubera-9.9.9-win64-Setup.exe`,
-          sha256: '0'.repeat(64), size: PAYLOAD.length,
+          sha256: bad ? '0'.repeat(64) : PAYLOAD_SHA,
+          size: PAYLOAD.length,
         }));
         return;
       }
@@ -138,7 +142,7 @@ const READ = `(() => {
     status: txt('#update-status').trim(),
     installVisible: el('#update-install') ? !el('#update-install').hidden : false,
     checkDisabled: el('#update-check') ? !!el('#update-check').disabled : true,
-    feedUrl: el('#update-feed-url') ? el('#update-feed-url').value : '',
+    feedInputPresent: Boolean(el('#update-feed-url')),
     settingsShown: el('#view-settings') && !el('#view-settings').hidden,
   };
 })()`;
@@ -159,7 +163,7 @@ async function main() {
   if (!fs.existsSync(AGENTD)) throw new Error('agentd.exe not found: ' + AGENTD);
   const versionFile = path.join(path.dirname(CHROME), 'VERSION');
   const prevVersion = fs.existsSync(versionFile) ? fs.readFileSync(versionFile, 'utf8') : null;
-  if (prevVersion === null) fs.writeFileSync(versionFile, '0.30.6', 'ascii');
+  if (prevVersion === null) fs.writeFileSync(versionFile, '0.30.7', 'ascii');
   const server = await startUpdateServer();
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zsubera-m8-update-'));
   const env = {...process.env};
@@ -173,6 +177,7 @@ async function main() {
     env: {
       ...env,
       ZSUBERA_UPDATE_DRY_RUN: '1',
+      ZSUBERA_UPDATE_FEED_URL: `${BASE}/update.json`,
       ZSUBERA_LLM_BASE_URL: 'http://127.0.0.1:1/v1',
       ZSUBERA_LLM_API_KEY: 'e2e-test-key', ZSUBERA_LLM_MODEL: 'zsubera-fake-model',
       ZSUBERA_AGENTD_PATH: AGENTD, ZSUBERA_POLICY_FILE: POLICY,
@@ -203,29 +208,21 @@ async function main() {
       checks.push({name, ok: Boolean(ok)});
       log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' - ' + extra : ''}`);
     };
-    const setFeed = async (url) => {
-      await cdp.ev(`(() => {
-        const el = document.querySelector('#update-feed-url');
-        el.value = ${JSON.stringify(url)};
-        el.dispatchEvent(new Event('input', {bubbles: true}));
-        return true;
-      })()`);
-    };
     const clickCheck = () => cdp.ev(`(() => { document.querySelector('#update-check').click(); return true; })()`);
 
     let snap = await cdp.ev(READ);
-    check('settings view shows current version', snap.settingsShown && snap.version === '0.30.6',
+    check('settings view shows current version', snap.settingsShown && snap.version === '0.30.7',
           JSON.stringify({shown: snap.settingsShown, version: snap.version}));
-    check('update feed URL defaults to the built-in GitHub Releases latest update.json',
-          snap.feedUrl === 'https://github.com/zRq1351/zsubera/releases/latest/download/update.json',
-          JSON.stringify({feedUrl: snap.feedUrl}));
+    check('update source is built in: no editable feed URL field in settings',
+          snap.feedInputPresent === false,
+          JSON.stringify({feedInputPresent: snap.feedInputPresent}));
 
     // 1) New version available -> download & verify -> dry-run install.
-    await setFeed(`${BASE}/update.json`);
+    feedState.mode = 'new';
     await clickCheck();
     snap = await waitFor(cdp, (s) => s.status.includes('发现新版本') ? s : null);
     check('checking the feed reports the newer version with notes',
-          snap.status.includes('发现新版本 9.9.9') && snap.status.includes('当前 0.30.6') &&
+          snap.status.includes('发现新版本 9.9.9') && snap.status.includes('当前 0.30.7') &&
           snap.status.includes('测试更新') && snap.installVisible === true,
           JSON.stringify({status: snap.status, installVisible: snap.installVisible}));
 
@@ -242,7 +239,7 @@ async function main() {
           JSON.stringify({status: snap.status}));
 
     // 2) Up-to-date feed.
-    await setFeed(`${BASE}/same.json`);
+    feedState.mode = 'same';
     await clickCheck();
     snap = await waitFor(cdp, (s) => s.status.includes('已是最新版本') ? s : null);
     check('an up-to-date feed reports 「已是最新版本」',
@@ -250,7 +247,7 @@ async function main() {
           JSON.stringify({status: snap.status}));
 
     // 3) Tampered feed (wrong sha256) is rejected and the file removed.
-    await setFeed(`${BASE}/bad.json`);
+    feedState.mode = 'bad';
     await clickCheck();
     snap = await waitFor(cdp, (s) => s.status.includes('发现新版本') ? s : null);
     if (snap.installVisible) {

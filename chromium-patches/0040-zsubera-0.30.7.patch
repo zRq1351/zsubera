@@ -1,0 +1,430 @@
+diff --git a/chrome/browser/agent/agent_settings.cc b/chrome/browser/agent/agent_settings.cc
+index 192f4d2bcf7d4..88ede0c3a29f8 100644
+--- a/chrome/browser/agent/agent_settings.cc
++++ b/chrome/browser/agent/agent_settings.cc
+@@ -89,7 +89,6 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+                                 kDefaultAutoExportReport);
+   registry->RegisterStringPref(kReportExportDirPref, std::string());
+   registry->RegisterBooleanPref(kOnboardingDonePref, false);
+-  registry->RegisterStringPref(kUpdateFeedUrlPref, std::string());
+   registry->RegisterBooleanPref(kUpdateRequireSignedPref, false);
+   registry->RegisterStringPref(kNotifyWebhookUrlPref, std::string());
+ }
+@@ -222,15 +221,15 @@ void SaveOnboardingDone(Profile* profile, bool done) {
+ }
+ 
+ std::string GetUpdateFeedUrl(Profile* profile) {
+-  if (!profile) {
+-    return kDefaultUpdateFeedUrl;
++  // Built-in feed URL only (0.30.7): the update source is compiled into the
++  // browser and cannot be changed from the UI or profile preferences. Local
++  // tests override it with ZSUBERA_UPDATE_FEED_URL.
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  if (auto override_url = env->GetVar("ZSUBERA_UPDATE_FEED_URL");
++      override_url && !override_url->empty()) {
++    return *override_url;
+   }
+-  const std::string saved = profile->GetPrefs()->GetString(kUpdateFeedUrlPref);
+-  return saved.empty() ? std::string(kDefaultUpdateFeedUrl) : saved;
+-}
+-
+-void SaveUpdateFeedUrl(Profile* profile, const std::string& url) {
+-  profile->GetPrefs()->SetString(kUpdateFeedUrlPref, url);
++  return kDefaultUpdateFeedUrl;
+ }
+ 
+ bool GetUpdateRequireSigned(Profile* profile) {
+diff --git a/chrome/browser/agent/agent_settings.h b/chrome/browser/agent/agent_settings.h
+index f6dfd908d4511..da9a712be4e09 100644
+--- a/chrome/browser/agent/agent_settings.h
++++ b/chrome/browser/agent/agent_settings.h
+@@ -101,14 +101,14 @@ inline constexpr char kReportExportDirPref[] =
+ // First-run onboarding wizard: false initially; set to true when the user
+ // finishes or skips it (the "reopen onboarding" button resets it to false).
+ inline constexpr char kOnboardingDonePref[] = "zsubera.agent.onboarding_done";
+-inline constexpr char kUpdateFeedUrlPref[] = "zsubera.updater.feed_url";
+ // When true, update feeds without a valid Ed25519 signature are rejected
+ // (0.29). Default false: unsigned feeds still work but are reported as
+ // unsigned in the update panel.
+ inline constexpr char kUpdateRequireSignedPref[] =
+     "zsubera.updater.require_signed";
+ // Built-in update feed: the latest published GitHub Release's update.json.
+-// Used when no custom feed URL is saved in preferences.
++// Always used as-is (not user-configurable since 0.30.7); only the
++// ZSUBERA_UPDATE_FEED_URL environment variable overrides it in local tests.
+ inline constexpr char kDefaultUpdateFeedUrl[] =
+     "https://github.com/zRq1351/zsubera/releases/latest/download/update.json";
+ 
+@@ -275,10 +275,9 @@ std::string GetReportExportDir(Profile* profile);
+ void SaveReportExportDir(Profile* profile, const std::string& dir);
+ 
+ bool GetOnboardingDone(Profile* profile);
+-// Update feed URL (update.json); falls back to kDefaultUpdateFeedUrl (GitHub
+-// Releases latest update.json) when no custom URL is saved.
++// Built-in update feed URL (update.json), kDefaultUpdateFeedUrl. The
++// ZSUBERA_UPDATE_FEED_URL environment variable overrides it for local tests.
+ std::string GetUpdateFeedUrl(Profile* profile);
+-void SaveUpdateFeedUrl(Profile* profile, const std::string& url);
+ bool GetUpdateRequireSigned(Profile* profile);
+ void SetUpdateRequireSigned(Profile* profile, bool require_signed);
+ void SaveOnboardingDone(Profile* profile, bool done);
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 84e3c778cc883..9993629924249 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -106,7 +106,6 @@ base::DictValue BuildSettingsDict(Profile* profile) {
+            zsubera::GetDisableExtensions(profile));
+   dict.Set("read_only", zsubera::GetReadOnlyMode(profile));
+   dict.Set("encrypt_local_data", zsubera::GetEncryptLocalData(profile));
+-  dict.Set("update_feed_url", zsubera::GetUpdateFeedUrl(profile));
+   dict.Set("update_require_signed",
+            zsubera::GetUpdateRequireSigned(profile));
+   dict.Set("notify_webhook_url", zsubera::GetNotifyWebhookUrl(profile));
+@@ -995,25 +994,12 @@ void AgentUIHandler::HandleRemoveBackgroundQueue(const base::ListValue& args) {
+   FireWebUIListener("background-queue-removed", result);
+ }
+ 
+-void AgentUIHandler::HandleCheckUpdate(const base::ListValue& args) {
++void AgentUIHandler::HandleCheckUpdate(const base::ListValue&) {
+   AllowJavascript();
++  // Built-in update source (0.30.7): the feed URL is compiled in and any
++  // renderer-supplied argument is ignored, so users cannot change it.
+   Profile* profile = Profile::FromWebUI(web_ui());
+-  std::string feed_url = zsubera::GetUpdateFeedUrl(profile);
+-  if (!args.empty() && args[0].is_string()) {
+-    const std::string input(std::string(base::TrimWhitespaceASCII(
+-        args[0].GetString(), base::TRIM_ALL)));
+-    if (!input.empty() && input != feed_url) {
+-      zsubera::SaveUpdateFeedUrl(profile, input);
+-      feed_url = input;
+-    }
+-  }
+-  if (feed_url.empty()) {
+-    zsubera::AgentUpdateInfo info;
+-    info.current_version = zsubera::AgentUpdater::CurrentVersion();
+-    info.error = "请先填写更新源地址（update.json 的 HTTPS 地址）";
+-    OnUpdateChecked(std::move(info));
+-    return;
+-  }
++  const std::string feed_url = zsubera::GetUpdateFeedUrl(profile);
+   GetUpdater()->Check(
+       feed_url,
+       base::BindOnce(&AgentUIHandler::OnUpdateChecked,
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index df6fea1f804a1..e437b446765d9 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.6";
++inline constexpr char kZsuberaVersion[] = "0.30.7";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 4b92970055a23..1569e4f7a6e9f 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -505,10 +505,10 @@
+       <p id="settings-search-empty" class="muted" hidden>没有匹配的设置项</p>
+       <section class="panel" id="settings-llm">
+         <h2>AI 模型设置</h2>
+-        <p class="muted">配置保存在当前浏览器配置文件中，重启后仍然生效。API Key 保存在 Windows 凭据管理器（系统凭据金库）中，不会以明文写入配置文件；旧版经 DPAPI 加密保存的 Key 会在首次使用时自动迁移到凭据金库。正在运行的任务不受设置修改影响。</p>
++        <p class="muted">API Key 保存在 Windows 凭据管理器；修改对之后的任务生效。</p>
+ 
+         <div class="field">
+-          <label for="llm-provider-preset">供应商预设（自动填入 API 地址与模型，可继续手动修改）</label>
++          <label for="llm-provider-preset">供应商预设</label>
+           <select id="llm-provider-preset">
+             <option value="custom">自定义 / 手动填写</option>
+             <option value="deepseek">DeepSeek（deepseek-chat）</option>
+@@ -522,7 +522,7 @@
+         </div>
+ 
+         <div class="field">
+-          <label for="llm-base-url">API 地址（OpenAI 兼容 Base URL）</label>
++          <label for="llm-base-url">API 地址（OpenAI 兼容）</label>
+           <input id="llm-base-url" type="url" autocomplete="off"
+               spellcheck="false" placeholder="https://api.openai.com/v1">
+           <span id="llm-base-url-source" class="muted"></span>
+@@ -536,21 +536,21 @@
+         </div>
+ 
+         <div class="field">
+-          <label for="llm-fallback-model">备用模型（可选，留空关闭）</label>
++          <label for="llm-fallback-model">备用模型（可选）</label>
+           <input id="llm-fallback-model" type="text" autocomplete="off"
+               spellcheck="false" placeholder="例如 deepseek-reasoner / qwen-vl-max">
+-          <span class="muted">默认沿用主模型 API 地址与 Key；需要时可继续在下方单独填写备用 API 地址与备用 API Key。主模型请求失败（重试耗尽或不可重试错误，如模型不存在、不支持图片输入等）时，本轮自动改用备用模型重新请求；成功后本次任务余下回合保持备用模型，下个任务恢复主模型。适合主模型与视觉模型/备用供应商搭配使用。</span>
++          <span class="muted">主模型请求失败时自动改用备用模型，下个任务恢复主模型。</span>
+         </div>
+ 
+         <div class="field">
+-          <label for="llm-fallback-base-url">备用模型 API 地址（可选，留空沿用上方 API 地址）</label>
++          <label for="llm-fallback-base-url">备用模型 API 地址（可选）</label>
+           <input id="llm-fallback-base-url" type="url" autocomplete="off"
+               spellcheck="false" placeholder="例如 https://api.deepseek.com/v1">
+-          <span class="muted">需要把备用模型指向其他供应商或本地端点时填写 http/https 地址；留空沿用主模型 API 地址。</span>
++          <span class="muted">留空沿用主模型 API 地址。</span>
+         </div>
+ 
+         <div class="field">
+-          <label for="llm-fallback-api-key">备用模型 API Key（可选，留空沿用主 API Key）</label>
++          <label for="llm-fallback-api-key">备用模型 API Key（可选）</label>
+           <input id="llm-fallback-api-key" type="password" autocomplete="new-password"
+               spellcheck="false" placeholder="输入备用 API Key（可选）">
+           <span id="llm-fallback-api-key-source" class="muted"></span>
+@@ -572,12 +572,12 @@
+               title="重新显示首次使用引导（配置模型与隐私说明）">重新打开新手引导</button>
+         </div>
+         <p id="settings-status" class="muted" aria-live="polite"></p>
+-        <p class="muted hint">示例：DeepSeek 可填 API 地址 https://api.deepseek.com/v1、模型 deepseek-chat。留空 API 地址或模型时使用默认值。</p>
++        <p class="muted hint">DeepSeek 示例：https://api.deepseek.com/v1，模型 deepseek-chat。</p>
+       </section>
+ 
+       <section class="panel" id="settings-budget">
+         <h2>执行预算</h2>
+-        <p class="muted">限制单个任务最多调用模型的步数（4–30，默认 14）、最长运行时间（10–1800 秒，默认 300 秒）与单任务 Token 上限（0–1000000，默认 0 表示不限）。到达最后一步时会提示模型直接给出结论、不再调用工具；超过步数上限会以「超过单任务最大模型步数限制」结束，超过时长上限会以「超过单任务最长运行时间」结束，超过 Token 上限会以「已达到单任务 Token 预算上限」结束（Token 按供应商返回的 usage 统计；已有轨迹、审计与归档保留）。修改对之后新建的任务生效，界面实时显示当前任务的步数、工具调用次数、用时、Token 用量与 Token 上限。</p>
++        <p class="muted">限制单任务的模型步数（4–30）、最长运行时间（10–1800 秒）与 Token 上限（0 为不限）；修改对之后的新任务生效。</p>
+         <div class="field">
+           <label for="budget-max-steps">单任务最大模型步数</label>
+           <input id="budget-max-steps" type="number" min="4" max="30" step="1"
+@@ -589,7 +589,7 @@
+               inputmode="numeric" placeholder="300">
+         </div>
+         <div class="field">
+-          <label for="budget-max-tokens">单任务 Token 上限（0 表示不限；按供应商返回的 usage 统计）</label>
++          <label for="budget-max-tokens">单任务 Token 上限（0 表示不限）</label>
+           <input id="budget-max-tokens" type="number" min="0" max="1000000" step="1000"
+               inputmode="numeric" placeholder="0">
+         </div>
+@@ -601,7 +601,7 @@
+ 
+       <section class="panel" id="balance-panel">
+         <h2>账户余额</h2>
+-        <p class="muted">通过当前配置的 API Key 向供应商查询账户级余额（支持 DeepSeek、Kimi/Moonshot、OpenRouter；OpenRouter 需管理 Key；OpenAI、通义千问、智谱、本地模型等未公开余额接口时会提示到控制台查看）。查询只读、一次性、不写入配置；余额是整个账号的额度，若想了解本次/会话花费请使用下方「费用估算」。</p>
++        <p class="muted">查询当前 API Key 所属账号的余额（支持 DeepSeek、Kimi、OpenRouter）。</p>
+         <div class="row wrap">
+           <button id="balance-query" type="button">查询账户余额</button>
+         </div>
+@@ -610,7 +610,7 @@
+ 
+       <section class="panel" id="cost-panel">
+         <h2>费用估算</h2>
+-        <p class="muted">可选：填写供应商的输入/输出单价（单位：元 / 百万 tokens，0 表示不估算），任务进度行会在 Token 用量后显示「估算费用：本次 … / 会话 …」。仅按供应商返回的 usage 估算，不含缓存折扣/阶梯计价/汇率换算，实际以账单为准；留空或 0 表示关闭，不改变原有用量显示。</p>
++        <p class="muted">填写供应商单价（元 / 百万 tokens）用于估算任务费用，0 表示关闭；实际以账单为准。</p>
+         <div class="field">
+           <label for="cost-prompt-price">输入单价（元 / 百万 tokens）</label>
+           <input id="cost-prompt-price" type="number" min="0" max="1000000" step="0.01"
+@@ -629,12 +629,12 @@
+ 
+       <section class="panel" id="report-panel">
+         <h2>任务报告</h2>
+-        <p class="muted">开启后，每个任务结束（完成、失败或取消）时会自动把 Markdown 报告写入导出目录（文件名 <code>zsubera-report-&lt;任务ID&gt;.md</code>，包含结论、完整轨迹与 agentd 审计表）；结论卡片下方的「导出报告（Markdown）」手动按钮仍保留，并写入同一导出目录。</p>
++        <p class="muted">任务结束后自动导出 Markdown 报告；也可在结论卡片手动导出。</p>
+         <label class="check">
+           <input id="auto-export" type="checkbox"> 任务结束后自动导出报告
+         </label>
+         <div class="field">
+-          <label for="report-export-dir">报告导出目录（留空则自动导出用系统下载目录、手动导出用 profile 下的 zsubera-exports）</label>
++          <label for="report-export-dir">报告导出目录（留空使用默认目录）</label>
+           <input id="report-export-dir" type="text"
+               placeholder="例如 D:\ZsuberaReports（必须是绝对路径）"
+               spellcheck="false" autocomplete="off">
+@@ -648,16 +648,16 @@
+ 
+       <section class="panel" id="memory-panel">
+         <h2>记忆与知识</h2>
+-        <p class="muted">统一查看和管理本机长期记忆：全局记忆（跨站点偏好，自动注入所有非隔离任务）、站点记忆（按网站来源保存，仅在对应网站任务中带入）与历史任务记录（意图与结论，可通过任务内 search_memory 或下方关键词搜索查找）。可按作用域导出为 JSON 记忆文件（不包含 API Key 与定时任务），并导入合并（按条目去重，受各范围上限约束）。左侧任务页仍保留快捷编辑入口。</p>
++        <p class="muted">管理本机全局记忆、站点记忆与历史任务，可按范围导出/导入 JSON。</p>
+         <p class="muted" id="memory-summary" aria-live="polite">全局记忆 0/10 · 站点记忆 0/50 · 历史任务 0 条</p>
+         <div class="field">
+-          <label for="memory-search">搜索记忆与历史（空格分隔关键词，需全部命中）</label>
++          <label for="memory-search">搜索记忆与历史（空格分隔关键词）</label>
+           <input id="memory-search" type="search" autocomplete="off" spellcheck="false"
+               placeholder="例如：价格 27Q">
+         </div>
+         <label class="check">
+           <input id="memory-hybrid" type="checkbox">
+-          混合检索（关键词 + 本地字词相似度，召回部分/近似匹配并按相关度排序）
++          混合检索（支持近似匹配与相关度排序）
+         </label>
+         <div class="row wrap" role="tablist" aria-label="记忆范围">
+           <button type="button" class="memory-filter active" data-memory-filter="all">全部</button>
+@@ -692,7 +692,7 @@
+ 
+       <section class="panel" id="extension-policy">
+         <h2>扩展治理</h2>
+-        <p class="muted">开启「禁用所有扩展」后，浏览器启动时不会加载任何非组件扩展（包括通过命令行 --load-extension 加载的未打包扩展），第三方扩展与扩展安装都会被阻止；关闭并重启浏览器后恢复。该策略保存在当前浏览器配置文件中，重启浏览器后生效。</p>
++        <p class="muted">开启后启动时不加载任何非组件扩展，重启浏览器生效。</p>
+         <label class="check">
+           <input id="ext-disable" type="checkbox"> 禁用所有扩展（重启浏览器后生效）
+         </label>
+@@ -704,7 +704,7 @@
+ 
+       <section class="panel" id="readonly-panel">
+         <h2>只读模式</h2>
+-        <p class="muted">开启后，Agent 的写操作工具（click、fill、select_option、press_key、upload、download、remember_site_note、remember_global_note）在任何任务中都会被直接拒绝（不进入策略授权，也不会修改页面或本地记忆）；读取、查找、提取、滚动、打开/切换标签等只读工具仍可用。立即对正在运行和之后的任务生效，并保存在当前浏览器配置中。</p>
++        <p class="muted">开启后所有写操作工具（点击、填写、上传等）都会被拒绝，仅保留只读操作；立即生效。</p>
+         <label class="check">
+           <input id="read-only-mode" type="checkbox"> 只读模式（禁止写操作工具）
+         </label>
+@@ -716,7 +716,7 @@
+ 
+       <section class="panel" id="privacy-panel">
+         <h2>本地数据加密</h2>
+-        <p class="muted">开启后，Agent 保存在本机浏览器配置中的会话历史、任务模板、站点记忆、全局记忆、定时任务/页面盯梢、后台任务队列与未完成任务日志将使用 Windows DPAPI（当前 Windows 用户）加密后写入：文件仍为 <code>.json</code>，但内容变为加密信封，不再包含明文意图、页面标题/网址/结论或记忆文本。读取时自动识别并解密，旧的明文文件仍可正常读取；开启或关闭时会立即按新设置重写已加载的本地数据文件。备份导出在设置「备份加密口令」后生成口令加密文件（留空时为明文），报告导出与记忆导出仍是你主动导出的明文文件；API Key 始终单独保存在 Windows 凭据管理器中。</p>
++        <p class="muted">开启后用 Windows DPAPI 加密保存本地会话、记忆、定时任务等数据；API Key 始终存放在凭据管理器。</p>
+         <label class="check">
+           <input id="encrypt-local-data" type="checkbox"> 加密保存本地 Agent 数据（Windows DPAPI）
+         </label>
+@@ -728,15 +728,15 @@
+ 
+       <section class="panel" id="backup-panel">
+         <h2>数据备份与恢复</h2>
+-        <p class="muted">导出会把本机 Agent 的任务模板、站点记忆、全局记忆、审批记忆与历史任务记录保存为 JSON 备份文件（写入报告导出目录；未设置时用 profile 下的 zsubera-exports；不包含 API Key、定时任务、附件或页面内容）。在下方「备份加密口令」填入口令后导出会生成口令加密备份（PBKDF2-HMAC-SHA256 + AES-256-GCM 认证加密，文件格式 zsubera-agent-backup-encrypted，文件中不含明文数据，仅含可选口令提示）；导入加密备份时需在同一输入框填写导出口令。导入时按条目去重合并：模板最多 20 条、站点记忆最多 50 条、全局记忆最多 10 条、审批记忆最多 100 条、历史任务最多 12 条，适合换机迁移或恢复误删；导入不会覆盖或删除现有数据。</p>
++        <p class="muted">备份任务模板、记忆、审批记忆与历史任务为 JSON（不含 API Key）；填写口令后导出为加密备份，导入按条目去重合并。</p>
+         <div class="field">
+-          <label for="backup-password">备份加密口令（可选；留空导出明文备份，导入加密备份时填写导出口令）</label>
++          <label for="backup-password">备份加密口令（可选）</label>
+           <input id="backup-password" type="password" autocomplete="new-password" spellcheck="false"
+-              placeholder="设置导出口令，或导入加密备份时填写导出口令">
+-          <span class="muted">口令只用于本次导出/导入的本地加密与解密，不会保存到磁盘或浏览器配置；请自行牢记，忘记口令将无法恢复加密备份。</span>
++              placeholder="输入加密备份口令">
++          <span class="muted">口令不会保存，忘记将无法恢复加密备份。</span>
+         </div>
+         <div class="field">
+-          <label for="backup-hint">口令提示（可选，会以明文写入加密备份文件，最多 100 字节）</label>
++          <label for="backup-hint">口令提示（可选，明文保存在备份文件中）</label>
+           <input id="backup-hint" type="text" autocomplete="off" spellcheck="false"
+               placeholder="例如：常用口令">
+         </div>
+@@ -751,9 +751,9 @@
+ 
+       <section class="panel" id="notify-panel">
+         <h2>任务通知（Webhook）</h2>
+-        <p class="muted">可选：任务完成/失败/取消，或定时任务、页面盯梢、盯梢自动任务产生提醒时，向此地址发送一条 JSON POST 通知（含事件类型、标题、结果摘要与页面网址；不发送 API Key；无痕/隔离会话不发送；请求超时 10 秒且失败不影响任务；建议使用 HTTPS，本地联调可用 http://127.0.0.1）。留空关闭。</p>
++        <p class="muted">任务完成、失败或提醒时向该地址发送 JSON POST 通知；留空关闭。</p>
+         <div class="field">
+-          <label for="notify-webhook-url">Webhook 地址（http/https，留空关闭）</label>
++          <label for="notify-webhook-url">Webhook 地址</label>
+           <input id="notify-webhook-url" type="url" spellcheck="false" autocomplete="off"
+               placeholder="https://example.com/webhook">
+         </div>
+@@ -765,14 +765,9 @@
+ 
+       <section class="panel" id="update-panel">
+         <h2>软件更新</h2>
+-        <p class="muted">Zsubera AI 浏览器 · 基于 Chromium 开源项目构建。当前版本：<span id="update-current">—</span>。内置更新源为 GitHub Releases 的最新 update.json（<code>https://github.com/zRq1351/zsubera/releases/latest/download/update.json</code>），无需填写即可检查更新；也可改为自定义 HTTPS 地址（本地测试可用 http://127.0.0.1 或 http://localhost）。更新包下载后会校验大小与 SHA-256。官方 update.json 带 Ed25519 签名（<code>sig_alg=ed25519</code> + <code>signature</code>，覆盖版本、SHA-256、大小与下载地址），客户端用内置公钥验签，验签失败会拒绝使用该清单；未签名清单默认仍接受但会在结果中标注，可勾选下方「仅接受带签名的更新清单」强制拒绝。Chromium 原生更新（Google Update / Chromium Updater 及「设置 → 关于」里的系统更新检查）已停用，浏览器只通过此处的 Zsubera 更新功能下载并安装更新，更新过程会显示下载、校验与安装进度。当前安装包尚未做代码签名，请只使用可信的更新源。</p>
+-        <div class="field">
+-          <label for="update-feed-url">更新源地址（留空或使用默认即为 GitHub Releases 最新 update.json）</label>
+-          <input id="update-feed-url" type="text" spellcheck="false"
+-              placeholder="https://github.com/zRq1351/zsubera/releases/latest/download/update.json">
+-        </div>
++        <p class="muted">当前版本：<span id="update-current">—</span>。更新源已内置（GitHub Releases），下载后校验 SHA-256 与 Ed25519 签名。</p>
+         <label class="check">
+-          <input id="update-require-signed" type="checkbox"> 仅接受带 Ed25519 签名的更新清单（拒绝未签名清单）
++          <input id="update-require-signed" type="checkbox"> 仅接受带签名的更新清单（Ed25519）
+         </label>
+         <div class="row wrap">
+           <button id="update-check" type="button">检查更新</button>
+@@ -796,18 +791,18 @@
+ 
+       <section class="panel" id="policy-panel">
+         <h2>安全策略</h2>
+-        <p class="muted">默认：只读操作直接放行；同站普通写操作附预览后放行；跨站写操作与资金/身份类操作必须由你在确认卡片中批准（资金类单笔超过策略上限会被直接拒绝）。这里只能进一步收紧，不能放宽；「禁止写入的站点」优先于确认规则。</p>
++        <p class="muted">只读操作直接放行；同站写操作自动放行；跨站写操作与资金/身份类操作需要确认。此处只能进一步收紧规则。</p>
+ 
+         <label class="check">
+           <input id="policy-strict" type="checkbox"> 所有写操作一律需要人工确认（关闭同站自动放行）
+         </label>
+ 
+         <div id="policy-matrix" class="policy-matrix" aria-live="polite"></div>
+-        <p class="muted">策略由 <code>policy.toml</code>（协议 0.1，默认拒绝）与上方严格模式、下方站点名单及「只读模式」共同决定；禁止写入名单优先于确认规则，读操作不受站点名单影响。</p>
++        <p class="muted">策略由 <code>policy.toml</code>、严格模式、站点名单与只读模式共同决定；禁止写入优先于确认规则。</p>
+ 
+         <div class="policy-simulator" id="policy-simulator">
+           <div class="field">
+-            <label for="policy-test-host">策略模拟：站点主机名或网址</label>
++            <label for="policy-test-host">策略模拟：站点或网址</label>
+             <input id="policy-test-host" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="例如 shop.example.com 或 https://shop.example.com/item">
+           </div>
+@@ -824,21 +819,21 @@
+             <button id="policy-test-run" type="button">模拟判定</button>
+             <span id="policy-test-result" class="policy-test-result" aria-live="polite"></span>
+           </div>
+-          <span class="muted">模拟基于当前表单内容（包括尚未保存的修改）与已保存的只读模式，仅用于预览判定结果，不会触发任何操作。</span>
++          <span class="muted">仅预览判定结果，不会触发任何操作。</span>
+         </div>
+ 
+         <div class="field">
+-          <label for="policy-confirm-hosts">始终需要人工确认的站点（每行一个域名，子域名同样生效）</label>
++          <label for="policy-confirm-hosts">始终需要人工确认的站点</label>
+           <textarea id="policy-confirm-hosts" rows="4"
+               placeholder="例如：&#10;example.com&#10;shop.example.org"></textarea>
+-          <span class="muted">支持粘贴网址，会自动提取并规范化为主机名；最多 50 条。</span>
++          <span class="muted">每行一个域名或网址（子域名同样生效），最多 50 条。</span>
+         </div>
+ 
+         <div class="field">
+-          <label for="policy-deny-hosts">禁止写入的站点（永远只读：命中站点的写操作会被直接拒绝，不会弹出确认卡片）</label>
++          <label for="policy-deny-hosts">禁止写入的站点（永远只读）</label>
+           <textarea id="policy-deny-hosts" rows="4"
+               placeholder="例如：&#10;bank.example.com&#10;example.org"></textarea>
+-          <span class="muted">每行一个域名，子域名同样生效；支持粘贴网址自动规范化；最多 50 条。读操作与打开页面不受影响。</span>
++          <span class="muted">每行一个域名或网址，最多 50 条；命中站点的写操作会被直接拒绝。</span>
+         </div>
+ 
+         <p id="policy-summary" class="muted"></p>
+@@ -849,7 +844,7 @@
+ 
+         <div class="policy-memory" id="approval-memory">
+           <h3>审批记忆</h3>
+-          <p class="muted">本机记录你在确认卡片中对写操作的批准 / 拒绝（站点、操作类型、摘要与时间，最多 100 条），用于在确认卡片上提示该站点的历史审批情况；不会自动放行任何操作，只读模式、禁止写入名单与确认规则仍然生效。记录不包含网页正文或 API Key，随本页的本地加密开关一起加密保存，也会随数据备份导出。</p>
++          <p class="muted">记录确认卡片中的批准/拒绝（最多 100 条），仅用于提示历史审批，不会自动放行操作。</p>
+           <div id="approval-memory-summary" class="muted" aria-live="polite"></div>
+           <div id="approval-memory-list" class="approval-memory-list" aria-live="polite"></div>
+           <div class="row wrap">
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 237a9816e37b3..bb6a8dac90477 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -315,7 +315,6 @@ interface AgentSettings {
+   prompt_price_per_million?: number;
+   completion_price_per_million?: number;
+   onboarding_done?: boolean;
+-  update_feed_url?: string;
+   update_require_signed?: boolean;
+   notify_webhook_url?: string;
+   app_version?: string;
+@@ -875,8 +874,6 @@ function main() {
+   const notifyStatusEl =
+       getRequiredElement<HTMLParagraphElement>('notify-status');
+   const updateCurrentEl = getRequiredElement<HTMLSpanElement>('update-current');
+-  const updateFeedUrlEl =
+-      getRequiredElement<HTMLInputElement>('update-feed-url');
+   const updateCheckEl = getRequiredElement<HTMLButtonElement>('update-check');
+   const updateInstallEl =
+       getRequiredElement<HTMLButtonElement>('update-install');
+@@ -4981,9 +4978,6 @@ let bgQueueClearedNotice = false;
+     hasSavedKey = settings.has_saved_key;
+   onboardingDone = settings.onboarding_done === true;
+   updateCurrentEl.textContent = settings.app_version || '—';
+-  if (document.activeElement !== updateFeedUrlEl) {
+-    updateFeedUrlEl.value = settings.update_feed_url || '';
+-  }
+   updateRequireSignedEl.checked = settings.update_require_signed === true;
+   if (document.activeElement !== notifyWebhookEl) {
+     notifyWebhookEl.value = settings.notify_webhook_url || '';
+@@ -5909,7 +5903,7 @@ let bgQueueClearedNotice = false;
+     updateStatusEl.classList.remove('error');
+     updateStatusEl.textContent = '正在检查更新…';
+     hideUpdateProgress();
+-    chrome.send('checkUpdate', [updateFeedUrlEl.value.trim()]);
++    chrome.send('checkUpdate', []);
+   });
+ 
+   updateRequireSignedSaveEl.addEventListener('click', () => {
