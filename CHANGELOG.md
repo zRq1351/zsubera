@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.31.3 — 2027-01-02
+
+> **0.31.3 历史记忆按需注入。** 任务开始时不再无条件把最近 3 条已完成任务的结论注入系统提示：只有意图包含指代/延续词（刚才、上次、上一次、之前、以前、继续、接着、沿用、照旧等）时才注入；否则跳过并把这段上下文省掉，只追加一句提示让模型在需要时调用 `search_history` / `search_memory` 按需检索，并在轨迹记录「历史记忆按需注入」。站点记忆与全局记忆保持原有自动注入。E2E 清单更新为 **131 个 E2E 套件 / 785 处断言**（新增 `scripts/m9_memoryondemand_e2e.mjs` 5/5 PASS）。Chromium 补丁 `chromium-patches/0047-zsubera-0.31.3.patch`（2 个文件，+58 / -8），基线 0.31.2 提交 `5eec9940b66de`，`chromium/src` 提交 `c00188160ba5f`。
+
+### 实现
+- `agent_service.cc` 新增 `IntentRefersToHistory(intent)`：匹配 30 个指代/延续触发词（刚才/刚刚/上次/上一次/之前/以前/此前/前述/上述/前面提到/前面说/前面查/前面那个/刚才那/刚才的/上一个任务/上个任务/上一轮/上一题/继续/接着/沿用/照旧/同样地/按上次/按刚才/你上次/你之前/刚查）。刻意不收「上面/那个/它/还是/最近」等易误判的短词。
+- 新增 `HasCompletedTaskHistory(sessions)`：判断是否存在状态为「已完成」且结论非空的归档任务。
+- `OnAgentdStarted`：`isolated_` 为假时，若意图命中触发词则照旧调用 `BuildMemoryContext()`（最近 3 条已完成任务的意图 300 字 + 结论 600 字）；未命中且有已完成历史时，跳过注入并在系统提示追加：「（历史任务记忆未自动带入：默认不发送以前的对话记录以节省上下文；如果当前任务需要以前的任务结果，或用户提到以前/上次的信息，请调用 search_history(query) 或 search_memory(query, mode?) 按需检索。）」，同时记轨迹「历史记忆按需注入：未检测到指代/延续类意图，已跳过最近任务上下文的自动注入；模型需要时可调用 search_history / search_memory 按需检索」。没有已完成历史时既不注入也不加提示。
+- `kSystemPrompt` 护栏新增一行：历史任务记录默认不全部带入（仅当意图提到以前/刚才/继续时才自动带入最近结论）；需要更早的任务结果时用 `search_history` / `search_memory` 按需检索，不要凭空猜测（现约 5.0k 字符）。
+- 站点记忆/全局记忆/隔离会话逻辑不变；`agent_updater.h` `kZsuberaVersion = "0.31.3"`。
+
+### 测试与验证
+- 新增 `scripts/m9_memoryondemand_e2e.mjs` **5/5 PASS**：任务 A 完成并产生含 `MEMO_MARK_A` 的结论；任务 B（意图「独立任务B：再次读取当前页面标题」无触发词）系统提示不含「最近任务上下文」与任务 A 结论、含「历史任务记忆未自动带入」及 `search_history`/`search_memory`，模型调用 `search_history` 能取回 `MEMO_MARK_A` 并正常完成，轨迹含「历史记忆按需注入」；任务 C（「把刚才结论里的价格再说一遍」）系统提示含「最近任务上下文」与 `MEMO_MARK_A`，正常完成且轨迹含「带入最近任务上下文」。
+- 回归全 PASS：`m3_memory_e2e`、`m8_continue_e2e`、`m9_taskrecovery_e2e`、`m8_sitenotes_e2e`、`m8_sitenav_e2e`、`m8_sitenoteadd_e2e`、`m9_approvalmemory_e2e`、`m3_shell_e2e`、`m2_e2e`、`m9_tokensave_e2e`、`m8_stream_e2e`、`m9_budgetunlimited_e2e` 6/6、`m8_update_e2e` 7/7；`release-check` 仓库 10/10、`--package` 14/14。
+
+### 说明
+- 触发词为启发式：意图明确提到以前/刚才/继续时会自动注入最近 3 条结论；没有触发词但确实需要历史时，模型会看到提示并通过 `search_history` / `search_memory` 按需检索（轨迹可见）。想更激进地省 token 可继续做 P1（工具结果精简、批量工具调用、截图降分辨率、跳过的站点/全局记忆也按需加载）。
+
 ## 0.31.2 — 2027-01-02
 
 > **0.31.2 省 Token P0。** ① 上下文压缩阈值由 160,000 字节降到 **60,000 字节**，触发后一次压到一半（30,000 字节，滞回），不再长期贴着上限反复小步压缩（减少请求体积与 prompt cache 失效）；压缩摘要改为**结构化短摘要**（`[较早的工具结果已压缩] title=… url=…` + 精简 JSON：正文/值预览、`elements_count/elements_sample`、验证/错误字段），不再截断原始 JSON。② 重复 `read_page` 去重：同一页面内容与参数完全未变时只返回约 400 字节 `{unchanged:true, since_step, note}` 摘要（不再重发 6–9k 字符正文与 elements）；需要全文可传 `force:true`，或改 `max_chars`/`offset`。③ 系统提示 `kSystemPrompt` 从 **9,970 字符精简到 4,905 字符**（-51%，保留全部工具说明、止损、写入核对、安全、记忆规则并补充去重说明）；30 个工具描述同步收紧（BuildTools 字符串量 11,104→8,962）。E2E 清单更新为 **130 个 E2E 套件 / 780 处断言**（新增 `scripts/m9_tokensave_e2e.mjs` 5/5 PASS）。Chromium 补丁 `chromium-patches/0046-zsubera-0.31.2.patch`（4 个文件，+358 / -391），基线 0.31.1 提交 `bbd51ff7838b1`，`chromium/src` 提交 `5eec9940b66de`。
