@@ -1,5 +1,5 @@
 // Copyright 2026 The Zsubera Authors
-// Zsubera 0.30.5 per-user installer (no administrator rights required).
+// Zsubera 0.30.6 per-user installer (no administrator rights required).
 // The installer binary is a small stub with the portable release zip (plus the
 // launcher and uninstaller) appended, followed by a 32-byte footer:
 // magic "ZSUBERASETUP0001" + int64 payload offset + int64 payload size.
@@ -18,7 +18,7 @@ using Microsoft.Win32;
 static class SetupCore
 {
     public const string AppName = "Zsubera";
-    public const string AppVersion = "0.30.5";
+    public const string AppVersion = "0.30.6";
     public const string Publisher = "Zsubera";
     public const string Magic = "ZSUBERASETUP0001";
     public const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zsubera";
@@ -138,7 +138,7 @@ static class SetupCore
     {
         string root = targetDir.TrimEnd('\\') + "\\";
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-        string[] names = new string[] { "chrome", "Zsubera" };
+        string[] names = new string[] { "chrome", "Zsubera", "chrome_proxy" };
         while (DateTime.UtcNow < deadline)
         {
             bool any = false;
@@ -649,13 +649,11 @@ static class SetupProgram
     {
         bool silent = false;
         bool skipShortcuts = false;
-        bool noLaunch = false;
         string dir = null;
         foreach (string a in args)
         {
             if (a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
             else if (a.Equals("/SKIPSHORTCUTS", StringComparison.OrdinalIgnoreCase)) skipShortcuts = true;
-            else if (a.Equals("/NOLAUNCH", StringComparison.OrdinalIgnoreCase)) noLaunch = true;
             else if (a.StartsWith("/DIR=", StringComparison.OrdinalIgnoreCase)) dir = a.Substring(5).Trim('"');
         }
         if (silent)

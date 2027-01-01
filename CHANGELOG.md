@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.30.6 — 2027-01-02
+
+> **0.30.6 维护版修复：应用内更新「下载并安装」后浏览器不更新、手动重开还是旧版。** 0.30.5 及以前 `AgentUIHandler::HandleInstallUpdate` 用 `base::CommandLine::FromString` 组装 `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand <base64>` 启动更新辅助脚本；Chromium 的 `CommandLine` 把 `-WindowStyle` 视为无值开关、把 `Hidden` 视为位置参数，并在序列化时把开关排前面、位置参数排最后，实际命令行变成 `-windowstyle -encodedcommand Hidden`。PowerShell 绑定 `-WindowStyle` 失败，以退出码 `-196608` 在不到 200ms 内退出——此时浏览器尚未关闭，后续 Setup 从未执行、浏览器也从不重启，于是用户看到「新版本更新完毕/浏览器关闭」，手动再打开还是旧版。另外旧实现在 UI 线程同步 `base::WriteFile`，会触发 `thread_restrictions` FATAL DCHECK。0.30.6 改为：在 `ThreadPool` 的 `MayBlock` 工作线程把辅助脚本写成带 BOM 的 UTF-8 `.ps1` 文件（`<profile>/zsubera-updates/zsubera-update-helper.ps1`），用原始命令行字符串 `base::LaunchProcess(cmd, options)` 直接启动 PowerShell（不经过 `CommandLine` 解析与重排）。辅助脚本先在 45 秒内等待浏览器主进程退出，再在 25 秒内等待安装目录下剩余的 `chrome` / `Zsubera` / `chrome_proxy` 进程退出，然后用 `Start-Process -PassThru -Wait -WindowStyle Hidden` 运行下载的 Setup（`/S` + `/DIR="<安装目录>"`）：退出码 0 时删除 Setup 与日志；失败时写 `install-failed.txt` 与 `install-last.log`；**无论成功还是失败都会重新启动 `Zsubera.exe`（不存在时回退 `chrome.exe`）**，不再让用户卡在旧版本。新增真实端到端测试 `scripts/m9_updateapply_e2e.mjs` **5/5 PASS**，E2E 清单更新为 **122 个 E2E 套件 / 731 处断言**。Chromium 补丁 `chromium-patches/0039-zsubera-0.30.6.patch`（2 个文件，+166 / -80），基线 0.30.5 提交 `9797b643fb217`，`chromium/src` 提交 `569003e285efc`。
+
+### 应用内更新安装修复与安装器改进
+
+- **辅助脚本不再被命令行重排破坏**：`HandleInstallUpdate` 不再用 `base::CommandLine::FromString` 拼 `-WindowStyle Hidden -EncodedCommand`，改为把辅助脚本写入 UTF-8（带 BOM）`.ps1` 文件后用原始宽字符串命令行 `base::LaunchProcess(const std::wstring&, options)` 启动 PowerShell；脚本中所有安装目录 / 更新目录 / Setup 路径都做单引号转义。
+- **不阻塞 UI 线程**：目录判定、写 `.ps1` 文件、启动 PowerShell 全部放到 `base::ThreadPool` 的 `MayBlock()` 工作线程执行，结果回投到 UI 线程更新进度并触发退出（等待 1.5 秒后 `chrome::Exit()`）；旧版在 UI 线程同步写文件会命中 `thread_restrictions` DCHECK 崩溃。
+- **安装兜底与可诊断**：辅助脚本等待浏览器主进程退出（最长 45 秒）和安装目录内 `chrome` / `Zsubera` / `chrome_proxy` 退出（最长 25 秒）；Setup 成功（退出码 0）删除已下载的 `Zsubera-<version>-win64-Setup.exe` 与日志；Setup 失败保留 Setup 和当前版本，写 `install-failed.txt`（`exit=<code> at <time>`）与 `install-last.log`（`helper start` / `running setup` / `setup exit=<code>`）；成功或失败最后都尝试重新启动 `Zsubera.exe`（回退 `chrome.exe`）。
+- **安装器同步**：`installer/ZsuberaSetup.cs` 版本号 0.30.6，静默安装等待旧进程退出时把 `chrome_proxy` 也纳入（避免旧代理进程占用文件），并移除从未被使用的 `/NOLAUNCH` 参数解析；`installer/ZsuberaUninstall.cs` 标题版本同步 0.30.6；三个 `installer/bin/*.exe` 用 csc 重建。
+
+### 测试与验证
+
+- 新增 `scripts/m9_updateapply_e2e.mjs` **5/5 PASS**：用 `release/Zsubera-0.30.6-win64` 隔离副本 + 本地 HTTP 更新源 + mock Setup/启动器。
+  - 场景 A（Setup 退出码 0）：校验 mock Setup 收到 `/S` 与精确 `/DIR=<安装目录>`；`VERSION` 更新为 `99.88.77` 且下载的 `Zsubera-99.88.77-win64-Setup.exe` 被删除；`Zsubera.exe` 重启 1 次、无 `install-failed.txt` / `install-last.log` 残留。
+  - 场景 B（Setup 退出码 7）：仍重启 `Zsubera.exe`（累计 2 次）；安装目录 `VERSION` 保持 `99.88.77`，Setup 与 `install-last.log`（含 `setup exit=7`）和 `install-failed.txt`（含 `exit=7`）保留。
+- 回归：`m8_update_e2e` PASS（当前版本断言同步 0.30.6）、`m9_updateprogress_e2e` 5/5、`m9_updatesign_e2e` 6/6、`m9_incrementalinstall_e2e` 5/5（重建后的安装器 stub 增量安装与 ACL 标记保持正常）。
+
+### 限制说明
+
+- 更新安装需要浏览器退出后由后台 PowerShell 辅助脚本继续完成；若脚本被系统策略阻止运行 PowerShell，Setup 不会执行，但浏览器仍会被重新启动，并在 `UserData/<profile>/zsubera-updates` 下保留 Setup 与日志供手动处理。
+- 辅助脚本只接受已通过 SHA-256 校验并位于 profile 的 `zsubera-updates` 目录下的 `Zsubera-*.exe`（沿用 0.30.5 的路径校验与 dry-run 逻辑）。
+
 ## 0.30.5 — 2026-12-31
 
 > **0.30.5 维护版汇总**：让 `read_page` 支持真正的长页面分页读取，并修好快照 JSON 被截烂的问题。0.30.4 真实模型实测（36氪快讯 C4 等）暴露出一个核心读取瓶颈：旧 `read_page` 没有任何参数，快照 JS 先 `slice(0, 8000)`、C++ `OnSnapshot` 又按 `kMaxPageTextChars=8000` **字节**硬截（中文只剩约 2,600 字），滚动后调用 `read_page` 仍只返回同一段顶部文本；模型只能猜关键词用 `find_in_page` 一点点找后文。更糟的是拼好的 JSON（正文+40 个 `elements`）超过 `kMaxToolContentChars=16000` 时，旧 `Truncate` 直接在字节尾部接 `\n...(已截断)` 塞给模型——**产生非法 JSON 并把后面的 `elements` 数组从中间切烂**。0.30.5 给 `read_page` 增加可选 `offset` 与 `max_chars` 参数和精确的分页/滚动元数据（`text_total_chars`、`text_offset`、`text_chars_returned`、`has_more_text`、`next_text_offset`、`scroll_y`、`page_height`、`viewport_height`），`find_in_page` 的 `index`（与快照同一个 `deepText` 坐标系）可直接作为 `read_page` 的 `offset` 读取匹配段落；同时在 `OnToolDone` 统一做快照 JSON 预算裁剪（只收窄 `text` 并同步更新 `next_text_offset`/`has_more_text`，保留完整 `elements`，超限时兜底输出合法 JSON）。新增 `scripts/m9_readpage_e2e.mjs` **5/5 PASS**；E2E 清单为 **121 个套件 / 726 处断言**。Chromium 增量补丁 `chromium-patches/0038-zsubera-0.30.5.patch`（5 个文件，+144 / -14，相对 0.30.4 提交 `d6c63769be7b6`；`chromium/src` 提交 `9797b643fb217`）。

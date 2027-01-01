@@ -1,0 +1,268 @@
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index 99b1d042aebff..84e3c778cc883 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -1101,85 +1101,171 @@ void AgentUIHandler::HandleInstallUpdate(const base::ListValue& args) {
+     return;
+   }
+ 
+-  base::FilePath install_dir;
+-  if (!base::PathService::Get(base::DIR_MODULE, &install_dir)) {
+-    result.Set("ok", false);
+-    result.Set("message", "无法确定安装目录");
+-    FireWebUIListener("update-install-done", result);
+-    return;
+-  }
+-  auto escape = [](const std::wstring& input) {
+-    std::wstring out;
+-    out.reserve(input.size());
+-    for (wchar_t c : input) {
+-      if (c == L'\'') {
+-        out += L"''";
+-      } else {
+-        out.push_back(c);
+-      }
+-    }
+-    return out;
+-  };
+-  std::wstring install_dir_w = install_dir.value();
+-  while (!install_dir_w.empty() &&
+-         (install_dir_w.back() == L'\\' || install_dir_w.back() == L'/')) {
+-    install_dir_w.pop_back();
+-  }
+-  const std::wstring setup_w = escape(setup_path.value());
+-  const std::wstring dir_w = escape(install_dir_w);
+-  const std::wstring pid_w =
+-      base::ASCIIToWide(base::NumberToString(base::GetCurrentProcId()));
+-  // The helper waits for this browser process AND every remaining chrome /
+-  // Zsubera process under the install directory to exit (child processes can
+-  // outlive the browser process briefly, 0.30.1), runs the installer silently
+-  // into the same install directory (UserData and other files are preserved;
+-  // the installer now updates changed files only and reads the payload
+-  // directly), deletes the downloaded Setup.exe, then restarts Zsubera.
+-  const std::wstring script =
+-      L"$p=Get-Process -Id " + pid_w +
+-      L" -ErrorAction SilentlyContinue; while($p -and -not $p.HasExited){"
+-      L"Start-Sleep -Milliseconds 300}; $d='" + dir_w +
+-      L"'; $end=(Get-Date).AddSeconds(20); while((Get-Date) -lt $end){"
+-      L" $left=$false; foreach($n in @('chrome','Zsubera')){"
+-      L" foreach($x in @(Get-Process -Name $n -ErrorAction SilentlyContinue)){"
+-      L" try{ if($x.Path -and $x.Path.StartsWith($d+'\\',"
+-      L"[System.StringComparison]::OrdinalIgnoreCase)){ $left=$true; break } }"
+-      L"catch{} }; if($left){ break } }; if(-not $left){ break };"
+-      L" Start-Sleep -Milliseconds 250 }; $sp=Start-Process -FilePath '" +
+-      setup_w + L"' -ArgumentList '/S','/DIR=\"" + dir_w +
+-      L"\"' -PassThru -Wait -WindowStyle Hidden;"
+-      L" if($sp.ExitCode -eq 0){ Remove-Item -LiteralPath '" + setup_w +
+-      L"' -Force -ErrorAction SilentlyContinue; if(Test-Path '" + dir_w +
+-      L"\\Zsubera.exe'){Start-Process -FilePath '" + dir_w +
+-      L"\\Zsubera.exe'} }";
+-  const std::u16string script16 = base::WideToUTF16(script);
+-  const std::string encoded = base::Base64Encode(
+-      base::as_byte_span(script16));
+-  const std::wstring cmd =
+-      L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden "
+-      L"-EncodedCommand " +
+-      base::ASCIIToWide(encoded);
+-  base::LaunchOptions options;
+-  options.start_hidden = true;
+-  base::Process helper =
+-      base::LaunchProcess(base::CommandLine::FromString(cmd), options);
+-  if (!helper.IsValid()) {
+-    OnUpdateProgress(95, "failed", "无法启动更新安装程序", 0, 0, 0);
+-    result.Set("ok", false);
+-    result.Set("message", "无法启动更新安装程序");
+-    FireWebUIListener("update-install-done", result);
+-    return;
+-  }
+-  OnUpdateProgress(
+-      97, "installing",
+-      "正在关闭浏览器并安装更新（完成后会自动重新启动）…", 0, 0, 0);
+-  result.Set("ok", true);
+-  result.Set("message",
+-             "更新包已校验，浏览器即将关闭并安装更新，完成后会自动重新启动…");
+-  FireWebUIListener("update-install-done", result);
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+-      FROM_HERE, base::BindOnce([]() { chrome::Exit(); }),
+-      base::Milliseconds(1500));
++  // 0.30.6 root-cause fix: previously the helper used
++  // base::CommandLine::FromString(...) with "-WindowStyle Hidden -EncodedCommand
++  // ...". Chromium's CommandLine treats "-WindowStyle" as a valueless switch and
++  // "Hidden" as a positional argument, then serializes switches first and
++  // positional args last, producing "-windowstyle -encodedcommand Hidden".
++  // PowerShell failed to bind -WindowStyle and exited with -196608 in <200ms
++  // before the browser closed, so Setup never ran and the browser never
++  // restarted. Write a UTF-8 (with BOM) .ps1 file and invoke PowerShell via the
++  // raw wstring LaunchProcess overload so the command line is never reordered.
++  //
++  // All disk/env/process work runs on a ThreadPool MayBlock worker because the
++  // browser UI thread has ThreadRestrictions blocking disallowed (synchronous
++  // base::WriteFile on UI thread hits a FATAL DCHECK). On ANY outcome (success
++  // or failure) the helper restarts the browser so the user is never stranded.
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(
++          [](base::FilePath setup_p, base::FilePath updates_d,
++             base::WeakPtr<AgentUIHandler> self,
++             scoped_refptr<base::SequencedTaskRunner> ui_runner) {
++            std::string fail_msg;
++            base::FilePath install_dir;
++            if (!base::PathService::Get(base::DIR_MODULE, &install_dir)) {
++              fail_msg = "无法确定安装目录";
++            } else {
++              auto escape = [](const std::wstring& input) {
++                std::wstring out;
++                out.reserve(input.size());
++                for (wchar_t c : input) {
++                  if (c == L'\'') {
++                    out += L"''";
++                  } else {
++                    out.push_back(c);
++                  }
++                }
++                return out;
++              };
++              std::wstring install_dir_w = install_dir.value();
++              while (!install_dir_w.empty() &&
++                     (install_dir_w.back() == L'\\' ||
++                      install_dir_w.back() == L'/')) {
++                install_dir_w.pop_back();
++              }
++              const std::wstring setup_w = escape(setup_p.value());
++              const std::wstring dir_w = escape(install_dir_w);
++              const std::wstring up_w = escape(updates_d.value());
++              const std::wstring pid_w = base::ASCIIToWide(
++                  base::NumberToString(base::GetCurrentProcId()));
++              const base::FilePath script_path =
++                  updates_d.Append(
++                      FILE_PATH_LITERAL("zsubera-update-helper.ps1"));
++              const std::wstring log_w = up_w + L"\\install-last.log";
++              const std::wstring fail_w = up_w + L"\\install-failed.txt";
++              const std::wstring script =
++                  L"$logFile = '" + log_w + L"'\n"
++                  L"$failMark = '" + fail_w + L"'\n"
++                  L"Remove-Item -LiteralPath $failMark -Force -ErrorAction SilentlyContinue\n"
++                  L"try { Set-Content -LiteralPath $logFile -Value ('helper start ' + "
++                  L"(Get-Date -Format s)) -Encoding UTF8 } catch {}\n"
++                  L"$end1 = (Get-Date).AddSeconds(45)\n"
++                  L"while ((Get-Date) -lt $end1) {\n"
++                  L"  $p = Get-Process -Id " + pid_w + L" -ErrorAction SilentlyContinue\n"
++                  L"  if (-not $p -or $p.HasExited) { break }\n"
++                  L"  Start-Sleep -Milliseconds 300\n"
++                  L"}\n"
++                  L"$d = '" + dir_w + L"'\n"
++                  L"$end = (Get-Date).AddSeconds(25)\n"
++                  L"while ((Get-Date) -lt $end) {\n"
++                  L"  $left = $false\n"
++                  L"  foreach ($n in @('chrome','Zsubera','chrome_proxy')) {\n"
++                  L"    foreach ($x in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {\n"
++                  L"      try { if ($x.Path -and $x.Path.StartsWith($d + '\\', "
++                  L"[System.StringComparison]::OrdinalIgnoreCase)) { $left = $true; break } } catch {}\n"
++                  L"    }\n"
++                  L"    if ($left) { break }\n"
++                  L"  }\n"
++                  L"  if (-not $left) { break }\n"
++                  L"  Start-Sleep -Milliseconds 250\n"
++                  L"}\n"
++                  L"Add-Content -LiteralPath $logFile -Value 'running setup' -Encoding UTF8\n"
++                  L"$code = -1\n"
++                  L"try {\n"
++                  L"  $sp = Start-Process -FilePath '" + setup_w +
++                  L"' -ArgumentList @('/S', ('/DIR=\"' + $d + '\"')) -PassThru -Wait "
++                  L"-WindowStyle Hidden\n"
++                  L"  $code = [int]$sp.ExitCode\n"
++                  L"} catch { Add-Content -LiteralPath $logFile -Value ('setup exception: ' + "
++                  L"$_.Exception.Message) -Encoding UTF8 }\n"
++                  L"Add-Content -LiteralPath $logFile -Value ('setup exit=' + $code) "
++                  L"-Encoding UTF8\n"
++                  L"if ($code -eq 0) {\n"
++                  L"  Remove-Item -LiteralPath '" + setup_w +
++                  L"' -Force -ErrorAction SilentlyContinue\n"
++                  L"  Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue\n"
++                  L"} else {\n"
++                  L"  try { Set-Content -LiteralPath $failMark -Value ('exit=' + $code + ' at ' "
++                  L"+ (Get-Date -Format s)) -Encoding UTF8 } catch {}\n"
++                  L"}\n"
++                  L"if (Test-Path -LiteralPath ($d + '\\Zsubera.exe')) {\n"
++                  L"  Start-Process -FilePath ($d + '\\Zsubera.exe')\n"
++                  L"} elseif (Test-Path -LiteralPath ($d + '\\chrome.exe')) {\n"
++                  L"  Start-Process -FilePath ($d + '\\chrome.exe')\n"
++                  L"}\n";
++              const std::string utf8_script =
++                  std::string("\xEF\xBB\xBF") + base::WideToUTF8(script);
++              if (!base::WriteFile(script_path, utf8_script)) {
++                fail_msg = "无法写入更新安装辅助脚本";
++              } else {
++                std::wstring sys_root_w = L"C:\\Windows";
++                std::unique_ptr<base::Environment> env =
++                    base::Environment::Create();
++                if (auto sr = env->GetVar("SystemRoot")) {
++                  sys_root_w = base::UTF8ToWide(*sr);
++                }
++                const std::wstring ps_path_w =
++                    sys_root_w +
++                    L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
++                const std::wstring cmd =
++                    L"\"" + ps_path_w +
++                    L"\" -NoProfile -NonInteractive -WindowStyle Hidden "
++                    L"-ExecutionPolicy Bypass -File \"" +
++                    script_path.value() + L"\"";
++                base::LaunchOptions options;
++                options.start_hidden = true;
++                base::Process helper = base::LaunchProcess(cmd, options);
++                if (!helper.IsValid()) {
++                  fail_msg = "无法启动更新安装程序";
++                }
++              }
++            }
++            const bool ok = fail_msg.empty();
++            const std::string msg =
++                ok ? "更新包已校验，浏览器即将关闭并安装更新，完成后会自动重新启动…"
++                   : fail_msg;
++            ui_runner->PostTask(
++                FROM_HERE,
++                base::BindOnce(
++                    [](base::WeakPtr<AgentUIHandler> self, bool ok,
++                       const std::string& msg) {
++                      if (!self) {
++                        return;
++                      }
++                      base::DictValue result;
++                      result.Set("ok", ok);
++                      result.Set("message", msg);
++                      if (!ok) {
++                        self->OnUpdateProgress(95, "failed", msg, 0, 0, 0);
++                        self->FireWebUIListener("update-install-done", result);
++                        return;
++                      }
++                      self->OnUpdateProgress(
++                          97, "installing",
++                          "正在关闭浏览器并安装更新（完成后会自动重新启动）…",
++                          0, 0, 0);
++                      self->FireWebUIListener("update-install-done", result);
++                      base::SequencedTaskRunner::GetCurrentDefault()
++                          ->PostDelayedTask(
++                              FROM_HERE,
++                              base::BindOnce([]() { chrome::Exit(); }),
++                              base::Milliseconds(1500));
++                    },
++                    std::move(self), ok, msg));
++          },
++          setup_path, updates_dir, weak_factory_.GetWeakPtr(),
++          base::SequencedTaskRunner::GetCurrentDefault()));
+ }
+ 
+ void AgentUIHandler::HandleClearSessions(const base::ListValue& args) {
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 38f82a21ac6f6..df6fea1f804a1 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.5";
++inline constexpr char kZsuberaVersion[] = "0.30.6";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
