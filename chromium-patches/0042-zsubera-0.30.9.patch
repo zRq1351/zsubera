@@ -1,0 +1,399 @@
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index 5d46eee0a45a1..cbb8bd543b9d9 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -857,6 +857,22 @@ std::string HttpErrorDetailMessage(int code, const std::string& detail) {
+   return detail;
+ }
+ 
++// Reasoning ("thinking") text some OpenAI-compatible providers attach beside
++// the regular content: DeepSeek / Qwen / GLM / Kimi use `reasoning_content`,
++// OpenRouter uses `reasoning`, some gateways use `thinking`. Works for both a
++// streamed `delta` object and a non-streamed `message` object. Returns an
++// empty string when none of the fields is present.
++std::string ReadReasoningText(const base::DictValue& obj) {
++  for (const char* key : {"reasoning_content", "reasoning", "thinking"}) {
++    if (const std::string* text = obj.FindString(key)) {
++      if (!text->empty()) {
++        return *text;
++      }
++    }
++  }
++  return std::string();
++}
++
+ AgentLlmResult ParseCompletionJson(const std::string& body) {
+   AgentLlmResult result;
+   std::optional<base::DictValue> root =
+@@ -880,6 +896,7 @@ AgentLlmResult ParseCompletionJson(const std::string& body) {
+   if (const std::string* content = message->FindString("content")) {
+     result.content = *content;
+   }
++  result.reasoning = ReadReasoningText(*message);
+   if (const base::ListValue* tool_calls = message->FindList("tool_calls")) {
+     for (const base::Value& item : *tool_calls) {
+       const base::DictValue* call = item.GetIfDict();
+@@ -913,8 +930,9 @@ AgentLlmResult ParseCompletionJson(const std::string& body) {
+ }  // namespace
+ 
+ // Incremental parser for an OpenAI-compatible chat completion response. Handles
+-// Server-Sent Events (`data: {...}` lines with `delta.content` text chunks and
+-// `delta.tool_calls` fragments) and transparently falls back to a regular JSON
++// Server-Sent Events (`data: {...}` lines with `delta.content` text chunks,
++// `delta.tool_calls` fragments and reasoning chunks such as
++// `delta.reasoning_content`) and transparently falls back to a regular JSON
+ // completion body when the endpoint ignores `stream: true`.
+ class AgentLlmClient::SseConsumer
+     : public network::SimpleURLLoaderStreamConsumer {
+@@ -987,6 +1005,7 @@ class AgentLlmClient::SseConsumer
+     } else {
+       result.ok = true;
+       result.content = std::move(content_);
++      result.reasoning = std::move(reasoning_);
+       result.prompt_tokens = prompt_tokens_;
+       result.completion_tokens = completion_tokens_;
+       result.total_tokens =
+@@ -1102,10 +1121,22 @@ class AgentLlmClient::SseConsumer
+           content_ += *content;
+         }
+         if (on_delta_) {
+-          on_delta_.Run(*content);
++          on_delta_.Run(*content, /*is_reasoning=*/false);
+         }
+       }
+     }
++    // Reasoning ("thinking") chunks stream beside `content` for reasoning
++    // models; keep them out of `content_` so they are not stored as the
++    // assistant message, but forward them live and return them in the result.
++    const std::string reasoning = ReadReasoningText(*delta);
++    if (!reasoning.empty()) {
++      if (reasoning_.size() < kMaxLlmResponseBytes) {
++        reasoning_ += reasoning;
++      }
++      if (on_delta_) {
++        on_delta_.Run(reasoning, /*is_reasoning=*/true);
++      }
++    }
+     const base::ListValue* tool_calls = delta->FindList("tool_calls");
+     if (!tool_calls) {
+       return;
+@@ -1151,6 +1182,7 @@ class AgentLlmClient::SseConsumer
+   std::string buffer_;
+   std::string raw_json_;
+   std::string content_;
++  std::string reasoning_;
+   std::string server_error_;
+   int prompt_tokens_ = 0;
+   int completion_tokens_ = 0;
+diff --git a/chrome/browser/agent/agent_llm_client.h b/chrome/browser/agent/agent_llm_client.h
+index 8fac6045b4a30..82fb82ea4047a 100644
+--- a/chrome/browser/agent/agent_llm_client.h
++++ b/chrome/browser/agent/agent_llm_client.h
+@@ -38,6 +38,10 @@ struct AgentLlmResult {
+   bool ok = false;
+   std::string error;
+   std::string content;
++  // Reasoning ("thinking") text returned by reasoning models beside
++  // `content` (reasoning_content / reasoning / thinking). Never appended to
++  // the assistant message history; surfaced live and kept for the trace.
++  std::string reasoning;
+   std::vector<AgentToolCall> tool_calls;
+   // Token usage reported by the provider (`usage`), when present; 0 otherwise.
+   int prompt_tokens = 0;
+@@ -59,9 +63,12 @@ class AgentLlmClient {
+   ~AgentLlmClient();
+ 
+   using Callback = base::OnceCallback<void(AgentLlmResult)>;
+-  // Receives incremental assistant text chunks while a chat completion is
+-  // streamed (OpenAI SSE, `stream: true`).
+-  using DeltaCallback = base::RepeatingCallback<void(const std::string&)>;
++  // Receives incremental model output while a chat completion is streamed
++  // (OpenAI SSE, `stream: true`). `text` is the chunk; `is_reasoning` is true
++  // for reasoning ("thinking") chunks (delta.reasoning_content / reasoning /
++  // thinking) and false for regular assistant content chunks.
++  using DeltaCallback =
++      base::RepeatingCallback<void(const std::string& text, bool is_reasoning)>;
+ 
+   // Sends `messages` (OpenAI chat format) with the tool schema. `on_delta`
+   // (may be null) receives streamed text chunks; endpoints that ignore
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index b165ee46130ad..a7606515a2845 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1290,10 +1290,15 @@ base::DictValue AgentService::GetState() const {
+     state.Set("last_ask", std::move(last_ask));
+   }
+   // Streaming model output of the current turn (live only while running).
++  // Reasoning ("thinking") chunks of reasoning models are exposed separately
++  // so the panel can show the thinking process in real time.
+   const bool streaming = running_ && llm_stream_active_;
+   state.Set("streaming", streaming);
+   state.Set("streaming_text",
+             streaming ? ClipUtf8(llm_stream_text_, 4000) : std::string());
++  state.Set("reasoning", streaming && !llm_reasoning_text_.empty());
++  state.Set("reasoning_text",
++            streaming ? ClipUtf8(llm_reasoning_text_, 4000) : std::string());
+   // Execution budget / progress: model steps used vs. the task's budget,
+   // tool calls attempted, and elapsed time (live while running, frozen once
+   // the task has finished).
+@@ -1580,6 +1585,7 @@ void AgentService::CleanupAfterTask() {
+   // Stop any live model-output streaming for the finished task.
+   llm_stream_active_ = false;
+   llm_stream_text_.clear();
++  llm_reasoning_text_.clear();
+   stream_notify_timer_.Stop();
+   // Scheduled task bookkeeping: record the outcome on the schedule, then close
+   // the background tab the scheduler opened for it (never a user tab).
+@@ -7729,6 +7735,7 @@ void AgentService::SendLlmRequest() {
+   const int turn_seq = ++llm_turn_seq_;
+   ++llm_retry_token_;
+   llm_stream_text_.clear();
++  llm_reasoning_text_.clear();
+   llm_stream_active_ = true;
+   stream_notify_timer_.Stop();
+   llm_stream_last_notify_ = base::TimeTicks();
+@@ -7925,13 +7932,16 @@ void AgentService::RetryModelTurn(int token) {
+   SendLlmRequest();
+ }
+ 
+-void AgentService::OnLlmDelta(int turn_seq, const std::string& delta) {
++void AgentService::OnLlmDelta(int turn_seq,
++                              const std::string& delta,
++                              bool is_reasoning) {
+   if (!running_ || !llm_stream_active_ || turn_seq != llm_turn_seq_ ||
+       delta.empty()) {
+     return;
+   }
+-  if (llm_stream_text_.size() < 12000) {
+-    llm_stream_text_ += delta;
++  std::string& target = is_reasoning ? llm_reasoning_text_ : llm_stream_text_;
++  if (target.size() < 12000) {
++    target += delta;
+   }
+   // Coalesce state pushes to at most ~10 per second: the first delta pushes
+   // right away (so the panel starts rendering immediately), further deltas
+@@ -7965,6 +7975,7 @@ void AgentService::OnLlmResponse(int turn_seq, AgentLlmResult result) {
+   }
+   llm_stream_active_ = false;
+   llm_stream_text_.clear();
++  llm_reasoning_text_.clear();
+   stream_notify_timer_.Stop();
+   if (!running_) {
+     return;
+@@ -8007,6 +8018,16 @@ void AgentService::OnLlmResponse(int turn_seq, AgentLlmResult result) {
+   }
+   messages_.Append(std::move(assistant));
+ 
++  // Reasoning ("thinking") returned by reasoning models (0.30.9): recorded as
++  // its own trace entry so the thinking process stays inspectable after the
++  // live stream card hides, and in history / report exports.
++  if (!result.reasoning.empty()) {
++    AddTrace("think",
++             base::StrCat({"思考过程（第 ", base::NumberToString(step_),
++                           " 步）"}),
++             ClipUtf8(result.reasoning, 1200));
++  }
++
+   if (result.tool_calls.empty()) {
+     if (!pending_steers_.empty()) {
+       // The user steered the task while this final answer was in flight: do
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 3c64ac71cbaf0..c273a990db1d4 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -317,7 +317,9 @@ class AgentService : public base::SupportsUserData::Data,
+   // late responses or streamed chunks from a cancelled or superseded turn are
+   // ignored.
+   void OnLlmResponse(int turn_seq, AgentLlmResult result);
+-  void OnLlmDelta(int turn_seq, const std::string& delta);
++  void OnLlmDelta(int turn_seq,
++                  const std::string& delta,
++                  bool is_reasoning);
+   void OnLlmStreamNotifyTimer();
+   void RunNextToolCall();
+   void AuthorizeReadAction(const AgentToolCall& tool_call,
+@@ -655,8 +657,11 @@ class AgentService : public base::SupportsUserData::Data,
+   std::string last_ask_link_;
+   // Model output streaming (0.9.0): deltas of the current turn are coalesced
+   // into `llm_stream_text_` and pushed to the panel via state updates.
++  // Reasoning ("thinking") chunks of reasoning models (0.30.9) are collected
++  // separately in `llm_reasoning_text_` and streamed live as well.
+   int llm_turn_seq_ = 0;
+   std::string llm_stream_text_;
++  std::string llm_reasoning_text_;
+   bool llm_stream_active_ = false;
+   base::OneShotTimer stream_notify_timer_;
+   base::TimeTicks llm_stream_last_notify_;
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 8c7603ac1993b..fdfc166b747a4 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.8";
++inline constexpr char kZsuberaVersion[] = "0.30.9";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index b43552dddcc52..a727f00f2a6de 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -202,7 +202,11 @@
+       </section>
+ 
+       <section id="stream-card" hidden>
+-        <div class="stream-head"><span class="stream-dot" aria-hidden="true"></span>模型正在输出</div>
++        <div class="stream-head"><span class="stream-dot" aria-hidden="true"></span><span id="stream-head-text">模型正在输出</span></div>
++        <div id="reasoning-block" hidden>
++          <div class="stream-subhead">思考过程</div>
++          <pre id="reasoning-text" class="stream-text stream-reasoning"></pre>
++        </div>
+         <pre id="stream-text" class="stream-text"></pre>
+       </section>
+ 
+diff --git a/chrome/browser/resources/agent/app.css b/chrome/browser/resources/agent/app.css
+index 0a7121a77de3b..62deb17f3b6ed 100644
+--- a/chrome/browser/resources/agent/app.css
++++ b/chrome/browser/resources/agent/app.css
+@@ -1334,6 +1334,12 @@ input::placeholder {
+   background: rgba(180, 83, 9, 0.1);
+ }
+ 
++.kind-think {
++  color: #475569;
++  border-color: rgba(71, 85, 105, 0.35);
++  background: rgba(71, 85, 105, 0.1);
++}
++
+ #audit-section {
+   display: flex;
+   flex-direction: column;
+@@ -1805,6 +1811,29 @@ code {
+   color: var(--agent-fg);
+ }
+ 
++/* Reasoning ("thinking") stream of reasoning models (0.30.9): shown live above
++   the regular model output while a turn is in flight. */
++.stream-subhead {
++  margin-bottom: 3px;
++  font-size: 11px;
++  font-weight: 600;
++  color: var(--agent-muted);
++}
++
++#reasoning-block {
++  display: flex;
++  flex-direction: column;
++  min-width: 0;
++}
++
++.stream-reasoning {
++  max-height: 140px;
++  padding-left: 8px;
++  border-left: 2px solid var(--agent-border);
++  color: var(--agent-muted);
++  font-size: 12px;
++}
++
+ /* ---- Task templates, history continue, schedule extras (0.10.0) ---------- */
+ 
+ .template-row {
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index 0e10f538f530b..d292e1aa56b59 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -121,6 +121,8 @@ interface BackgroundState {
+   pending_takeover?: {kind?: string, reason?: string}|null;
+   streaming?: boolean;
+   streaming_text?: string;
++  reasoning?: boolean;
++  reasoning_text?: string;
+ }
+ 
+ interface ScheduleItem {
+@@ -212,6 +214,8 @@ interface AgentState {
+   last_ask?: AskContext|null;
+   streaming?: boolean;
+   streaming_text?: string;
++  reasoning?: boolean;
++  reasoning_text?: string;
+   schedules?: ScheduleItem[];
+   alerts?: ScheduleAlert[];
+   workflows?: WorkflowItem[];
+@@ -454,7 +458,11 @@ function main() {
+   const askReuseRowEl = getRequiredElement<HTMLElement>('ask-reuse-row');
+   const askReuseEl = getRequiredElement<HTMLButtonElement>('ask-reuse');
+   const streamCardEl = getRequiredElement<HTMLElement>('stream-card');
++  const streamHeadTextEl = getRequiredElement<HTMLSpanElement>('stream-head-text');
+   const streamTextEl = getRequiredElement<HTMLPreElement>('stream-text');
++  const reasoningBlockEl = getRequiredElement<HTMLElement>('reasoning-block');
++  const reasoningTextEl =
++      getRequiredElement<HTMLPreElement>('reasoning-text');
+   const askBadgeEl = getRequiredElement<HTMLSpanElement>('ask-context-badge');
+   const askSourceEl =
+       getRequiredElement<HTMLSpanElement>('ask-context-source');
+@@ -1371,8 +1379,15 @@ let bgQueueClearedNotice = false;
+       bgConclusionEl.replaceChildren();
+       bgConclusionCardEl.hidden = true;
+     }
+-    const streamText =
+-        (bg.running && bg.streaming) ? (bg.streaming_text || '') : '';
++    const bgStreaming = Boolean(bg.running && bg.streaming);
++    const bgReasoning = (bgStreaming && bg.reasoning) ? (bg.reasoning_text || '') : '';
++    const bgContent = bgStreaming ? (bg.streaming_text || '') : '';
++    const bgParts: string[] = [];
++    if (bgReasoning.trim().length > 0) {
++      bgParts.push('思考过程：' + bgReasoning.trim());
++    }
++    if (bgContent.trim().length > 0) bgParts.push(bgContent);
++    const streamText = bgParts.join('\n');
+     bgStreamRowEl.hidden = streamText.trim().length === 0;
+     bgStreamTextEl.textContent = streamText;
+     const trace = bg.trace || [];
+@@ -1896,16 +1911,35 @@ let bgQueueClearedNotice = false;
+       }
+     }
+     // Live streamed model output: shown while the model generates the current
+-    // turn and hidden as soon as the turn completes (the conclusion replaces it).
+-    const liveStreaming = !viewingHistory && state.running &&
+-        state.streaming === true &&
+-        (state.streaming_text || '').trim().length > 0;
++    // turn and hidden as soon as the turn completes (the conclusion replaces
++    // it). Reasoning ("thinking") chunks of reasoning models (0.30.9) stream
++    // into their own live block above the regular output.
++    const streamingNow = !viewingHistory && state.running &&
++        state.streaming === true;
++    const liveReasoning = streamingNow ? (state.reasoning_text || '') : '';
++    const liveContent = streamingNow ? (state.streaming_text || '') : '';
++    const hasReasoning = liveReasoning.trim().length > 0;
++    const hasContent = liveContent.trim().length > 0;
++    const liveStreaming = hasReasoning || hasContent;
+     streamCardEl.hidden = !liveStreaming;
+     if (liveStreaming) {
+-      streamTextEl.textContent = state.streaming_text || '';
+-      streamTextEl.scrollTop = streamTextEl.scrollHeight;
+-    } else if (streamTextEl.textContent) {
+-      streamTextEl.textContent = '';
++      streamHeadTextEl.textContent =
++          hasContent ? '模型正在输出' : '模型正在思考…';
++      reasoningBlockEl.hidden = !hasReasoning;
++      if (hasReasoning) {
++        reasoningTextEl.textContent = liveReasoning;
++        reasoningTextEl.scrollTop = reasoningTextEl.scrollHeight;
++      } else if (reasoningTextEl.textContent) {
++        reasoningTextEl.textContent = '';
++      }
++      streamTextEl.textContent = hasContent ? liveContent : '';
++      if (hasContent) {
++        streamTextEl.scrollTop = streamTextEl.scrollHeight;
++      }
++    } else {
++      reasoningBlockEl.hidden = true;
++      if (reasoningTextEl.textContent) reasoningTextEl.textContent = '';
++      if (streamTextEl.textContent) streamTextEl.textContent = '';
+     }
+     startEl.disabled = state.running || (viewingHistory && liveRunning);
+     enqueueEl.hidden = !liveRunning;

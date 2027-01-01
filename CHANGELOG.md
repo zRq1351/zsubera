@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.30.9 — 2027-01-02
+
+> **0.30.9 实时展示模型思考过程。** 对返回推理内容（`reasoning_content` / `reasoning` / `thinking`）的推理模型，Agent 面板的流式卡片在模型正文输出上方新增「思考过程」区块实时渲染（仅思考时标题为「模型正在思考…」，开始输出正文后切为「模型正在输出」）；思考内容不混入结论、不写回模型对话历史，每步结束后记入执行轨迹「思考过程（第 N 步）」（`think` 类型，历史与报告可见）。E2E 清单更新为 **124 个 E2E 套件 / 747 处断言**（新增 `scripts/m9_reasoning_e2e.mjs` 8/8 PASS）。Chromium 补丁 `chromium-patches/0042-zsubera-0.30.9.patch`（8 个文件，+154 / -22），基线 0.30.8 提交 `018f750e82ba2`，`chromium/src` 提交 `831ab648d6151`。
+
+### 思考过程实时展示
+
+- **模型流解析**：`agent_llm_client` 的 SSE 解析读取 `delta.reasoning_content`、`delta.reasoning`、`delta.thinking` 文本（不计入 `content_`，因此不会被当作 assistant 消息写回后续请求），`DeltaCallback` 改为 `(text, is_reasoning)` 区分正文与思考增量；非流式 JSON 的 `message.reasoning_content` 等字段同样读入 `AgentLlmResult.reasoning`。
+- **服务端实时状态**：`AgentService` 新增 `llm_reasoning_text_` 与正文流一样按 ~10 次/秒合并推送；`GetState` 新增 `reasoning`（布尔）与 `reasoning_text`（当前思考片段，最多 4000 字节）；回合结束或任务结束清空。每步模型响应结束时把思考内容记入轨迹 `think`「思考过程（第 N 步）」（最多 1200 字节），后台任务通过继电器状态同样可见。
+- **界面**：流式卡片新增 `#stream-head-text`、`#reasoning-block`、`#reasoning-text`，思考过程以次要样式（左侧竖线、灰色小字）显示在正文之上并自动滚动；后台任务卡片实时行以前缀「思考过程：」显示思考内容；新增 `.kind-think` 轨迹标签样式。
+
+### 测试与验证
+
+- 新增 `scripts/m9_reasoning_e2e.mjs` **8/8 PASS**：请求带 `stream: true`；仅有 `reasoning_content` 时流式卡片只显示思考过程且标题为「模型正在思考…」；正文开始后思考与正文同时可见、标题切为「模型正在输出」；完成后卡片隐藏、结论只含正文、轨迹新增 `think`「思考过程（第 1 步）」；别名 `delta.reasoning` 同样生效；工具调用任务两步各有思考轨迹且工具正常执行；思考内容不会写入后续请求的 assistant 历史；非流式 JSON `message.reasoning_content` 也进入 `think` 轨迹。
+- 回归全 PASS：`m8_stream_e2e`、`m9_budgetunlimited_e2e`、`m3_budget_e2e`、`m8_update_e2e` 7/7。
+
+### 限制说明
+
+- 仅当所配置的模型 / 接口本身返回推理字段时才展示思考过程（如 DeepSeek 推理模型、Qwen/GLM/Kimi 思考模式、OpenRouter `reasoning`）；普通模型不返回该字段时界面行为与之前一致（仅「模型正在输出」）。思考内容仅用于展示与轨迹记录，不会作为模型上下文再次发送。
+
 ## 0.30.8 — 2027-01-02
 
 > **0.30.8 执行预算新增「无限模式」。** `chrome://agent` → 设置 → 执行预算新增「无限模式（不限模型步数、运行时长与 Token）」复选框（`#budget-unlimited`）：勾选并保存后，模型步数、最长运行时间与 Token 上限三项全部取消——任务不会因步数/时长/Token 预算失败（启动时不创建任务超时定时器，不注入步长或时长收尾提示），进度条、后台任务卡片与任务中心显示 `模型步数 N/不限`；勾选时三项数值输入自动禁用，取消勾选后恢复之前保存的数值上限并重新生效。E2E 清单更新为 **123 个 E2E 套件 / 739 处断言**（新增 `scripts/m9_budgetunlimited_e2e.mjs` 6/6 PASS）。Chromium 补丁 `chromium-patches/0041-zsubera-0.30.8.patch`（8 个文件，+130 / -34），基线 0.30.7 提交 `96122adfbd6be`，`chromium/src` 提交 `018f750e82ba2`。
