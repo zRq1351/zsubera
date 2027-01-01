@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.30.8 — 2027-01-02
+
+> **0.30.8 执行预算新增「无限模式」。** `chrome://agent` → 设置 → 执行预算新增「无限模式（不限模型步数、运行时长与 Token）」复选框（`#budget-unlimited`）：勾选并保存后，模型步数、最长运行时间与 Token 上限三项全部取消——任务不会因步数/时长/Token 预算失败（启动时不创建任务超时定时器，不注入步长或时长收尾提示），进度条、后台任务卡片与任务中心显示 `模型步数 N/不限`；勾选时三项数值输入自动禁用，取消勾选后恢复之前保存的数值上限并重新生效。E2E 清单更新为 **123 个 E2E 套件 / 739 处断言**（新增 `scripts/m9_budgetunlimited_e2e.mjs` 6/6 PASS）。Chromium 补丁 `chromium-patches/0041-zsubera-0.30.8.patch`（8 个文件，+130 / -34），基线 0.30.7 提交 `96122adfbd6be`，`chromium/src` 提交 `018f750e82ba2`。
+
+### 执行预算「无限模式」
+
+- **设置项**：新增偏好 `zsubera.agent.budget.unlimited`（默认 `false`）与 `GetBudgetUnlimited/SetBudgetUnlimited`；`saveBudget` 接受可选布尔字段 `unlimited`，仍兼容旧版 `{max_steps,max_seconds,max_tokens}` 调用；`getSettings` 返回 `budget_unlimited`。
+- **保存的数值保留**：无限模式不会清空步数/时长/Token 三个数值输入，只把它们禁用；取消勾选即恢复原来的有限预算并立即对之后的新任务生效。
+- **任务执行**：`AgentService` 在无限模式下把 `max_steps_`、`max_seconds_`、`max_tokens_` 置 0：`StartTask` 不启动 `task_timer_` 超时定时器（人工接管恢复与确认挂起恢复同样跳过），`RunModelTurn` 跳过步数上限检查与「最后一步」提示（时长/Token 上限同理自然跳过）；`GetState`、活动任务快照与历史记录新增 `budget_unlimited` 字段；状态文案与页面 HUD 元信息在无限模式下显示「第 N 步」而非「N/M」。
+- **界面**：执行预算面板新增 `#budget-unlimited` 复选框与说明；勾选时禁用 `#budget-max-steps` / `#budget-max-seconds` / `#budget-max-tokens`，保存时只提交 `{unlimited:true}`；进度行、后台卡片、任务中心前台/后台状态与历史会话查看统一通过 `stepProgressLabel()` 显示 `N/不限`，并继续隐藏时长/Token 上限后缀。
+
+### 测试与验证
+
+- 新增 `scripts/m9_budgetunlimited_e2e.mjs` **6/6 PASS**：默认复选框未勾选且输入可用；设置 4 步预算后工具循环任务在第 4 步失败（旧限制正常）；勾选无限模式保存后三个输入禁用、数值保留为 4/300/0；页面重新加载后仍保持勾选与禁用；无限模式下同一工具循环任务连续 7 个模型回合（6 次工具调用）后正常完成，进度行显示 `模型步数 7/不限` 且无预算失败轨迹；取消勾选后恢复 4/300/0 并重新启用输入；再次运行限步任务在第 4 步失败（限制重新生效）。
+- 回归全 PASS：`m3_budget_e2e`、`m3_budget_warn_e2e`、`m3_timeout_e2e`（10 秒超时仍生效）、`m8_tokenbudget_e2e` 3/3、`m8_update_e2e` 7/7。
+
+### 限制说明
+
+- 无限模式下任务没有步数、时长与 Token 上限，可能持续较长时间并产生较多模型调用费用；可随时点击「停止」或等待模型自行给出结论，取消勾选「无限模式」并保存即恢复有限预算（只对之后的新任务生效）。
+
 ## 0.30.7 — 2027-01-02
 
 > **0.30.7 更新源内置与设置页精简。** 更新源固定为编译进浏览器的 GitHub Releases 最新 `update.json`（`https://github.com/zRq1351/zsubera/releases/latest/download/update.json`），用户无需也无法修改：设置页移除「更新源地址」输入框，`zsubera.updater.feed_url` 偏好项不再注册、不再读取，`checkUpdate` 忽略渲染进程传入的地址参数（仅本地测试用 `ZSUBERA_UPDATE_FEED_URL` 环境变量覆盖测试源）。同时把 `chrome://agent` 设置页 13 个分区/小节的说明文案从大段文字压缩为每项一句，保留全部控件 id、状态提示与原有行为。E2E 清单更新为 **122 个 E2E 套件 / 732 处断言**。Chromium 补丁 `chromium-patches/0040-zsubera-0.30.7.patch`（6 个文件，+57 / -84），基线 0.30.6 提交 `569003e285efc`，`chromium/src` 提交 `96122adfbd6be`。
