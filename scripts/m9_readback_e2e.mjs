@@ -277,6 +277,10 @@ async function main() {
   const chrome = spawn(CHROME, [
     `--user-data-dir=${userDataDir}`, '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-sync',
+    // Native window occlusion would mark the test window hidden when another
+    // window covers it, breaking synthetic page-level scrolling keys.
+    '--disable-backgrounding-occluded-windows',
+    '--disable-features=CalculateNativeWinOcclusion',
     `--remote-debugging-port=${DEBUG_PORT}`, PAGE_URL,
   ], {
     env: {
@@ -332,8 +336,14 @@ async function main() {
 
     // 1) PageDown scroll (fresh page has body focus). Synthetic PageDown only
     // scrolls a foreground tab, so bring the controlled page to the front.
-    await pc.send('Page.bringToFront');
-    await sleep(250);
+    // Synthetic PageDown only scrolls a foreground tab: bring it to front and
+    // wait until the renderer reports it visible (can lag under parallel runs).
+    for (let i = 0; i < 20; i++) {
+      await pc.send('Page.bringToFront');
+      await sleep(150);
+      const vis = await pc.ev(`document.visibilityState`);
+      if (vis === 'visible') break;
+    }
     const preFocus = await pc.ev(`JSON.stringify({focus: document.hasFocus(),
       vis: document.visibilityState, y: Math.round(window.scrollY)})`);
     await startTask('滚动按键任务：用 PageDown 向下滚动页面');

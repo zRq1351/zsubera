@@ -1,0 +1,267 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 5de346f52225a..bdef0bed91069 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -352,7 +352,7 @@ constexpr char kSnapshotExpression[] = R"JS((function() {
+     var slice = bodyStr.slice(off, end);
+     var se = document.scrollingElement || document.documentElement;
+     var hasMore = end < totalChars;
+-    return JSON.stringify({
++    var out = {
+       url: location.href,
+       title: document.title,
+       ready: document.readyState,
+@@ -360,15 +360,26 @@ constexpr char kSnapshotExpression[] = R"JS((function() {
+       text_total_chars: totalChars,
+       text_offset: off,
+       text_chars_returned: slice.length,
+-      has_more_text: hasMore,
+-      next_text_offset: hasMore ? end : 0,
+       scroll_y: se ? Math.round(se.scrollTop) : 0,
+       page_height: se ? se.scrollHeight : 0,
+       viewport_height: window.innerHeight || 0,
+-      elements: elements,
+-      elements_truncated: found.length > elements.length,
+-      iframes: frameInfos.slice(0, 10)
+-    });
++      elements: elements
++    };
++    // Optional fields are omitted when false/empty (lossless: absence means
++    // false/empty/none) to keep read_page results compact (0.31.4).
++    if (hasMore) {
++      out.has_more_text = true;
++      out.next_text_offset = end;
++    }
++    if (found.length > elements.length) {
++      out.elements_truncated = true;
++      out.elements_total = found.length;
++    }
++    var framesOut = frameInfos.slice(0, 10);
++    if (framesOut.length) {
++      out.iframes = framesOut;
++    }
++    return JSON.stringify(out);
+   } catch (e) {
+     return JSON.stringify({url: location.href, title: document.title,
+                            ready: 'error', text: '', elements: []});
+@@ -939,19 +950,30 @@ constexpr char kFillFinishExpression[] = R"JS((function() {
+       length: $LEN, length_chars: String(want).length,
+       verified: verified, match: match
+     };
++    // Verified success: echo only a short preview (the model already knows
++    // what it wrote). Failures / unverified results keep the full readback
++    // (up to 4000 chars) for debugging; read_element remains the full-read
++    // escape hatch (0.31.4).
++    var previewLimit = verified ? 240 : 4000;
++    var withPreview = function(s, n) {
++      s = String(s == null ? '' : s);
++      return s.length > n ? s.slice(0, n) + '…' : s;
++    };
+     if (tag === 'input' && String(el.type) === 'password') {
+       // Never echo password contents back in the tool result.
+       out.value = '';
+       out.value_chars = actual.length;
+       out.value_redacted = true;
+     } else {
+-      out.value = clip(actual, 4000);
++      out.value = withPreview(actual, previewLimit);
+       out.value_chars = actual.length;
++      if (actual.length > previewLimit) out.value_truncated = true;
+     }
+     if (editorKind) {
+       out.editor_kind = editorKind;
+-      out.editor_text = clip(editorText, 4000);
++      out.editor_text = withPreview(editorText, previewLimit);
+       out.editor_text_chars = editorText.length;
++      if (editorText.length > previewLimit) out.editor_text_truncated = true;
+     }
+     return JSON.stringify(out);
+   } catch (e) {
+@@ -1717,11 +1739,12 @@ void AgentCdpSession::Navigate(const std::string& url,
+ }
+ 
+ void AgentCdpSession::ReadPage(ResultCallback callback) {
+-  ReadPage(0, 6000, std::move(callback));
++  ReadPage(0, 6000, 40, std::move(callback));
+ }
+ 
+ void AgentCdpSession::ReadPage(int text_offset,
+                                int max_chars,
++                               int max_elements,
+                                ResultCallback callback) {
+   std::string expression = ReplaceOnce(
+       kSnapshotExpression, "var pageOff = 0;",
+@@ -1732,6 +1755,11 @@ void AgentCdpSession::ReadPage(int text_offset,
+       base::StrCat({"var pageTake = ",
+                     base::NumberToString(std::clamp(max_chars, 200, 20000)),
+                     ";"}));
++  expression = ReplaceOnce(
++      expression, "var MAX_ELEMENTS = 40;",
++      base::StrCat({"var MAX_ELEMENTS = ",
++                    base::NumberToString(std::clamp(max_elements, 1, 80)),
++                    ";"}));
+   SendCommand("Runtime.evaluate", MakeEvaluateParams(expression),
+               base::BindOnce(&AgentCdpSession::OnSnapshot,
+                              weak_factory_.GetWeakPtr(), std::move(callback)));
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index 8fbef042a1fec..825f6afe21fe3 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -57,8 +57,14 @@ class AgentCdpSession : public content::DevToolsAgentHostClient {
+   // text_chars_returned / has_more_text / next_text_offset metadata).
+   void ReadPage(ResultCallback callback);
+   // Paged read of the full-document text starting at UTF-16 offset `text_offset`
+-  // and taking up to `max_chars` UTF-16 characters (0.30.5).
+-  void ReadPage(int text_offset, int max_chars, ResultCallback callback);
++  // and taking up to `max_chars` UTF-16 characters (0.30.5), listing at most
++  // `max_elements` interactive elements (0.31.4; read_page tool defaults to 20,
++  // max 80). Optional result fields (has_more_text/next_text_offset/
++  // elements_truncated/elements_total/iframes) are omitted when false/empty.
++  void ReadPage(int text_offset,
++                int max_chars,
++                int max_elements,
++                ResultCallback callback);
+ 
+   // Reads one element by selector (read-only): full value (clipped to 4000
+   // chars; password values never returned), checked/selected/disabled/
+diff --git a/chrome/browser/agent/agent_llm_client.cc b/chrome/browser/agent/agent_llm_client.cc
+index a9e6440cf3551..a272c01c805d1 100644
+--- a/chrome/browser/agent/agent_llm_client.cc
++++ b/chrome/browser/agent/agent_llm_client.cc
+@@ -108,6 +108,12 @@ base::ListValue BuildTools() {
+               base::DictValue()
+                   .Set("type", "integer")
+                   .Set("description", "本次最多返回正文字符数（默认 6000，范围 500–12000）"));
++    props.Set("max_elements",
++              base::DictValue()
++                  .Set("type", "integer")
++                  .Set("description",
++                       "可选：最多返回多少个交互元素（默认 20，范围 1–80）；被截断时结果"
++                       "带 elements_truncated:true 与 elements_total，可加大此值重新读取"));
+     props.Set("force",
+               base::DictValue()
+                   .Set("type", "boolean")
+@@ -120,10 +126,12 @@ base::ListValue BuildTools() {
+     fn.Set("name", "read_page");
+     fn.Set("description",
+            "只读：读取当前标签页的标题、网址、正文（整页 innerText，含同源 iframe）"
+-           "与可见交互元素 elements（selector/tag/text 可直接用于 click/fill/"
+-           "select_option；富编辑器隐藏代理带 editor_proxy:true）。支持 offset/"
+-           "max_chars 分页（has_more_text/next_text_offset）。同一页面内容未变化时"
+-           "再次读取只返回 {unchanged:true} 摘要，需要完整内容时传 force:true。");
++           "与最多 max_elements 个可见交互元素 elements（默认 20；selector/tag/text "
++           "可直接用于 click/fill/select_option；富编辑器隐藏代理带 editor_proxy:true）。"
++           "支持 offset/max_chars 分页；has_more_text/next_text_offset 仅在还有更多时"
++           "出现（缺省即已读完），elements_truncated/elements_total 仅在截断时出现。"
++           "同一页面内容未变化时再次读取只返回 {unchanged:true} 摘要，需要完整内容时"
++           "传 force:true。");
+     fn.Set("parameters", std::move(schema));
+     base::DictValue tool;
+     tool.Set("type", "function");
+@@ -355,8 +363,10 @@ base::ListValue BuildTools() {
+     fn.Set("description",
+            "向输入框/文本域/可编辑区（含 Monaco/CodeMirror 等代码编辑器）写入文本"
+            "（写操作，不提交）。先发 Ctrl+A 全选再 insertText 替换；返回 verified"
+-           "（回读是否一致）、match、value（密码框不回显）与 editor_text。"
+-           "verified=false 时不要盲目重试同一 fill，先 read_element 核对。");
++           "（回读是否一致）、match、value_chars、value 与 editor_text（密码框不回显）。"
++           "成功时 value/editor_text 仅回前 240 字符预览（更长时带 *_truncated），"
++           "失败/未验证时回完整回读；需要全文用 read_element。verified=false 时不要"
++           "盲目重试同一 fill。");
+     fn.Set("parameters", std::move(schema));
+     base::DictValue tool;
+     tool.Set("type", "function");
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 4e50dbd81e4bc..b229e6cbabc14 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -97,10 +97,10 @@ constexpr char kSystemPrompt[] =
+     "页面快照的 elements 每项含 selector/tag/text（链接含 href，输入控件含 type/value/checked/disabled/expanded/editor_proxy 等），selector 可直接用于 click/fill/select_option/press_key/wait_for/read_element；shadow DOM、同源 iframe 或没有唯一 CSS 选择器的元素用 zs:12 这类引用（页面跳转或元素移除后失效，重新 read_page 获取）。快照的 iframes 列出各 iframe（跨域 accessible:false 不能直接操作，可用 open_url/open_tab 打开其 src）。\n"
+     "工具（标“只读”的不改页面；其余为写操作，会先试运行预览并按策略分级）：\n"
+     "1) open_url(url)：在受控标签页打开 http/https 网址，等待加载并返回快照。\n"
+-    "2) read_page(offset?, max_chars?, force?)：读取当前页快照（标题/网址/正文/可见元素）；offset/max_chars 分页续读（默认最多 6000 字符，看 has_more_text/next_text_offset）。同一页面内容未变化时再次读取只返回 {unchanged:true} 摘要以节省上下文，需要全文传 force:true。工具成功通常已带最新快照，信息够用就不要重复 read_page。\n"
++    "2) read_page(offset?, max_chars?, max_elements?, force?)：读取当前页快照（标题/网址/正文/可见元素）；offset/max_chars 分页续读（默认最多 6000 字符）；elements 默认最多 20 个，可传 max_elements（最高 80），被截断时结果带 elements_truncated:true 与 elements_total。has_more_text/next_text_offset 仅在还有更多时出现（缺省即已读完）；空字段会省略。同一页面内容未变化时再次读取只返回 {unchanged:true} 摘要以节省上下文，需要全文传 force:true。工具成功通常已带最新快照，信息够用就不要重复 read_page。\n"
+     "3) screenshot_page()：截取可见区域为 PNG 并附加到下一条模型消息（只读；敏感输入自动遮罩，masked_fields=处数；只保留最近一张；需视觉模型）。仅当布局/图片/颜色/遮挡等文本难以判断时使用。\n"
+     "4) click(selector) / click_point(x, y)：点击元素；click_point 按最近一次截图坐标定位（须先 screenshot_page，截图后勿滚动/导航；能用 selector 时优先 click）。\n"
+-    "5) fill(selector, value)：向输入框/文本域/可编辑区（含 Monaco/CodeMirror/ACE 等代码编辑器）写入文本（不提交）。先发可信 Ctrl+A 全选再 insertText 替换；返回 verified（回读是否一致）、match、value（密码框不回显）、editor_text。verified=false 时不要盲目重复同一 fill，先 read_element 核对。\n"
++    "5) fill(selector, value)：向输入框/文本域/可编辑区（含 Monaco/CodeMirror/ACE 等代码编辑器）写入文本（不提交）。先发可信 Ctrl+A 全选再 insertText 替换；返回 verified（回读是否一致）、match、value_chars、value（密码框不回显）、editor_text；成功时 value/editor_text 只回前 240 字符预览（更长带 *_truncated），失败/未验证时回完整回读，需要全文用 read_element。verified=false 时不要盲目重复同一 fill，先 read_element 核对。\n"
+     "6) select_option(selector, value)：在 <select> 中选择选项（按 value 或可见文本匹配，不提交）。\n"
+     "7) wait_for(selector?, text?, value?, enabled?, gone?, timeout_ms?)：只读等待异步状态：selector 可见；enabled=true 还须未禁用；value 要求元素当前值等于该字符串（需同时给 selector）；text 要求正文包含；gone=true 等待上述条件消失。至少给 selector/text/value 之一，默认 2500 ms；selector 须来自页面快照。超时返回诊断与 hint，不要原样重试。\n"
+     "8) press_key(key, ctrl?, shift?, alt?)：向当前焦点元素发送真实按键；支持 Enter/Escape/Tab/Backspace/Delete/方向键/空格/PageDown/PageUp/Home/End 及单个字母数字，可配 ctrl/shift/alt 组合（如 key=\"a\"+ctrl=true 为 Ctrl+A，Ctrl+Z 撤销输入）。先用 fill/click 聚焦；Enter/空格按点击分级，带修饰键的组合键不提交表单。\n"
+@@ -2741,8 +2741,8 @@ std::string CompactToolResultSummary(const std::string& content) {
+         "clicked", "pressed", "selected", "restored", "undone", "saved",
+         "uploaded", "downloaded", "unchanged", "since_step", "waited_ms",
+         "value_chars", "text_total_chars", "text_offset", "text_chars_returned",
+-        "has_more_text", "next_text_offset", "elements_truncated", "tag",
+-        "selector", "key", "length"}) {
++        "has_more_text", "next_text_offset", "elements_truncated",
++        "elements_total", "tag", "selector", "key", "length"}) {
+     if (const base::Value* v = dict->Find(key)) {
+       slim.Set(key, v->Clone());
+     }
+@@ -10215,6 +10215,8 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+     };
+     const int text_offset = std::max(0, readIntArg("offset", 0));
+     const int max_chars = std::clamp(readIntArg("max_chars", 6000), 500, 12000);
++    const int max_elements =
++        std::clamp(readIntArg("max_elements", 20), 1, 80);
+     const bool force = args ? args->FindBool("force").value_or(false) : false;
+     AddTrace("action", "read_page",
+              text_offset > 0 ? base::StrCat({"读取正文（从字符 ",
+@@ -10222,10 +10224,11 @@ void AgentService::ExecuteToolCall(const AgentToolCall& tool_call) {
+                                              " 起）"})
+                              : std::string("读取当前页面"));
+     SetStatus("正在读取当前页面");
+-    cdp_->ReadPage(text_offset, max_chars,
++    cdp_->ReadPage(text_offset, max_chars, max_elements,
+                    base::BindOnce(&AgentService::OnReadPageResult,
+                                   weak_factory_.GetWeakPtr(), tool_call,
+-                                  text_offset, max_chars, force));
++                                  text_offset, max_chars, max_elements,
++                                  force));
+     return;
+   }
+   if (tool_call.name == "read_element") {
+@@ -11117,6 +11120,7 @@ void AgentService::FlushPendingVisionMessage() {
+ void AgentService::OnReadPageResult(const AgentToolCall& tool_call,
+                                     int text_offset,
+                                     int max_chars,
++                                    int max_elements,
+                                     bool force,
+                                     bool ok,
+                                     const std::string& error,
+@@ -11146,7 +11150,8 @@ void AgentService::OnReadPageResult(const AgentToolCall& tool_call,
+                     "\n", text ? *text : "", "\n", elements_json});
+   const std::string address =
+       base::StrCat({base::NumberToString(text_offset), "|",
+-                    base::NumberToString(max_chars)});
++                    base::NumberToString(max_chars), "|",
++                    base::NumberToString(max_elements)});
+   const bool duplicate =
+       text_offset == 0 && !force && !last_read_page_signature_.empty() &&
+       last_read_page_signature_ == signature &&
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 9f689c2e4ad97..464d45c9bc5c2 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -507,6 +507,7 @@ class AgentService : public base::SupportsUserData::Data,
+   void OnReadPageResult(const AgentToolCall& tool_call,
+                         int text_offset,
+                         int max_chars,
++                        int max_elements,
+                         bool force,
+                         bool ok,
+                         const std::string& error,
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 73cb2c128b6f7..a0dc3fb1c241d 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.31.3";
++inline constexpr char kZsuberaVersion[] = "0.31.4";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;

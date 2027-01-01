@@ -235,11 +235,14 @@ async function main() {
           JSON.stringify(s ? {off: s.text_offset, expected: f ? f.next_text_offset : -1, len: s.text ? s.text.length : 0} : null));
 
     const t = obs.tail;
-    check('read_page at tail offset reaches document end marker and has_more_text=false (scroll metadata numeric)',
+    check('read_page at tail offset reaches document end marker and omits has_more_text/next_text_offset when done (scroll metadata numeric)',
           Boolean(t) && t.text.includes('END_OF_DOCUMENT_MARKER_999') &&
-          t.has_more_text === false && typeof t.scroll_y === 'number' &&
+          t.has_more_text === undefined && !('next_text_offset' in t) &&
+          typeof t.scroll_y === 'number' &&
           typeof t.page_height === 'number' && typeof t.viewport_height === 'number',
-          JSON.stringify(t ? {hasMore: t.has_more_text, off: t.text_offset, hasEndMark: t.text.includes('END_OF_DOCUMENT_MARKER_999')} : null));
+          JSON.stringify(t ? {hasMore: t.has_more_text, off: t.text_offset,
+                             hasNext: 'next_text_offset' in t,
+                             hasEndMark: t.text.includes('END_OF_DOCUMENT_MARKER_999')} : null));
 
     const ar = obs.around;
     check('find_in_page index deep past old 8KB cap feeds read_page offset to read surrounding text, all tool results valid JSON',

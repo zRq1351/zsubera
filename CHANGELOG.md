@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.31.4 — 2027-01-02
+
+> **0.31.4 安全版工具结果精简（P1）。** 按“无损优先、有损必须留退路”的原则：① `read_page` 仅在 true/非空时输出 `has_more_text`/`next_text_offset`/`elements_truncated`（截断时新增 `elements_total`）/`iframes`，空/false 字段省略；② `read_page` 的 `elements` 默认最多 20 个，新增 `max_elements`（1–80）可取回更多，截断时带 `elements_truncated:true` 与 `elements_total`；③ `fill` 成功（`verified:true`）时 `value`/`editor_text` 只回前 240 字符预览（带 `value_truncated`/`editor_text_truncated` 与完整 `value_chars`/`editor_text_chars`），失败/未验证仍返回 ≤4000 全量便于排错；④ `read_element` 保持 4000 字符上限不变，截图默认不降分辨率。E2E 清单更新为 **132 个 E2E 套件 / 790 处断言**（新增 `scripts/m9_resulttrim_e2e.mjs` 5/5 PASS）。Chromium 补丁 `chromium-patches/0048-zsubera-0.31.4.patch`（6 个文件，+76 / -26），基线 0.31.3 提交 `c00188160ba5f`，`chromium/src` 提交 `81b6694b48066`。
+
+### 工具结果精简
+- `read_page` 快照（`kSnapshotExpression`）：`has_more_text:true` 与 `next_text_offset` 仅在还有更多正文时出现（字段缺省即已读完）；`elements_truncated:true` 与 `elements_total: found.length` 仅在元素被截断时出现；`iframes` 仅在非空时出现；`url/title/ready/text/text_total_chars/text_offset/text_chars_returned/scroll_y/page_height/viewport_height/elements` 保持。
+- `ReadPage(offset, max_chars, max_elements, callback)`：新增元素上限参数（clamp 1–80）；`read_page` 工具解析 `max_elements` 默认 20；`ReadPage(callback)`（open_url/切标签/导航超时等快照）保持 40 个元素；去重地址键含 `max_chars|max_elements`。
+- `fill` 回读（`kFillFinishExpression`）：成功时 `value`/`editor_text` 截到 240 字符 + `…`，附 `value_truncated`/`editor_text_truncated` 与 `value_chars`/`editor_text_chars`；失败/未验证（`verified:false`）仍回 ≤4000 全量；密码框照旧不回显。`read_element` 仍返回 ≤4000 完整值，是取全文的显式退路。
+- Schema/提示：read_page schema 新增 `max_elements`，read_page/fill 描述更新；`kSystemPrompt` 同步 elements 默认 20/max_elements/空字段省略/fill 成功短预览失败全量/全文用 read_element；`CompactToolResultSummary` 保留 `elements_total`。
+
+### 测试与验证
+- 新增 `scripts/m9_resulttrim_e2e.mjs` **5/5 PASS**：read_page 省略可选空/false 字段（无 `has_more_text`/`next_text_offset`/`elements_truncated`/`iframes`，仍有 `elements`）；默认 20 个元素 + `elements_truncated:true` + `elements_total`≥30，`max_elements:80` 返回全部且无截断字段；`fill` 400 字符成功时 `value` 为前 240 字符+`…`（length 241）、`value_chars=400`、`value_truncated:true`；页面把值改成 360 字符时 `fill` 失败返回完整 `value`（`verified:false, match:mismatch`，无 `value_truncated`）；`read_element` 仍返回完整 400 字符值。
+- 更新 `scripts/m9_readpage_e2e.mjs` 末尾分页断言：读完时断言省略 `has_more_text`/`next_text_offset`（而非 false/0）。`m9_readback_e2e` 的 PageDown 用例增加 `--disable-backgrounding-occluded-windows` 与 `--disable-features=CalculateNativeWinOcclusion`，避免测试窗口被遮挡时可见性为 hidden 导致偶发失败。
+- 回归全 PASS：`m9_tokensave_e2e`、`m8_contextpack_e2e` 4/4、`m9_fillrich_e2e` 5/5、`m9_readback_e2e` 9/9、`m9_interact2_e2e` 7/7、`m9_reasoning_e2e` 8/8、`m9_agentdrpc_e2e` 3/3、`m9_uilongtask_e2e` 4/4、`m2_e2e`、`m2_tools_e2e`、`m2_find_e2e`、`m5_shadow_e2e`、`m5_iframe_e2e`、`m8_stream_e2e`、`m3_shell_e2e`、`m3_confirmpolicy_e2e`、`m8_waittune_e2e`、`m9_budgetunlimited_e2e` 6/6、`m8_continue_e2e`、`m8_update_e2e` 7/7；`release-check` 仓库 10/10、`--package` 14/14。
+
+### 说明
+- 所有截断都有退路：`elements` 被截可用 `max_elements` 重新读取；`fill` 成功回读被截可用 `read_element`（≤4000）；正文分页用 `offset/next_text_offset`（缺省字段表示已读完）；因此不丢信息，只是需要时多一次按需调用。
+- 未改：`read_element` 默认仍 4000、`prevValue` 仍完整保留、截图不降分辨率（避免视觉细节丢失）。
+
 ## 0.31.3 — 2027-01-02
 
 > **0.31.3 历史记忆按需注入。** 任务开始时不再无条件把最近 3 条已完成任务的结论注入系统提示：只有意图包含指代/延续词（刚才、上次、上一次、之前、以前、继续、接着、沿用、照旧等）时才注入；否则跳过并把这段上下文省掉，只追加一句提示让模型在需要时调用 `search_history` / `search_memory` 按需检索，并在轨迹记录「历史记忆按需注入」。站点记忆与全局记忆保持原有自动注入。E2E 清单更新为 **131 个 E2E 套件 / 785 处断言**（新增 `scripts/m9_memoryondemand_e2e.mjs` 5/5 PASS）。Chromium 补丁 `chromium-patches/0047-zsubera-0.31.3.patch`（2 个文件，+58 / -8），基线 0.31.2 提交 `5eec9940b66de`，`chromium/src` 提交 `c00188160ba5f`。
