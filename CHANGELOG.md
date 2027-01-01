@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.30.10 — 2027-01-02
+
+> **0.30.10 修复 LeetCode 刷题任务报告暴露的两个缺陷。** ① `fill` 现在在真实文本输入前先发送可信 `Ctrl+A` 按键（`rawKeyDown` + `commands:["selectAll"]` + `keyUp`），让 Monaco / CodeMirror 等代码编辑器的 keymap 自行全选后再由 `Input.insertText` 替换，修复在 LeetCode Monaco 代码编辑器里只追加不替换、`class Solution` 重复叠加导致的 70 步死循环（真实 LeetCode 页面探针验证旧模板被完整替换）；② `agentd` 命名管道客户端为每个实例增加单序列任务运行器串行执行所有 RPC，并按响应 `id` 跳过过期行、移除 32KB 响应行读取上限，修复慢 `audit.query` 与 `action.authorize` 并发读写同一管道串线导致的空 reason deny 与「策略层调用失败或审计落盘失败: timed out or failed reading agentd response」任务中断。E2E 清单更新为 **126 个 E2E 套件 / 755 处断言**（新增 `scripts/m9_fillrich_e2e.mjs` 5/5 PASS、`scripts/m9_agentdrpc_e2e.mjs` 3/3 PASS）。Chromium 补丁 `chromium-patches/0043-zsubera-0.30.10.patch`（5 个文件，+125 / -8），基线 0.30.9 提交 `831ab648d6151`，`chromium/src` 提交 `c79191d8414b2`。
+
+### 富文本编辑器填充修复（`fill`）
+- 原实现只做 JS `focus()` + `el.select()` 后 `Input.insertText`；Monaco / CodeMirror 的隐藏 `textarea` 只镜像选区片段而非全文，`el.select()` 不会让编辑器全选，新代码插在旧模板前（报告里 `class Solution` 重复叠加、`fill("")` 无法清空）。
+- 现在 `OnFillPrepared` 在 `Input.insertText` 前通过 `Input.dispatchKeyEvent` 发送 `Ctrl+A`（`rawKeyDown`、`modifiers=2`、`key/code=A/KeyA`、`vk=65`、`commands:["selectAll"]`，随后 `keyUp`），由编辑器 keymap 完成全选，再插入替换文本；普通 input / textarea / contenteditable 行为不变。
+
+### agentd 管道 RPC 串行化（`agentd_client`）
+- `AgentdClient` 构造时创建 `ThreadPool::CreateSequencedTaskRunner`（MayBlock/UserBlocking/SkipOnShutdown）的 `rpc_runner_`，`SendRpc` 全部投递到该序列执行：同一时刻只有一条请求-响应在管道上。
+- `Shared::Call` 读取响应行时校验 JSON-RPC `id`，不匹配的过期行跳过继续读；`ReadLine` 改为读到换行为止（上限 8 MiB），不再受 8×4096 字节读取次数限制。
+- 根因证据：报告审计链中 `act-69 click`、`act-70 read_page` 均为 `allow/committed`，但面板显示 `act-69 deny reason=`（读到别的响应）与 `act-70` RPC 读取失败。
+
+### 测试与验证
+- 新增 `scripts/m9_fillrich_e2e.mjs` **5/5 PASS**：模拟 CodeMirror 式隐藏 textarea 代理 + 文档状态，断言 `fill` 后文档恰好等于新代码（无重复 `class`、无旧模板残留）、编辑器收到可信 `Ctrl+A`、fill 返回 `filled:true/ok:true`，并验证普通 input 与 contenteditable 替换不变。
+- 新增 `scripts/m9_agentdrpc_e2e.mjs` **3/3 PASS**：内置 C# mock agentd（多线程乱序回复，`audit.query` 延迟 1200ms），2 次 `read_page` 全部放行、无 deny/无 RPC 错误、任务正常完成。
+- 回归全 PASS：`m9_reasoning_e2e` 8/8、`m8_update_e2e` 7/7、`m2_e2e`、`m2_tools_e2e`、`m2_policy_e2e`、`m3_confirmpolicy_e2e`、`m5_shadow_e2e`。
+- 真实页面探针（构建版 Chromium 打开 LeetCode 每日一题）：Monaco 编辑器聚焦其隐藏 `textarea.inputarea` 后 `Ctrl+A`（rawKeyDown + commands selectAll + keyUp）+ `Input.insertText(多行代码)`，旧模板被完整替换为新代码（Monaco 会按语言自动缩进多行文本）。
+
+### 限制说明
+- 富编辑器场景下 Monaco 等会对插入的多行文本自动缩进，缩进可能与模型给出的原文略有差异；旧内容不会残留。
+- 文本插入仍走 CDP `Input.insertText`；对不接受可信按键的极少数自绘编辑器（如基于 Canvas 且无隐藏输入代理），`fill` 可能仍无效，可改用 `click` + `press_key` 或截图定位。
+
 ## 0.30.9 — 2027-01-02
 
 > **0.30.9 实时展示模型思考过程。** 对返回推理内容（`reasoning_content` / `reasoning` / `thinking`）的推理模型，Agent 面板的流式卡片在模型正文输出上方新增「思考过程」区块实时渲染（仅思考时标题为「模型正在思考…」，开始输出正文后切为「模型正在输出」）；思考内容不混入结论、不写回模型对话历史，每步结束后记入执行轨迹「思考过程（第 N 步）」（`think` 类型，历史与报告可见）。E2E 清单更新为 **124 个 E2E 套件 / 747 处断言**（新增 `scripts/m9_reasoning_e2e.mjs` 8/8 PASS）。Chromium 补丁 `chromium-patches/0042-zsubera-0.30.9.patch`（8 个文件，+154 / -22），基线 0.30.8 提交 `018f750e82ba2`，`chromium/src` 提交 `831ab648d6151`。

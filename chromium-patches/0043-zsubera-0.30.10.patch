@@ -1,0 +1,239 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 6edbb95c41f9a..dc87fd18c4421 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -2654,6 +2654,71 @@ void AgentCdpSession::OnFillPrepared(const std::string& selector,
+   }
+   const std::string* prev_string = prepared.FindString("prevValue");
+   const std::string prev_value = prev_string ? *prev_string : std::string();
++  // Select all with a real Ctrl+A key event before inserting the text: the
++  // JS el.select() in the prepare step only works for plain form fields. Rich
++  // editors used by code playgrounds (CodeMirror 5/6, Monaco, ACE) keep their
++  // document outside the hidden textarea, so Input.insertText lands at the
++  // current cursor and leaves the old code in place (duplicated `class
++  // Solution` loops). A trusted Ctrl+A is handled by their keymaps (0.30.10).
++  base::DictValue down;
++  down.Set("type", "rawKeyDown");
++  down.Set("modifiers", 2);  // Ctrl
++  down.Set("key", "a");
++  down.Set("code", "KeyA");
++  down.Set("windowsVirtualKeyCode", 65);
++  down.Set("nativeVirtualKeyCode", 65);
++  base::ListValue commands;
++  commands.Append("selectAll");
++  down.Set("commands", std::move(commands));
++  SendCommand(
++      "Input.dispatchKeyEvent", std::move(down),
++      base::BindOnce(&AgentCdpSession::OnFillSelectAllDown,
++                     weak_factory_.GetWeakPtr(), selector, value, prev_value,
++                     std::move(callback)));
++}
++
++void AgentCdpSession::OnFillSelectAllDown(const std::string& selector,
++                                          const std::string& value,
++                                          const std::string& prev_value,
++                                          ResultCallback callback,
++                                          bool ok,
++                                          const std::string& error,
++                                          const base::DictValue& result) {
++  if (!ok) {
++    base::DictValue failed;
++    failed.Set("ok", false);
++    failed.Set("error", "select-all key event failed: " + error);
++    std::move(callback).Run(true, "", failed);
++    return;
++  }
++  base::DictValue up;
++  up.Set("type", "keyUp");
++  up.Set("modifiers", 2);  // Ctrl
++  up.Set("key", "a");
++  up.Set("code", "KeyA");
++  up.Set("windowsVirtualKeyCode", 65);
++  up.Set("nativeVirtualKeyCode", 65);
++  SendCommand(
++      "Input.dispatchKeyEvent", std::move(up),
++      base::BindOnce(&AgentCdpSession::OnFillSelectAllUp,
++                     weak_factory_.GetWeakPtr(), selector, value, prev_value,
++                     std::move(callback)));
++}
++
++void AgentCdpSession::OnFillSelectAllUp(const std::string& selector,
++                                        const std::string& value,
++                                        const std::string& prev_value,
++                                        ResultCallback callback,
++                                        bool ok,
++                                        const std::string& error,
++                                        const base::DictValue& result) {
++  if (!ok) {
++    base::DictValue failed;
++    failed.Set("ok", false);
++    failed.Set("error", "select-all key release failed: " + error);
++    std::move(callback).Run(true, "", failed);
++    return;
++  }
+   base::DictValue params;
+   params.Set("text", value);
+   SendCommand(
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index 18458717d7ddf..ba895cd78e9fa 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -320,13 +320,28 @@ void SetDialogCallback(DialogCallback callback);
+                        const std::string& error,
+                        const base::DictValue& snapshot_result);
+ 
+-  // Fill action: prepare selection -> Input.insertText -> finish/change.
++  // Fill action: prepare selection -> Ctrl+A (select all) -> Input.insertText
++  // -> finish/change.
+   void OnFillPrepared(const std::string& selector,
+                       const std::string& value,
+                       ResultCallback callback,
+                       bool ok,
+                       const std::string& error,
+                       const base::DictValue& prepared);
++  void OnFillSelectAllDown(const std::string& selector,
++                           const std::string& value,
++                           const std::string& prev_value,
++                           ResultCallback callback,
++                           bool ok,
++                           const std::string& error,
++                           const base::DictValue& result);
++  void OnFillSelectAllUp(const std::string& selector,
++                         const std::string& value,
++                         const std::string& prev_value,
++                         ResultCallback callback,
++                         bool ok,
++                         const std::string& error,
++                         const base::DictValue& result);
+   void OnFillInserted(const std::string& selector,
+                       const std::string& value,
+                       const std::string& prev_value,
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index fdfc166b747a4..d386ef248d624 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.30.9";
++inline constexpr char kZsuberaVersion[] = "0.30.10";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/agent/agentd_client.cc b/chrome/browser/agent/agentd_client.cc
+index 26348897e0d84..650cd8b715e00 100644
+--- a/chrome/browser/agent/agentd_client.cc
++++ b/chrome/browser/agent/agentd_client.cc
+@@ -23,6 +23,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -32,6 +33,9 @@ namespace zsubera {
+ namespace {
+ 
+ constexpr DWORD kPipeTimeoutMs = 15000;
++// Upper bound for a single NDJSON response line. Policy and audit.query
++// responses can be tens of KB, so do not cap lines at a few read chunks.
++constexpr size_t kMaxResponseLineBytes = 8 * 1024 * 1024;
+ 
+ std::string GetEnvString(base::cstring_view name) {
+   std::unique_ptr<base::Environment> env = base::Environment::Create();
+@@ -101,9 +105,11 @@ bool ReadMore(HANDLE pipe, std::string* incoming) {
+   return true;
+ }
+ 
+-// Reads one NDJSON line from the pipe (blocking with timeout).
++// Reads one NDJSON line from the pipe (blocking; each pipe read waits up to
++// kPipeTimeoutMs). Lines are read until the newline arrives; there is no small
++// read-count cap because legitimate responses (e.g. audit.query) can be large.
+ bool ReadLine(HANDLE pipe, std::string* incoming, std::string* line) {
+-  for (int attempts = 0; attempts < 8; ++attempts) {
++  while (incoming->size() < kMaxResponseLineBytes) {
+     const size_t newline = incoming->find('\n');
+     if (newline != std::string::npos) {
+       *line = incoming->substr(0, newline);
+@@ -195,6 +201,24 @@ struct AgentdClient::Shared : public base::RefCountedThreadSafe<Shared> {
+       out.error = "agentd returned invalid JSON";
+       return out;
+     }
++    // Responses echo the request id. Skip any stale line that does not match
++    // (e.g. a late reply to a previously failed call) instead of treating it
++    // as this call's result.
++    while (true) {
++      const std::optional<int> response_id = response->FindInt("id");
++      if (response_id && *response_id == id) {
++        break;
++      }
++      if (!ReadLine(pipe, &incoming, &line)) {
++        out.error = "timed out or failed reading agentd response";
++        return out;
++      }
++      response = base::JSONReader::ReadDict(line, base::JSON_PARSE_RFC);
++      if (!response) {
++        out.error = "agentd returned invalid JSON";
++        return out;
++      }
++    }
+     if (const base::DictValue* error = response->FindDict("error")) {
+       const std::string* message = error->FindString("message");
+       out.error = message ? *message : "agentd RPC error";
+@@ -208,7 +232,10 @@ struct AgentdClient::Shared : public base::RefCountedThreadSafe<Shared> {
+   }
+ };
+ 
+-AgentdClient::AgentdClient() = default;
++AgentdClient::AgentdClient()
++    : rpc_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})) {}
+ 
+ AgentdClient::~AgentdClient() = default;
+ 
+@@ -354,10 +381,11 @@ void AgentdClient::SendRpc(const std::string& method,
+     return;
+   }
+   const int id = next_id_++;
+-  base::ThreadPool::PostTaskAndReplyWithResult(
++  // Serialized: posted to the per-client sequenced runner so only one
++  // Shared::Call (write request + read its response line) is in flight at a
++  // time on the single named pipe.
++  rpc_runner_->PostTaskAndReplyWithResult(
+       FROM_HERE,
+-      {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
+-       base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+       base::BindOnce(&Shared::Call, shared_, id, method, std::move(params)),
+       base::BindOnce(
+           [](base::WeakPtr<AgentdClient> self, RpcCallback cb,
+diff --git a/chrome/browser/agent/agentd_client.h b/chrome/browser/agent/agentd_client.h
+index d875237ad5106..ec6a762cbae8d 100644
+--- a/chrome/browser/agent/agentd_client.h
++++ b/chrome/browser/agent/agentd_client.h
+@@ -10,7 +10,9 @@
+ 
+ #include "base/functional/callback.h"
+ #include "base/memory/ref_counted.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/values.h"
+ 
+ class Profile;
+@@ -93,6 +95,13 @@ class AgentdClient {
+                RpcCallback callback);
+ 
+   scoped_refptr<Shared> shared_;
++  // All pipe round trips run on this single sequenced task runner: one RPC in
++  // flight at a time per client. The named pipe carries no request/response
++  // framing beyond the JSON-RPC id, so concurrent SendRpc calls on the shared
++  // thread pool could steal each other's response lines (0.30.10 fix: caused
++  // spurious deny/empty-reason decisions and "timed out or failed reading
++  // agentd response" failures when audit.query raced action.authorize).
++  scoped_refptr<base::SequencedTaskRunner> rpc_runner_;
+   bool started_ = false;
+   int next_id_ = 1;
+   std::string token_;
