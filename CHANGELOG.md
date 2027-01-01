@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.31.0 — 2027-01-02
+
+> **0.31.0 工具可验证性与补全。** 针对 0.30.10 复盘列出的工具问题一次性补齐：`fill` 回读校验（`verified/match/value/editor_text`）、新工具 `read_element`、`press_key` 组合键与 `PageDown/PageUp/Home/End`、快照状态字段与 `aria-label` 选择器、`wait_for` 的 `value/enabled/gone` 条件、新工具 `reload`/`go_back`/`undo`、系统提示止损规则。E2E 清单更新为 **128 个 E2E 套件 / 771 处断言**（新增 `scripts/m9_readback_e2e.mjs` 9/9 PASS、`scripts/m9_interact2_e2e.mjs` 7/7 PASS）。Chromium 补丁 `chromium-patches/0044-zsubera-0.31.0.patch`（6 个文件，+1124 / -136），基线 0.30.10 提交 `c79191d8414b2`，`chromium/src` 提交 `7c9fa33a96af3`。
+
+### 可验证性（`fill` / `read_element`）
+- `fill` 结束后回读实际字段值/可编辑文本/编辑器可见文本，返回 `verified`（是否一致）、`match`（`exact`/`whitespace`/`editor_whitespace`/`mismatch`/`unverified`）、`value`（实际回读值，密码框不回显）、`value_chars`、`editor_text`/`editor_kind`、`length_chars`；密码框 `prevValue` 不再回显；预览与轨迹里的字符数改为 UTF-16 字符数（原为 UTF-8 字节数）。
+- 新工具 `read_element(selector)`（只读，`read_page` 授权）：完整 `value`（4000 字符上限，密码框仅返回长度）、`checked/selected/disabled/readOnly/expanded/pressed/aria_checked/selected_text`、`contentEditable`，以及 Monaco / CodeMirror / ACE 内的 `editor_text`、`editor_kind`、`editor_proxy`。
+
+### `press_key` 与快照
+- `press_key(key, ctrl?, shift?, alt?)`：新增 `PageDown`/`PageUp`/`Home`/`End` 与单个字母/数字；支持 `ctrl/shift/alt` 组合键（Ctrl+A 额外附带 `commands:["selectAll"]`，组合键不产生文本输入、不按提交分级）；`InspectFocused` 允许 `<body>` 作为页面级按键目标（原先焦点在页面主体时按键预览直接失败），并修正系统提示中曾声称支持 PageDown/End/Home 而实际不支持的不一致。
+- 快照 `elements`：禁用控件不再被丢弃，改为 `disabled:true`；新增 `checked`（checkbox/radio 与 aria-checked）、`selected`、`expanded`、`pressed`；Monaco/CodeMirror 隐藏代理标记 `editor_proxy:true`；`buildSelector` 优先 `aria-label` / `placeholder`（如 `textarea[aria-label="代码编辑器"]`）而不是长 `:nth-of-type` 链。
+
+### `wait_for` / `reload` / `go_back` / `undo` / 止损
+- `wait_for(selector?, text?, value?, enabled?, gone?)`：新增“元素当前值等于 `value`”“元素可用（未禁用）”“等待条件消失（`gone:true`）”；超时诊断新增 `selector_enabled`、`value_matched`、`current_value` 与对应 hint。
+- 新工具 `reload()`（`Page.reload` 等待加载并返回快照）、`go_back()`（`Page.getNavigationHistory` + `navigateToHistoryEntry`，无上一页报错）、`undo()`（撤销当前标签页最近一条 `fill`/`select_option` 回滚点，作为 `write_same_site` 带预览授权，只影响本任务记录）。
+- 系统提示新增“连续两次同工具同目标失败/结果不符预期即止损”的规则；新增 `read_element`/`reload`/`go_back`/`undo` 工具说明；更新 `fill`、`wait_for`、`press_key`、滚动相关说明（后台标签滚动优先 `scroll`）。
+
+### 测试与验证
+- 新增 `scripts/m9_readback_e2e.mjs` **9/9 PASS**：`read_element` 返回超过 40 字符的完整值；Monaco 代理识别 `editor_text/editor_kind/editor_proxy`；`read_element` 状态字段；快照 `disabled/checked/expanded/aria-checked/editor_proxy` 与 `aria-label` 选择器；`fill` 成功 `verified:true/match:exact/value`；页面重置场景 `verified:false/match:mismatch/value` 返回实际值；`press_key PageDown` 滚动页面；`press_key ctrl+a` 全选输入框文本。
+- 新增 `scripts/m9_interact2_e2e.mjs` **7/7 PASS**：`wait_for value` 成功与超时诊断（当前值不一致提示）；`wait_for enabled:true` 与 `gone:true`；`undo` 连续撤销两次恢复原值；`go_back` 返回上一页快照；`reload` 重置页面状态。
+- 回归全 PASS：`m9_fillrich_e2e` 5/5、`m9_agentdrpc_e2e` 3/3、`m9_reasoning_e2e` 8/8、`m8_stream_e2e`、`m8_waittune_e2e`、`m9_readpage_e2e` 5/5、`m2_tools_e2e`、`m2_policy_e2e`、`m2_tabundo_e2e`、`m3_confirmpolicy_e2e`、`m5_shadow_e2e`、`m2_find_e2e`、`m8_update_e2e` 7/7。
+
+### 限制说明
+- `press_key` 的页面级滚动按键（PageDown 等）只在受控标签页位于前台时生效；后台受控标签页滚动页面请用 `scroll` 工具。
+- 富编辑器 `editor_text` 只支持 Monaco / CodeMirror 5/6 / ACE 的可见文本；Canvas 自绘编辑器仍无法回读。
+- `undo` 只能撤销本任务内记录的 `fill`/`select_option`（最多 20 条），不能撤销 `click`、键盘输入或页面重载。
+- `wait_for value` 对 `input/textarea/select` 读取 `value`，对其他元素读取 `innerText`。
+
 ## 0.30.10 — 2027-01-02
 
 > **0.30.10 修复 LeetCode 刷题任务报告暴露的两个缺陷。** ① `fill` 现在在真实文本输入前先发送可信 `Ctrl+A` 按键（`rawKeyDown` + `commands:["selectAll"]` + `keyUp`），让 Monaco / CodeMirror 等代码编辑器的 keymap 自行全选后再由 `Input.insertText` 替换，修复在 LeetCode Monaco 代码编辑器里只追加不替换、`class Solution` 重复叠加导致的 70 步死循环（真实 LeetCode 页面探针验证旧模板被完整替换）；② `agentd` 命名管道客户端为每个实例增加单序列任务运行器串行执行所有 RPC，并按响应 `id` 跳过过期行、移除 32KB 响应行读取上限，修复慢 `audit.query` 与 `action.authorize` 并发读写同一管道串线导致的空 reason deny 与「策略层调用失败或审计落盘失败: timed out or failed reading agentd response」任务中断。E2E 清单更新为 **126 个 E2E 套件 / 755 处断言**（新增 `scripts/m9_fillrich_e2e.mjs` 5/5 PASS、`scripts/m9_agentdrpc_e2e.mjs` 3/3 PASS）。Chromium 补丁 `chromium-patches/0043-zsubera-0.30.10.patch`（5 个文件，+125 / -8），基线 0.30.9 提交 `831ab648d6151`，`chromium/src` 提交 `c79191d8414b2`。
