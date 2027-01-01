@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.31.6 — 2027-01-02
+
+> **0.31.6 新增「验证码处理」策略（默认：自动尝试一次后失败）。** 之前遇到人机验证一律暂停等待人工接管；对于后台/批量或不愿被无限挂起的任务，现可在 `chrome://agent` → 设置 →「验证码处理」选择：`自动尝试一次后失败`（默认）、`人工接管`（原行为）、`直接失败`。`auto_once` 会在检测到验证码后等待约 1.5 秒复查页面，若仍存在则尝试点击一次同文档验证勾选框并再次复查；验证消失则自动继续原任务，仍未通过则明确失败并终止（每任务只尝试一次）。登录墙与模型主动 `request_human_takeover` 行为保持不变。E2E 清单更新为 **134 个 E2E 套件 / 803 处断言**（新增 `scripts/m9_captchaauto_e2e.mjs` 11/11 PASS，`scripts/m8_takeover_e2e.mjs` 8/8 PASS）。Chromium 补丁 `chromium-patches/0050-zsubera-0.31.6.patch`（11 个文件，+403 / -1），基线 0.31.5 提交 `80936aa1d7f30`，`chromium/src` 提交 `59b0e3f5e766e`。
+
+### 设置与界面
+- pref `zsubera.agent.captcha_mode`（`agent_settings.h/.cc`：`kCaptchaModePref`、`GetCaptchaMode`、`SaveCaptchaMode`，非法值归一为 `auto_once`）。
+- `agent_ui.h/.cc` 新增 `saveCaptchaMode` 消息（`HandleSaveCaptchaMode`）并在 `getSettings` 结果中返回 `captcha_mode`；非法取值返回「无效的验证码处理方式」。
+- `agent.html` / `app.ts` 在「执行预算」下方新增「验证码处理」面板（`#settings-captcha`、`#captcha-mode`、`#captcha-save`、`#captcha-status`），三个选项为 `manual` 人工接管（暂停等待手动完成）、`auto_once` 自动尝试一次后失败（默认）、`direct_fail` 直接失败。
+
+### 行为
+- 检测到 `kind == "captcha"`（非无人值守）时按当前设置处理：`manual` 走原 `EnterHumanTakeover`；`direct_fail` 立即 `Fail`（轨迹「验证码处理策略：直接失败」）；`auto_once` 调用 `MaybeAutoAttemptCaptcha`：清理过期队列 → 等待 1.5s → `ReadPage` 复查。若验证已消失：轨迹「验证码自动尝试通过，继续任务」，追加系统提示消息并继续模型回合；若仍存在：调用 `TryClickCaptchaCheckbox` 尝试点击一次验证勾选框（轨迹「自动尝试点击人机验证勾选框」或「未找到可自动点击的验证勾选框」）→ 再等 1s → 复查；通过则继续，仍存在或本任务已尝试过一次则 `Fail`（轨迹「验证码自动尝试失败，任务终止」/「验证码仍存在，任务终止」，失败文案说明「当前验证码处理策略为『自动尝试一次后失败』」）。
+- `AgentCdpSession::TryClickCaptchaCheckbox`：仅在当前文档/开放 shadow root/同源 iframe 内查找可见的 `input[type=checkbox]`/`role=checkbox`/`#recaptcha-anchor` 等且标签/ID/类名含 robot/验证码/人机验证等关键词的控件并点击一次；绝不点击提交按钮或输入框；跨域验证控件（reCAPTCHA/hCaptcha 常见形式）返回 `clicked:false`，不进行绕过。
+- 系统提示新增登录类任务指引：先确认登录状态（已登录直接继续、不要重复登录/重复提交触发验证码），不要把账号密码写进任务意图；遇到验证码不要反复重试，失败时如实说明需要人工完成验证。
+- 登录墙（`kind == "login"`）、模型主动 `request_human_takeover` 与无人值守任务行为不变。
+
+### 测试与验证
+- 新增 `scripts/m9_captchaauto_e2e.mjs` **11/11 PASS**：默认设置 UI 为 `auto_once` 且含 3 个选项；验证码在等待期间自动消失时任务不暂停并自动继续完成（结论「自动通过任务成功」）；持续验证码页在等待 + 点击同文档勾选框一次 + 复查后失败（无接管横幅、无额外模型调用、耗时 ≥ 2s）；设置 UI 保存 `direct_fail` 生效、非法模式被拒绝；`direct_fail` 立即失败且无自动尝试轨迹、比自动尝试更快；切回 `auto_once` 成功保存。
+- `scripts/m8_takeover_e2e.mjs` 更新为先通过设置 UI 选择 `manual`，**8/8 PASS**（验证码暂停/恢复、登录墙、显式接管保持原行为）。
+- 关于自动尝试未包含整页刷新：为避免刷新关闭验证弹窗/丢失登录表单造成「验证消失但实际未通过」的误判与循环，自动尝试采用「等待 + 点击一次验证勾选框 + 复查」。
+
 ## 0.31.5 — 2027-01-02
 
 > **0.31.5 修复 agentd 断管后无法恢复（报告 `task-1798843401640`）。** 报告显示 0.31.3 下任务在 `session.start` 时失败于「agentd session.start 失败: failed to write to agentd pipe」，0 步 0 秒、无审计；且 19 秒后的手动重试同样失败（同一浏览器进程）。原因：`AgentdClient` 在管道断开后仍保留 `started_=true` 与坏掉的 `shared_`，之后所有任务都复用死管道；同时 agentd 以 `CREATE_NO_WINDOW` 启动，stderr 被丢弃，无法得知进程为何退出。本次加入断管自愈、一次性 session.start 自动重试、agentd 日志重定向与退出码上报。E2E 清单更新为 **133 个 E2E 套件 / 792 处断言**（新增 `scripts/m9_agentdrestart_e2e.mjs` 2/2 PASS）。Chromium 补丁 `chromium-patches/0049-zsubera-0.31.5.patch`（5 个文件，+123 / -11），基线 0.31.4 提交 `81b6694b48066`，`chromium/src` 提交 `80936aa1d7f30`。

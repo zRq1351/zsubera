@@ -245,6 +245,16 @@ async function main() {
       await sleep(300);
     }
     if (!ready) throw new Error('agent UI not ready');
+    // This suite covers manual takeover; select it explicitly because the
+    // default captcha mode is "auto_once" since 0.31.6.
+    await ac.ev(`(() => {
+      const sel = document.querySelector('#captcha-mode');
+      sel.value = 'manual';
+      sel.dispatchEvent(new Event('change', {bubbles: true}));
+      document.querySelector('#captcha-save').click();
+      return true;
+    })()`);
+    await sleep(700);
 
     const checks = [];
     const check = (name, ok, extra = '') => {
