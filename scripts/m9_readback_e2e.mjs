@@ -338,7 +338,13 @@ async function main() {
       vis: document.visibilityState, y: Math.round(window.scrollY)})`);
     await startTask('滚动按键任务：用 PageDown 向下滚动页面');
     let snap = await waitUi(ac, (s) => s.status === '已完成' || s.status.includes('失败'));
-    const scrollY = await pc.ev(`Math.round(window.scrollY)`);
+    // Smooth scrolling animates: give the page up to 2s to settle.
+    let scrollY = 0;
+    for (let i = 0; i < 20; i++) {
+      scrollY = await pc.ev(`Math.round(window.scrollY)`);
+      if (Number(scrollY) > 0) break;
+      await sleep(100);
+    }
     const postFocus = await pc.ev(`JSON.stringify({focus: document.hasFocus(),
       vis: document.visibilityState, active: (document.activeElement || {}).tagName})`);
     const keyMsgs = toolJsonList(calls).filter((r) => r && r.pressed === true);

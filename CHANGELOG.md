@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.31.1 — 2027-01-02
+
+> **0.31.1 修复“运行久了后打不开/白屏”。** 长任务（205 步、1146 条轨迹）叠加历史会话（12 条、1.5MB 会话文件）后，每次状态推送都携带全部归档会话的完整 trace/audit（约 2MB JSON），流式输出时约 10 次/秒推送；面板每次推送还全量重建上千条 trace 与 200 条审计 DOM，最终把浏览器 UI 线程与面板渲染进程压死，窗口白屏/无法打开。本次将实时推送轻量化（剥离归档会话的重字段、历史详情按需拉取）、流式推送合并为 120ms、trace 增量渲染、审计列表未变时跳过重建。E2E 清单更新为 **129 个 E2E 套件 / 775 处断言**（新增 `scripts/m9_uilongtask_e2e.mjs` 4/4 PASS）。Chromium 补丁 `chromium-patches/0045-zsubera-0.31.1.patch`（6 个文件，+211 / -27），基线 0.31.0 提交 `7c9fa33a96af3`，`chromium/src` 提交 `bbd51ff7838b1`。
+
+### 根因（来自 0.31.0 的长任务报告 `task-1798834426564`）
+- 任务「通关这个页面的数据结构与算法」运行 205 步 / 204 次工具调用 / 661 秒，最终因 HTTP 402 失败；轨迹 1146 条（服务端 trace 约 310KB），会话文件 `zsubera-agent-sessions.json` 达 1.5MB（含多个数十万字符轨迹的历史任务）。
+- `AgentService::GetState()` 每次都包含 `trace`、`audit`、`sessions` 的完整克隆；`NotifyState()` 在流式输出（`stream_notify_timer_`）期间约每 100ms 推送一次，浏览器 UI 线程需要序列化约 2MB JSON 并写入 `MaybeSaveActiveTask`；`app.ts` 每次收到 `agent-state` 同步 `renderCurrent()` → `renderTrace()` 用 `replaceChildren` 全量重建最多 1146 个 `<details>/<pre>`、`renderAudit()` 重建 200 条审计节点 → 主线程持续满载，窗口/面板白屏卡死（对应用户截图与“打不开了”）。
+
+### 修复
+- **状态推送轻量化**：`AgentService` 拆分 `BuildState(bool for_push)`；`GetState()` 保持完整（首次加载），`GetStateForPush()` 供实时推送：`sessions` 逐项去掉 `trace/audit/downloads` 仅保留摘要（1.5MB → 约 10KB）；后台任务状态改用 `GetStateForPush()`。
+- **历史详情按需加载**：新增 `AgentService::GetSessionDetail(id, out)` 与 WebUI 消息 `getSessionDetail` → `agent-session-detail`；`app.ts` 点击历史会话 chip 时请求完整记录（`viewedSessionDetail`），继续任务使用该详情；列表仍用摘要。
+- **推送合并**：`NotifyState()` 仅在 `llm_stream_active_` 为真（流式思考/正文）时按 120ms 合并推送；任务开始/结束、工具步骤、状态变化仍立即推送（避免测试/界面看到陈旧状态）。
+- **渲染优化**：`renderTrace()` 改为增量追加（`traceRenderedKeys` 记录已渲染前缀，只追加尾部新节点，前缀变化/切换任务才重建）；`renderAudit()` 在长度与末条 seq/hash/decision/result 未变时直接返回。
+
+### 测试与验证
+- 修复过程中发现并解决：最初的全局 120ms 合并会让“上一任务已完成”的陈旧状态在 120ms 内被测试/界面读到，导致紧接着点击开始无效；改为仅流式期间合并后恢复正常。
+- 新增 `scripts/m9_uilongtask_e2e.mjs` **4/4 PASS**：开启无限模式后 80 步大快照（每步 6KB 页面文本）长任务完成并渲染 396 条 trace（约 18s，采样期间 CDP 往返最大间隔 < 5000ms）；短任务归档长任务后点击其历史 chip 按需拉取并精确渲染 396 条 trace / 80 条审计（无重复节点）。
+- 回归全 PASS：`m8_stream_e2e`、`m9_reasoning_e2e` 8/8、`m9_readback_e2e` 9/9、`m9_interact2_e2e` 7/7、`m9_fillrich_e2e` 5/5、`m9_agentdrpc_e2e` 3/3、`m2_e2e`、`m2_tabundo_e2e`、`m9_budgetunlimited_e2e` 6/6、`m3_shell_e2e`、`m3_queue_e2e`、`m3_memory_e2e`、`m3_plan_e2e`、`m3_historyfilter_e2e`、`m3_export_e2e`、`m8_tasktabs_e2e`、`m8_bgqueue_e2e`、`m9_taskcenter_e2e`、`m9_sidebarlayout_e2e`、`m9_approvalmemory_e2e`、`m4_steer_e2e`、`m8_continue_e2e`、`m9_taskrecovery_e2e`、`m8_waittune_e2e`、`m2_tools_e2e`、`m9_readpage_e2e`、`m8_update_e2e` 7/7。
+
+### 说明
+- 长任务轨迹本身仍完整保存在内存与 `zsubera-agent-sessions.json`（供历史/报告/导出使用）；推送与渲染不再重复搬运或全量重建。
+- 历史会话首次点击时异步加载其 trace/audit，切换瞬间先显示摘要与结论，随后补齐轨迹；继续任务若在详情到达前点击，可能少带入最近轨迹行（不影响结论分支）。
+
 ## 0.31.0 — 2027-01-02
 
 > **0.31.0 工具可验证性与补全。** 针对 0.30.10 复盘列出的工具问题一次性补齐：`fill` 回读校验（`verified/match/value/editor_text`）、新工具 `read_element`、`press_key` 组合键与 `PageDown/PageUp/Home/End`、快照状态字段与 `aria-label` 选择器、`wait_for` 的 `value/enabled/gone` 条件、新工具 `reload`/`go_back`/`undo`、系统提示止损规则。E2E 清单更新为 **128 个 E2E 套件 / 771 处断言**（新增 `scripts/m9_readback_e2e.mjs` 9/9 PASS、`scripts/m9_interact2_e2e.mjs` 7/7 PASS）。Chromium 补丁 `chromium-patches/0044-zsubera-0.31.0.patch`（6 个文件，+1124 / -136），基线 0.30.10 提交 `c79191d8414b2`，`chromium/src` 提交 `7c9fa33a96af3`。

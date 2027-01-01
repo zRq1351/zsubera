@@ -1,0 +1,400 @@
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index b1c3fd73fc47e..804dda339dffc 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1280,6 +1280,33 @@ void AgentService::SetStatus(const std::string& status) {
+ }
+ 
+ base::DictValue AgentService::GetState() const {
++  return BuildState(/*for_push=*/false);
++}
++
++base::DictValue AgentService::GetStateForPush() const {
++  return BuildState(/*for_push=*/true);
++}
++
++bool AgentService::GetSessionDetail(const std::string& id,
++                                    base::DictValue* out) const {
++  if (id.empty() || !out) {
++    return false;
++  }
++  for (const base::Value& item : sessions_) {
++    if (!item.is_dict()) {
++      continue;
++    }
++    const base::DictValue& dict = item.GetDict();
++    const std::string* sid = dict.FindString("id");
++    if (sid && *sid == id) {
++      *out = dict.Clone();
++      return true;
++    }
++  }
++  return false;
++}
++
++base::DictValue AgentService::BuildState(bool for_push) const {
+   base::DictValue state;
+   state.Set("running", running_);
+   state.Set("status", status_);
+@@ -1341,7 +1368,26 @@ base::DictValue AgentService::GetState() const {
+   state.Set("audit", audit_.Clone());
+   state.Set("session_id", task_id_);
+   state.Set("created_at", static_cast<double>(task_started_ms_));
+-  state.Set("sessions", sessions_.Clone());
++  if (for_push) {
++    // Live pushes only need session summaries (id/intent/status/...); traces
++    // and audit arrays are fetched on demand via GetSessionDetail(). Sending
++    // them on every push made long tasks accumulate megabytes per update.
++    base::ListValue light_sessions;
++    for (const base::Value& item : sessions_) {
++      if (!item.is_dict()) {
++        light_sessions.Append(item.Clone());
++        continue;
++      }
++      base::DictValue copy = item.GetDict().Clone();
++      copy.Remove("trace");
++      copy.Remove("audit");
++      copy.Remove("downloads");
++      light_sessions.Append(std::move(copy));
++    }
++    state.Set("sessions", std::move(light_sessions));
++  } else {
++    state.Set("sessions", sessions_.Clone());
++  }
+   state.Set("undo_count", UndoCountForTarget());
+   state.Set("isolated", isolated_);
+   state.Set("schedules", schedules_.Clone());
+@@ -1363,7 +1409,7 @@ base::DictValue AgentService::GetState() const {
+   if (!is_background_worker_) {
+     state.Set("background_queue", bg_queue_.Clone());
+     if (background_worker_) {
+-      base::DictValue background = background_worker_->GetState();
++      base::DictValue background = background_worker_->GetStateForPush();
+       for (const char* key : {"sessions", "schedules", "alerts", "templates",
+                               "ask", "last_ask", "undo_count", "isolated",
+                               "unattended", "background"}) {
+@@ -1603,7 +1649,44 @@ void AgentService::ResumeFromTakeover() {
+ }
+ 
+ void AgentService::NotifyState() {
+-  base::DictValue event = GetState();
++  // Only streaming ticks (which fire ~10 times a second while the model is
++  // generating) are coalesced to one push per 120 ms. All other transitions
++  // (task start/finish, tool steps, status changes) are pushed immediately so
++  // the panel always reflects the latest lifecycle state without delay.
++  if (!llm_stream_active_) {
++    state_notify_pending_ = false;
++    state_notify_timer_.Stop();
++    SendStateNotification();
++    return;
++  }
++  state_notify_pending_ = true;
++  if (state_notify_timer_.IsRunning()) {
++    return;
++  }
++  state_notify_pending_ = false;
++  SendStateNotification();
++  state_notify_timer_.Start(
++      FROM_HERE, base::Milliseconds(120),
++      base::BindOnce(&AgentService::OnStateNotifyTimer,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnStateNotifyTimer() {
++  if (!state_notify_pending_) {
++    return;
++  }
++  state_notify_pending_ = false;
++  SendStateNotification();
++  if (llm_stream_active_) {
++    state_notify_timer_.Start(
++        FROM_HERE, base::Milliseconds(120),
++        base::BindOnce(&AgentService::OnStateNotifyTimer,
++                       weak_factory_.GetWeakPtr()));
++  }
++}
++
++void AgentService::SendStateNotification() {
++  base::DictValue event = GetStateForPush();
+   event.Set("type", "state");
+   observers_.Notify(event);
+ }
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 11d483351f9fd..f6610f51d73fa 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -277,10 +277,20 @@ class AgentService : public base::SupportsUserData::Data,
+   // archived tasks (newest first) for the session strip; the live task stays
+   // in the top-level fields.
+   base::DictValue GetState() const;
++  // Light snapshot for live pushes (0.31.1): same as GetState() but archived
++  // `sessions` omit their heavy trace/audit/downloads arrays (few KB instead of
++  // several MB), so frequent updates on long tasks do not block the UI.
++  base::DictValue GetStateForPush() const;
++  // Full archived session record (with trace/audit/downloads) for the history
++  // viewer; fetched on demand via UI message "getSessionDetail".
++  bool GetSessionDetail(const std::string& id, base::DictValue* out) const;
+ 
+   base::CallbackListSubscription AddObserver(EventCallback callback);
+ 
+  private:
++  base::DictValue BuildState(bool for_push) const;
++  void SendStateNotification();
++  void OnStateNotifyTimer();
+   void SetStatus(const std::string& status);
+   void AddTrace(const std::string& kind,
+                 const std::string& title,
+@@ -742,6 +752,11 @@ class AgentService : public base::SupportsUserData::Data,
+   // Index of the undo entry currently being restored (-1 when idle).
+   int pending_undo_index_ = -1;
+ 
++  // State push coalescing (0.31.1): bursts of NotifyState() (fast tool steps,
++  // streaming ticks) are merged into at most one UI push per 120 ms.
++  base::OneShotTimer state_notify_timer_;
++  bool state_notify_pending_ = false;
++
+   // ---- Scheduled tasks & page watch (0.8.0) --------------------------------
+   void LoadSchedules();
+   void OnSchedulesLoaded(std::string content);
+diff --git a/chrome/browser/agent/agent_ui.cc b/chrome/browser/agent/agent_ui.cc
+index edae17c70c50e..aadd4e8dfd94c 100644
+--- a/chrome/browser/agent/agent_ui.cc
++++ b/chrome/browser/agent/agent_ui.cc
+@@ -210,6 +210,10 @@ void AgentUIHandler::RegisterMessages() {
+   web_ui()->RegisterMessageCallback(
+       "getState", base::BindRepeating(&AgentUIHandler::HandleGetState,
+                                       base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "getSessionDetail",
++      base::BindRepeating(&AgentUIHandler::HandleGetSessionDetail,
++                          base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "startTask", base::BindRepeating(&AgentUIHandler::HandleStartTask,
+                                        base::Unretained(this)));
+@@ -489,6 +493,28 @@ void AgentUIHandler::HandleGetState(const base::ListValue& args) {
+   }
+ }
+ 
++void AgentUIHandler::HandleGetSessionDetail(const base::ListValue& args) {
++  AllowJavascript();
++  base::DictValue payload;
++  std::string id;
++  if (!args.empty() && args[0].is_string()) {
++    id = args[0].GetString();
++  }
++  payload.Set("id", id);
++  payload.Set("session", base::DictValue());
++  if (!id.empty()) {
++    Profile* profile = Profile::FromWebUI(web_ui());
++    if (zsubera::AgentService* service =
++            zsubera::AgentService::GetForProfile(profile)) {
++      base::DictValue detail;
++      if (service->GetSessionDetail(id, &detail)) {
++        payload.Set("session", std::move(detail));
++      }
++    }
++  }
++  FireWebUIListener("agent-session-detail", payload);
++}
++
+ void AgentUIHandler::HandleCancelTask(const base::ListValue& args) {
+   AllowJavascript();
+   Profile* profile = Profile::FromWebUI(web_ui());
+diff --git a/chrome/browser/agent/agent_ui.h b/chrome/browser/agent/agent_ui.h
+index dc2fc37cae754..12aeac84a6c1a 100644
+--- a/chrome/browser/agent/agent_ui.h
++++ b/chrome/browser/agent/agent_ui.h
+@@ -72,6 +72,9 @@ class AgentUIHandler : public content::WebUIMessageHandler {
+ 
+  private:
+   void HandleGetState(const base::ListValue& args);
++  // On-demand archived session detail (trace/audit/downloads) for the history
++  // viewer; live state pushes strip these heavy fields (0.31.1).
++  void HandleGetSessionDetail(const base::ListValue& args);
+   void HandleStartTask(const base::ListValue& args);
+   void HandleCancelTask(const base::ListValue& args);
+   void HandleResolveConfirmation(const base::ListValue& args);
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 9e4c17af7d994..3e7b030477923 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.31.0";
++inline constexpr char kZsuberaVersion[] = "0.31.1";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/app.ts b/chrome/browser/resources/agent/app.ts
+index d292e1aa56b59..0230749a771a7 100644
+--- a/chrome/browser/resources/agent/app.ts
++++ b/chrome/browser/resources/agent/app.ts
+@@ -995,6 +995,9 @@ function main() {
+   let latestState: AgentState|null = null;
+   // null = show the live/current task; otherwise a read-only historical task.
+   let viewedSessionId: string|null = null;
++  // Full record (trace/audit/downloads) of the history session being viewed:
++  // live pushes only carry session summaries, the detail is fetched on demand.
++  let viewedSessionDetail: HistorySession|null = null;
+   // Session strip is collapsed to one row by default (live + newest entries);
+   // 「历史 (N)」 expands it into a vertically scrollable list of every task.
+   let historyExpanded = false;
+@@ -1236,25 +1239,44 @@ let bgQueueClearedNotice = false;
+     countdownTimer = window.setInterval(tick, 1000);
+   }
+ 
++  // Incremental trace rendering (0.31.1): state pushes arrive many times per
++  // second during long tasks; rebuilding every <details>/<pre> on each push
++  // froze the panel. Items are append-only, so only new tail entries are added.
++  let traceRenderedKeys: string[] = [];
++  function traceItemKey(item: TraceItem): string {
++    return item.kind + '\u0001' + item.title + '\u0001' +
++        String((item.detail || '').length);
++  }
++  function makeTraceItem(item: TraceItem): HTMLLIElement {
++    const li = document.createElement('li');
++    const details = document.createElement('details');
++    const summary = document.createElement('summary');
++    const kind = document.createElement('span');
++    kind.className = 'kind kind-' + item.kind;
++    kind.textContent = item.kind;
++    const title = document.createElement('span');
++    title.textContent = item.title;
++    summary.append(kind, title);
++    const body = document.createElement('pre');
++    body.textContent = item.detail || '';
++    details.append(summary, body);
++    // Keep action/result steps open so the trace is inspectable by default.
++    details.open = item.kind !== 'model';
++    li.append(details);
++    return li;
++  }
+   function renderTrace(trace: TraceItem[]) {
+-    traceEl.replaceChildren();
+-    for (const item of trace) {
+-      const li = document.createElement('li');
+-      const details = document.createElement('details');
+-      const summary = document.createElement('summary');
+-      const kind = document.createElement('span');
+-      kind.className = 'kind kind-' + item.kind;
+-      kind.textContent = item.kind;
+-      const title = document.createElement('span');
+-      title.textContent = item.title;
+-      summary.append(kind, title);
+-      const body = document.createElement('pre');
+-      body.textContent = item.detail || '';
+-      details.append(summary, body);
+-      // Keep action/result steps open so the trace is inspectable by default.
+-      details.open = item.kind !== 'model';
+-      li.append(details);
+-      traceEl.append(li);
++    const samePrefix = trace.length >= traceRenderedKeys.length &&
++        traceRenderedKeys.every(
++            (key, i) => traceItemKey(trace[i]!) === key);
++    if (!samePrefix) {
++      traceEl.replaceChildren();
++      traceRenderedKeys = [];
++    }
++    for (let i = traceRenderedKeys.length; i < trace.length; i++) {
++      const item = trace[i]!;
++      traceEl.append(makeTraceItem(item));
++      traceRenderedKeys.push(traceItemKey(item));
+     }
+   }
+ 
+@@ -1432,9 +1454,21 @@ let bgQueueClearedNotice = false;
+     }
+   }
+ 
++  let auditRenderedKey = '';
+   function renderAudit(records: AuditRecord[]|undefined) {
+-    auditEl.replaceChildren();
+     const list = records || [];
++    // Audit records are append-only within a task; skip rebuilding 200
++    // <details> nodes when the pushed list has not changed (0.31.1).
++    const lastRec = list.length ? list[list.length - 1] : null;
++    const auditKey = list.length + '|' +
++        (lastRec ? `${lastRec.seq || ''}:${lastRec.hash || ''}:` +
++                       `${lastRec.decision || ''}:${lastRec.result || ''}`
++                 : '');
++    if (auditKey === auditRenderedKey) {
++      return;
++    }
++    auditRenderedKey = auditKey;
++    auditEl.replaceChildren();
+     auditSection.hidden = list.length === 0;
+     auditCountEl.textContent = list.length ? `（${list.length} 条）` : '';
+     if (list.length === 0) {
+@@ -2158,6 +2192,10 @@ let bgQueueClearedNotice = false;
+     }
+     chip.addEventListener('click', () => {
+       viewedSessionId = id;
++      viewedSessionDetail = null;
++      if (id !== null) {
++        chrome.send('getSessionDetail', [id]);
++      }
+       historyExpanded = false;
+       renderCurrent();
+     });
+@@ -2744,11 +2782,16 @@ let bgQueueClearedNotice = false;
+     }
+     let viewing: HistorySession|null = null;
+     if (viewedSessionId !== null) {
+-      viewing = (latestState.sessions || [])
+-                    .find((s) => s.id === viewedSessionId) || null;
+-      if (!viewing || viewing.id === latestState.session_id) {
++      const summary = (latestState.sessions || [])
++                          .find((s) => s.id === viewedSessionId) || null;
++      if (!summary || summary.id === latestState.session_id) {
+         viewing = null;
+         viewedSessionId = null;
++        viewedSessionDetail = null;
++      } else if (viewedSessionDetail && viewedSessionDetail.id === viewedSessionId) {
++        viewing = viewedSessionDetail;
++      } else {
++        viewing = summary;
+       }
+     }
+     historyBanner.hidden = !viewing;
+@@ -4674,13 +4717,17 @@ let bgQueueClearedNotice = false;
+     if (!latestState || latestState.running) {
+       return;
+     }
+-    const session = (latestState.sessions || [])
++    const summary = (latestState.sessions || [])
+                         .find((s) => s.id === viewedSessionId);
++    const session = (viewedSessionDetail &&
++                     viewedSessionDetail.id === viewedSessionId) ?
++        viewedSessionDetail : summary;
+     if (!session || !session.intent) {
+       statusEl.textContent = '这次任务没有可继续的记录';
+       return;
+     }
+     viewedSessionId = null;
++    viewedSessionDetail = null;
+     const prev = (session.conclusion || '').trim();
+     let composed = '';
+     if (prev) {
+@@ -5202,10 +5249,20 @@ let bgQueueClearedNotice = false;
+     if (viewedSessionId !== null &&
+         !(state.sessions || []).some((s) => s.id === viewedSessionId)) {
+       viewedSessionId = null;
++      viewedSessionDetail = null;
+     }
+     renderCurrent();
+   });
+ 
++  addWebUiListener('agent-session-detail',
++                   (payload: {id?: string, session?: HistorySession|null}) => {
++                     if (!payload || payload.id !== viewedSessionId) {
++                       return;
++                     }
++                     viewedSessionDetail = payload.session || null;
++                     renderCurrent();
++                   });
++
+   addWebUiListener('agent-settings', (settings: AgentSettings) => {
+     renderSettings(settings);
+   });
