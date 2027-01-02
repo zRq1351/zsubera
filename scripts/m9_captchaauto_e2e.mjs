@@ -39,19 +39,37 @@ const log = (...args) => console.log('[m9-captchaauto-e2e]', ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const PAGES = {
-  // Self-clearing captcha: after 600ms the page replaces itself with the
-  // passed content, so the 1.5s re-check in auto_once sees no challenge.
+  // Self-clearing captcha: the test flips this page to passed content right
+  // after the auto-attempt starts, so the 1.5s re-check sees no challenge.
   '/verify-selfclear.html': `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>安全验证</title></head>
-<body><main id="app"><h1>请完成安全验证</h1><p>请输入图形验证码</p>
-<script>setTimeout(function(){
-  document.title='验证通过';
-  document.getElementById('app').innerHTML='<h1>验证通过</h1><p>订单内容：Zsubera 自动通过测试订单，状态已完成。</p>';
-}, 600);</script></main></body></html>`,
+<body><main id="app"><h1>请完成安全验证</h1><p>请输入图形验证码</p></main></body></html>`,
   // Persistent captcha with a same-document "I'm not a robot" checkbox.
   '/verify-hold.html': `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>安全验证</title></head>
 <body><main id="app"><h1>请完成安全验证</h1><p>请输入图形验证码</p>
 <label><input id="robot" type="checkbox" aria-label="我不是机器人"> 我不是机器人</label>
 </main></body></html>`,
+  // Embedded graphic captcha (input + image + 签到 button): the fake vision
+  // model replies A7K9, which this page accepts and replaces with passed text.
+  '/verify-image.html': `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>安全验证</title></head>
+<body><main id="app"><h1>请完成安全验证</h1><p>请输入图形验证码</p>
+<form id="capform" onsubmit="return false">
+<input id="code" name="captcha_code" type="text" placeholder="请输入验证码" autocomplete="off">
+<img id="capimg" alt="图形验证码" width="120" height="44" style="width:120px;height:44px"
+ src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='44'%3E%3Crect width='120' height='44' fill='%23f2f2f2'/%3E%3Ctext x='14' y='31' font-size='26' font-family='Arial' fill='%23111'%3EA7K9%3C/text%3E%3C/svg%3E">
+<button type="button" id="cancel">取消</button>
+<button type="button" id="submit" onclick="check()">签到</button>
+</form>
+<script>
+function check(){
+  var v=(document.getElementById('code').value||'').trim();
+  if(v==='A7K9'){
+    document.title='验证通过';
+    document.getElementById('app').innerHTML='<h1>验证通过</h1><p>订单内容：Zsubera 自动签到测试订单，状态已完成。</p>';
+  } else {
+    var m=document.getElementById('msg'); if(m) m.textContent='验证码错误，请重新输入图形验证码';
+  }
+}
+</script></main></body></html>`,
 };
 
 function startSite() {
@@ -88,6 +106,15 @@ function startLlm(calls) {
                                   choices: [{index: 0, finish_reason: msg.tool_calls ? 'tool_calls' : 'stop',
                                              message: msg}]}));
         };
+        // Graphic captcha OCR request (tools-free user message with image_url):
+        // reply with the characters rendered in /verify-image.html.
+        const hasImage = messages.some((m) => m.role === 'user' &&
+            Array.isArray(m.content) &&
+            m.content.some((p) => p && (p.type === 'image_url' || p.image_url)));
+        if (hasImage) {
+          reply({role: 'assistant', content: 'A7K9'});
+          return;
+        }
         const callRead = () => reply({
           role: 'assistant', content: '',
           tool_calls: [{id: 'tk-read-' + messages.length, type: 'function',
@@ -262,15 +289,6 @@ async function main() {
     // ---- Task A: auto_once, captcha clears during the 1.5s wait ----
     await page.ev(`(() => { location.href = '${BASE}/verify-selfclear.html'; return true; })()`);
     await sleep(900);
-    await page.ev(`(() => {
-      document.title = '安全验证';
-      document.getElementById('app').innerHTML = '<h1>请完成安全验证</h1><p>请输入图形验证码</p>';
-      setTimeout(function(){
-        document.title = '验证通过';
-        document.getElementById('app').innerHTML = '<h1>验证通过</h1><p>订单内容：Zsubera 自动通过测试订单，状态已完成。</p>';
-      }, 600);
-      return true;
-    })()`);
     await ac.ev(`(() => {
       const el = document.querySelector('#intent');
       el.value = '自动通过验证码任务：读取通过后的订单内容';
@@ -278,18 +296,81 @@ async function main() {
       document.querySelector('#start').click();
       return true;
     })()`);
+    // Flip the page to passed content as soon as auto-attempt starts (well
+    // inside the 1.5s wait), then let the re-check see the cleared challenge.
+    let sawAutoAttempt = false;
+    {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const s = await ac.ev(READ);
+        if (s.traces.some((t) => /检测到人机验证，自动尝试一次/.test(t))) {
+          sawAutoAttempt = true;
+          break;
+        }
+        await sleep(50);
+      }
+    }
+    await page.ev(`(() => {
+      document.title = '验证通过';
+      document.getElementById('app').innerHTML = '<h1>验证通过</h1><p>订单内容：Zsubera 自动通过测试订单，状态已完成。</p>';
+      return true;
+    })()`);
     const doneA = await waitUi(ac, (s) => s.status === '已完成' && s.startDisabled === false &&
-                                         !s.takeoverVisible, 20000);
+                                         !s.takeoverVisible &&
+                                         s.traces.some((t) => /验证码自动尝试通过/.test(t)), 20000);
     check('auto_once: captcha cleared during wait -> task continues without pause and finishes',
-          doneA.status === '已完成' && !doneA.takeoverVisible &&
+          sawAutoAttempt && doneA.status === '已完成' && !doneA.takeoverVisible &&
           doneA.traces.some((t) => /检测到人机验证，自动尝试一次/.test(t)) &&
           doneA.traces.some((t) => /验证码自动尝试通过，继续任务/.test(t)) &&
           !doneA.traces.some((t) => /等待人工接管/.test(t)),
-          JSON.stringify({status: doneA.status, traces: doneA.traces.slice(-4).map((t) => t.slice(-140))}));
+          JSON.stringify({status: doneA.status, sawAutoAttempt, traces: doneA.traces.slice(-4).map((t) => t.slice(-140))}));
     check('auto_once pass resumes the model conversation and completes the original task',
           doneA.conclusion.includes('自动通过任务成功') &&
           doneA.conclusion.includes('验证通过后的订单内容'),
           JSON.stringify({conclusion: doneA.conclusion.slice(0, 90)}));
+
+    // ---- Task A2: auto_once, embedded graphic captcha -> vision OCR -> fill + submit -> pass ----
+    await page.ev(`(() => { location.href = '${BASE}/verify-image.html'; return true; })()`);
+    await sleep(900);
+    const callsBeforeA2 = calls.length;
+    await ac.ev(`(() => {
+      const el = document.querySelector('#intent');
+      el.value = '图形验证码任务：识别图形验证码并完成签到';
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      document.querySelector('#start').click();
+      return true;
+    })()`);
+    const doneA2 = await waitUi(ac, (s) => s.status === '已完成' && s.startDisabled === false &&
+                                          !s.takeoverVisible, 30000);
+    const visionCalls = calls.slice(callsBeforeA2).filter((c) =>
+        (c.messages || []).some((m) => m.role === 'user' && Array.isArray(m.content) &&
+            m.content.some((p) => p && (p.type === 'image_url' || p.image_url))));
+    const imageUrl = visionCalls.length ? (() => {
+      for (const m of visionCalls[0].messages || []) {
+        if (m.role !== 'user' || !Array.isArray(m.content)) continue;
+        for (const p of m.content) {
+          if (p && p.image_url && typeof p.image_url.url === 'string') return p.image_url.url;
+        }
+      }
+      return '';
+    })() : '';
+    check('auto_once graphic captcha: captcha image crop is sent once as PNG in a tools-free vision request',
+          visionCalls.length === 1 && !visionCalls[0].tools &&
+          imageUrl.startsWith('data:image/png;base64,') && imageUrl.length > 200,
+          JSON.stringify({visionCalls: visionCalls.length, hasTools: !!visionCalls[0]?.tools,
+                          imagePrefix: imageUrl.slice(0, 30), imageChars: imageUrl.length}));
+    check('auto_once graphic captcha: characters are recognized, filled and submitted once',
+          doneA2.traces.some((t) => /检测到图形验证码，自动识别字符并填写一次/.test(t)) &&
+          doneA2.traces.some((t) => /已识别图形验证码，自动填写并提交一次/.test(t)) &&
+          doneA2.traces.some((t) => /图形验证码已自动填写并提交，等待验证结果/.test(t)) &&
+          !doneA2.traces.some((t) => /未找到可自动填写的图形验证码/.test(t)),
+          JSON.stringify({traces: doneA2.traces.filter((t) => /验证码|图形/.test(t)).slice(0, 5).map((t) => t.slice(0, 90))}));
+    check('auto_once graphic captcha: verified captcha continues the task without pause and finishes',
+          doneA2.status === '已完成' && !doneA2.takeoverVisible &&
+          doneA2.traces.some((t) => /验证码自动尝试通过，继续任务/.test(t) && /图形验证码自动识别填写后验证已通过/.test(t)) &&
+          doneA2.conclusion.includes('自动通过任务成功') &&
+          doneA2.conclusion.includes('验证通过后的订单内容'),
+          JSON.stringify({status: doneA2.status, conclusion: doneA2.conclusion.slice(0, 80)}));
 
     // ---- Task B: auto_once, persistent captcha + checkbox -> click once -> fail ----
     await page.ev(`(() => { location.href = '${BASE}/verify-hold.html'; return true; })()`);

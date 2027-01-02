@@ -1,0 +1,724 @@
+diff --git a/chrome/browser/agent/agent_cdp_session.cc b/chrome/browser/agent/agent_cdp_session.cc
+index 5c6c7e3546ba5..96cba9d513865 100644
+--- a/chrome/browser/agent/agent_cdp_session.cc
++++ b/chrome/browser/agent/agent_cdp_session.cc
+@@ -2022,6 +2022,200 @@ void AgentCdpSession::GetSensitiveRects(ResultCallback callback) {
+   EvaluateJson(kSensitiveRectsExpression, std::move(callback));
+ }
+ 
++void AgentCdpSession::FindGraphicCaptcha(ResultCallback callback) {
++  // Locates the pieces needed for a single embedded-graphic-captcha attempt
++  // (input + image + submit button) without reading the captcha text itself.
++  static constexpr char kExpression[] = R"JS((function() {
++    try {
++      function isVisible(el) {
++        try {
++          if (!el || !el.getBoundingClientRect) return false;
++          var r = el.getBoundingClientRect();
++          if (r.width < 4 || r.height < 4) return false;
++          var cs = getComputedStyle(el);
++          return cs.visibility !== 'hidden' && cs.display !== 'none';
++        } catch (e) { return false; }
++      }
++      function describe(el) {
++        var parts = [];
++        try { parts.push(el.getAttribute('placeholder') || ''); } catch (e) {}
++        try { parts.push(el.getAttribute('aria-label') || ''); } catch (e) {}
++        try { parts.push(el.getAttribute('title') || ''); } catch (e) {}
++        try { parts.push(el.getAttribute('name') || ''); } catch (e) {}
++        try { parts.push(el.getAttribute('id') || ''); } catch (e) {}
++        try { parts.push(el.getAttribute('alt') || ''); } catch (e) {}
++        try { parts.push(el.getAttribute('src') || ''); } catch (e) {}
++        try { parts.push(el.className && String(el.className) || ''); } catch (e) {}
++        try { parts.push((el.textContent || '').slice(0, 80)); } catch (e) {}
++        try { parts.push(el.value && String(el.value).slice(0, 40) || ''); } catch (e) {}
++        return parts.join(' ').replace(/\s+/g, ' ').trim();
++      }
++      function cssEsc(s) {
++        try { return CSS.escape(s); } catch (e) {
++          return String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
++        }
++      }
++      function uniqueSelector(el) {
++        try {
++          if (el.id && document.querySelectorAll('#' + cssEsc(el.id)).length === 1) {
++            return '#' + cssEsc(el.id);
++          }
++          var parts = [];
++          var cur = el;
++          while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
++            if (cur.id && document.querySelectorAll('#' + cssEsc(cur.id)).length === 1) {
++              parts.unshift('#' + cssEsc(cur.id));
++              break;
++            }
++            var tag = cur.tagName.toLowerCase();
++            var parent = cur.parentElement;
++            if (!parent) { parts.unshift(tag); break; }
++            var idx = 0, count = 0;
++            var kids = parent.children;
++            for (var i = 0; i < kids.length; i++) {
++              if (kids[i].tagName === cur.tagName) {
++                count++;
++                if (kids[i] === cur) idx = count;
++              }
++            }
++            parts.unshift(tag + ':nth-of-type(' + (idx || 1) + ')');
++            cur = parent;
++          }
++          var sel = parts.join(' > ');
++          if (sel && document.querySelector(sel) === el) return sel;
++          return '';
++        } catch (e) { return ''; }
++      }
++      var strongRe = /(验证码|captcha|verify[_\s-]*code|vcode|check[_\s-]*code|图形码|图形验证)/i;
++      var inputs = [];
++      try { inputs = Array.prototype.slice.call(document.querySelectorAll('input, textarea')); } catch (e) {}
++      inputs = inputs.filter(function(el) {
++        if (!isVisible(el)) return false;
++        if (el.disabled || el.readOnly) return false;
++        var type = (el.getAttribute('type') || 'text').toLowerCase();
++        if (['hidden','password','checkbox','radio','file','submit','button','image','search','email'].indexOf(type) >= 0) return false;
++        return true;
++      });
++      var input = null;
++      for (var i = 0; i < inputs.length; i++) {
++        if (strongRe.test(describe(inputs[i]))) { input = inputs[i]; break; }
++      }
++      if (!input) {
++        // Fallback: an input inside a nearby container that mentions a captcha
++        // and also contains an image/canvas.
++        for (var j = 0; j < inputs.length && !input; j++) {
++          var p = inputs[j].parentElement;
++          for (var d = 0; d < 6 && p && !input; d++, p = p.parentElement) {
++            var t = '';
++            try { t = (p.innerText || '').slice(0, 1200); } catch (e) {}
++            if (/验证码|captcha|图形/i.test(t) && p.querySelector && p.querySelector('img, canvas')) {
++              input = inputs[j];
++            }
++          }
++        }
++      }
++      if (!input) {
++        return JSON.stringify({ok: true, found: false, reason: 'no_captcha_input'});
++      }
++      var inputSelector = uniqueSelector(input);
++      var scope = input;
++      for (var k = 0; k < 6 && scope && scope.parentElement; k++) {
++        scope = scope.parentElement;
++        var hasImg = false;
++        try { hasImg = !!scope.querySelector('img, canvas'); } catch (e) {}
++        if (hasImg) break;
++      }
++      if (!scope) scope = document.body;
++      var candidates = [];
++      try {
++        var imgs = scope.querySelectorAll('img, canvas');
++        for (var m = 0; m < imgs.length; m++) {
++          var el = imgs[m];
++          if (!isVisible(el)) continue;
++          var r = el.getBoundingClientRect();
++          if (r.width < 20 || r.height < 12 || r.width > 900 || r.height > 500) continue;
++          var dsc = describe(el);
++          var score = strongRe.test(dsc) ? 100 : 0;
++          score += Math.min(50, (r.width * r.height) / 2000);
++          candidates.push({el: el, rect: r, score: score, kind: el.tagName.toLowerCase()});
++        }
++      } catch (e) {}
++      if (!candidates.length) {
++        try {
++          var all = scope.querySelectorAll('*');
++          for (var n = 0; n < all.length && n < 4000; n++) {
++            var b = all[n];
++            if (!isVisible(b)) continue;
++            var cs = getComputedStyle(b);
++            var bg = cs && cs.backgroundImage ? cs.backgroundImage : '';
++            if (!bg || bg.indexOf('url(') < 0) continue;
++            var br = b.getBoundingClientRect();
++            if (br.width < 20 || br.height < 12 || br.width > 900 || br.height > 500) continue;
++            var bd = describe(b) + ' ' + bg;
++            var bscore = strongRe.test(bd) ? 100 : 0;
++            bscore += Math.min(50, (br.width * br.height) / 2000);
++            candidates.push({el: b, rect: br, score: bscore, kind: 'background'});
++          }
++        } catch (e) {}
++      }
++      candidates.sort(function(a, b) { return b.score - a.score; });
++      var image = candidates.length ? candidates[0] : null;
++      var buttons = [];
++      try {
++        buttons = Array.prototype.slice.call(scope.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"], a'));
++      } catch (e) {}
++      buttons = buttons.filter(function(el) {
++        if (!isVisible(el)) return false;
++        if (el.disabled) return false;
++        return true;
++      });
++      var badRe = /(取消|cancel|关闭|close|×|✕|获取验证码|发送验证码|获取|发送|刷新|换一张|换图|重试|reset|refresh)/i;
++      var goodRe = /(签到|提交|确认|确定|验证|领取|登录|继续|完成|submit|verify|confirm|check\s*in|sign\s*in|continue|ok)/i;
++      var submit = null;
++      var submitText = '';
++      for (var q = 0; q < buttons.length; q++) {
++        var bt = describe(buttons[q]) + ' ' + (buttons[q].value || '');
++        if (badRe.test(bt)) continue;
++        if (goodRe.test(bt)) {
++          submit = buttons[q];
++          submitText = bt.slice(0, 60);
++          break;
++        }
++      }
++      if (!submit) {
++        for (var r2 = 0; r2 < buttons.length; r2++) {
++          var bt2 = describe(buttons[r2]) + ' ' + (buttons[r2].value || '');
++          if (!badRe.test(bt2) && buttons[r2].type === 'submit') {
++            submit = buttons[r2];
++            submitText = bt2.slice(0, 60);
++            break;
++          }
++        }
++      }
++      var found = !!(inputSelector && image && image.rect.width >= 20 && image.rect.height >= 12);
++      return JSON.stringify({
++        ok: true,
++        found: found,
++        input_selector: inputSelector || '',
++        submit_selector: submit ? uniqueSelector(submit) : '',
++        submit_text: submitText,
++        image_selector: image ? uniqueSelector(image.el) : '',
++        image_kind: image ? image.kind : '',
++        image: image ? {
++          x: image.rect.left,
++          y: image.rect.top,
++          width: image.rect.width,
++          height: image.rect.height,
++        } : null,
++        viewport: {width: window.innerWidth, height: window.innerHeight},
++      });
++    } catch (e) {
++      return JSON.stringify({ok: false, found: false, error: String(e)});
++    }
++  })())JS";
++  EvaluateJson(kExpression, std::move(callback));
++}
++
+ void AgentCdpSession::TryClickCaptchaCheckbox(ResultCallback callback) {
+   // Best-effort low-risk action for "auto attempt once" captcha handling:
+   // find a single same-document human-verification checkbox and click it.
+diff --git a/chrome/browser/agent/agent_cdp_session.h b/chrome/browser/agent/agent_cdp_session.h
+index fbeee3ba7a2d6..ff9824e977e61 100644
+--- a/chrome/browser/agent/agent_cdp_session.h
++++ b/chrome/browser/agent/agent_cdp_session.h
+@@ -167,6 +167,14 @@ void SetDialogCallback(DialogCallback callback);
+   // iframes are unreachable and reported as clicked=false.
+   void TryClickCaptchaCheckbox(ResultCallback callback);
+ 
++  // Graphic captcha auto-attempt helper (0.31.7): finds a visible captcha text
++  // input, the captcha image/canvas/background-image near it and a non-cancel
++  // submit button in the same container. Returns {ok, found, input_selector,
++  // submit_selector, submit_text, image_selector, image:{x,y,width,height},
++  // viewport:{width,height}} (coordinates in CSS pixels relative to the
++  // viewport; never reads or returns the captcha characters).
++  void FindGraphicCaptcha(ResultCallback callback);
++
+   // M2 write guardrails -----------------------------------------------------
+   // Inspects the element matched by `selector` without modifying the page.
+   // Returns a dictionary describing the element (tag, text, label, href,
+diff --git a/chrome/browser/agent/agent_service.cc b/chrome/browser/agent/agent_service.cc
+index 95d0a6740d167..03acb25c7428a 100644
+--- a/chrome/browser/agent/agent_service.cc
++++ b/chrome/browser/agent/agent_service.cc
+@@ -1458,6 +1458,57 @@ void AgentService::ResumeFromTakeover() {
+   RunModelTurn();
+ }
+ 
++namespace {
++
++// Prompt for the one-shot graphic captcha OCR request (0.31.7). The image is
++// sent to the user's configured OpenAI-compatible model provider as a PNG
++// data URL; only the recognized characters are returned to the browser and
++// they are never written into traces/reports.
++constexpr char kCaptchaOcrPrompt[] =
++    "你是图形验证码识别器。请识别这张图片中的验证码字符（通常为 4 位数字或字母，"
++    "从左到右）。只输出验证码字符本身，不要解释、空格、引号或标点；"
++    "如果确实无法辨认，只输出 UNSAFE。";
++
++// Extracts a plausible captcha code (1–12 ASCII letters/digits) from the model
++// reply. Keeps the last alphanumeric token when the reply contains extra words
++// (e.g. "验证码：A7K9" -> "A7K9"); rejects "UNSAFE"/"NONE"-style refusals.
++std::string SanitizeCaptchaCode(const std::string& raw) {
++  std::string first_line = raw.substr(0, raw.find('\n'));
++  std::string current;
++  std::vector<std::string> tokens;
++  for (char ch : first_line) {
++    const unsigned char c = static_cast<unsigned char>(ch);
++    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
++        (c >= 'A' && c <= 'Z')) {
++      current.push_back(ch);
++    } else if (!current.empty()) {
++      tokens.push_back(current);
++      current.clear();
++    }
++  }
++  if (!current.empty()) {
++    tokens.push_back(current);
++  }
++  auto valid = [](const std::string& token) {
++    if (token.empty() || token.size() > 12) {
++      return false;
++    }
++    std::string lower = base::ToLowerASCII(token);
++    return lower != "unsafe" && lower != "none" && lower != "null" &&
++           lower != "unknown" && lower != "invalid" && lower != "error" &&
++           lower != "captcha" && lower != "ocr" && lower != "na" &&
++           lower != "n/a";
++  };
++  for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
++    if (valid(*it)) {
++      return *it;
++    }
++  }
++  return std::string();
++}
++
++}  // namespace
++
+ void AgentService::MaybeAutoAttemptCaptcha(const std::string& reason,
+                                            const std::string& source) {
+   if (!running_ || awaiting_takeover_ || captcha_auto_running_) {
+@@ -1481,7 +1532,8 @@ void AgentService::MaybeAutoAttemptCaptcha(const std::string& reason,
+   next_tool_call_ = 0;
+   AddTrace("takeover", "检测到人机验证，自动尝试一次",
+            base::StrCat({reason, "（来源：", source,
+-                         "；将等待约 1.5 秒并尝试点击验证勾选框一次）"}));
++                         "；将等待约 1.5 秒，必要时识别图形验证码字符并填写"
++                         "提交一次，或点击验证勾选框一次）"}));
+   SetStatus("检测到人机验证，自动尝试一次（等待 1.5 秒）");
+   if (!cdp_) {
+     FinishCaptchaAutoAttempt(false, "浏览器控制会话不可用");
+@@ -1556,9 +1608,13 @@ void AgentService::OnCaptchaAutoCheck(int phase,
+     reason = base::StrCat({"页面复查失败：", error});
+   }
+   if (!still_challenge) {
+-    FinishCaptchaAutoAttempt(
+-        true, phase == 0 ? "等待后验证已自动通过"
+-                         : "点击验证勾选框后验证已通过");
++    std::string passed_detail =
++        phase == 0
++            ? std::string("等待后验证已自动通过")
++            : (phase == 1
++                   ? std::string("点击验证勾选框后验证已通过")
++                   : std::string("图形验证码自动识别填写后验证已通过"));
++    FinishCaptchaAutoAttempt(true, passed_detail);
+     return;
+   }
+   if (phase == 0) {
+@@ -1566,18 +1622,303 @@ void AgentService::OnCaptchaAutoCheck(int phase,
+       FinishCaptchaAutoAttempt(false, reason);
+       return;
+     }
+-    cdp_->TryClickCaptchaCheckbox(
+-        base::BindOnce(&AgentService::OnCaptchaAutoCheckboxResult,
+-                       weak_factory_.GetWeakPtr()));
++    AttemptGraphicCaptcha();
+     return;
+   }
+   std::string detail = reason;
+-  if (captcha_auto_clicked_) {
++  if (phase == 1 && captcha_auto_clicked_) {
+     detail = base::StrCat({detail, "；已尝试点击验证勾选框一次"});
++  } else if (phase == 2) {
++    detail = base::StrCat(
++        {detail, "；已自动识别并填写图形验证码并发起一次提交，仍未通过"});
+   }
+   FinishCaptchaAutoAttempt(false, detail);
+ }
+ 
++void AgentService::AttemptGraphicCaptcha() {
++  if (!running_ || !captcha_auto_running_ || !cdp_) {
++    return;
++  }
++  SetStatus("检测到图形验证码，查找验证码输入框与图片");
++  cdp_->FindGraphicCaptcha(
++      base::BindOnce(&AgentService::OnGraphicCaptchaFound,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnGraphicCaptchaFound(bool ok,
++                                         const std::string& error,
++                                         const base::DictValue& info) {
++  if (!running_ || !captcha_auto_running_) {
++    return;
++  }
++  auto fallback_to_checkbox = [this, ok, error]() {
++    if (!running_ || !captcha_auto_running_ || !cdp_) {
++      return;
++    }
++    AddTrace("takeover", "未找到可自动填写的图形验证码",
++             ok ? "尝试点击人机验证勾选框（如有）"
++                : base::StrCat({"查找验证码控件失败：", ClipUtf8(error, 120)}));
++    SetStatus("验证码自动尝试：点击勾选框并复查页面");
++    cdp_->TryClickCaptchaCheckbox(
++        base::BindOnce(&AgentService::OnCaptchaAutoCheckboxResult,
++                       weak_factory_.GetWeakPtr()));
++  };
++  const bool found = ok && info.FindBool("found").value_or(false);
++  const std::string* input_sel = info.FindString("input_selector");
++  const std::string* submit_sel = info.FindString("submit_selector");
++  const std::string* submit_text = info.FindString("submit_text");
++  const base::DictValue* image = info.FindDict("image");
++  const base::DictValue* viewport = info.FindDict("viewport");
++  auto read_num = [](const base::DictValue* dict, const char* key) {
++    if (!dict) {
++      return 0.0;
++    }
++    if (std::optional<double> value = dict->FindDouble(key)) {
++      return *value;
++    }
++    if (std::optional<int> value = dict->FindInt(key)) {
++      return static_cast<double>(*value);
++    }
++    return 0.0;
++  };
++  if (!found || !input_sel || input_sel->empty() || !image) {
++    fallback_to_checkbox();
++    return;
++  }
++  captcha_input_selector_ = *input_sel;
++  captcha_submit_selector_ = submit_sel ? *submit_sel : std::string();
++  captcha_submit_text_ = submit_text ? *submit_text : std::string();
++  captcha_image_x_ = read_num(image, "x");
++  captcha_image_y_ = read_num(image, "y");
++  captcha_image_w_ = read_num(image, "width");
++  captcha_image_h_ = read_num(image, "height");
++  captcha_viewport_w_ = read_num(viewport, "width");
++  captcha_viewport_h_ = read_num(viewport, "height");
++  if (captcha_image_w_ < 8 || captcha_image_h_ < 8) {
++    fallback_to_checkbox();
++    return;
++  }
++  AddTrace("takeover", "检测到图形验证码，自动识别字符并填写一次",
++           base::StrCat({"输入框 ", ClipUtf8(captcha_input_selector_, 60),
++                         "；提交按钮：",
++                         captcha_submit_selector_.empty()
++                             ? std::string("输入框回车")
++                             : ClipUtf8(captcha_submit_text_, 40)}));
++  SetStatus("正在截图并识别图形验证码");
++  CaptureGraphicCaptchaForOcr();
++}
++
++void AgentService::CaptureGraphicCaptchaForOcr() {
++  if (!running_ || !captcha_auto_running_) {
++    return;
++  }
++  if (!target_contents_) {
++    FinishCaptchaAutoAttempt(false, "没有可用的受控标签页，无法截取验证码图片");
++    return;
++  }
++  content::RenderWidgetHostView* view =
++      target_contents_->GetRenderWidgetHostView();
++  if (!view) {
++    FinishCaptchaAutoAttempt(false, "当前页面暂不支持截图（无渲染视图）");
++    return;
++  }
++  const gfx::Size view_size = view->GetViewBounds().size();
++  if (view_size.IsEmpty()) {
++    FinishCaptchaAutoAttempt(false, "页面可见区域为空，无法截取验证码图片");
++    return;
++  }
++  SetStatus("正在截取验证码图片");
++  view->CopyFromSurface(
++      gfx::Rect(view_size), view_size, base::Milliseconds(2000),
++      base::BindOnce(
++          [](base::WeakPtr<AgentService> self, double rect_x, double rect_y,
++             double rect_w, double rect_h, double viewport_w,
++             double viewport_h, const content::CopyFromSurfaceResult& result) {
++            if (!self || !self->running_ || !self->captcha_auto_running_) {
++              return;
++            }
++            if (!result.has_value() ||
++                result.value().bitmap.drawsNothing()) {
++              self->FinishCaptchaAutoAttempt(
++                  false, "无法截取验证码图片（页面截图失败）");
++              return;
++            }
++            const SkBitmap& bitmap = result.value().bitmap;
++            if (bitmap.width() <= 0 || bitmap.height() <= 0) {
++              self->FinishCaptchaAutoAttempt(
++                  false, "无法截取验证码图片（截图为空）");
++              return;
++            }
++            const double css_w =
++                viewport_w > 0 ? viewport_w : bitmap.width();
++            const double css_h =
++                viewport_h > 0 ? viewport_h : bitmap.height();
++            const double sx = bitmap.width() / css_w;
++            const double sy = bitmap.height() / css_h;
++            constexpr double kPad = 4.0;
++            int x0 = static_cast<int>(
++                std::floor((rect_x - kPad) * sx));
++            int y0 = static_cast<int>(
++                std::floor((rect_y - kPad) * sy));
++            int x1 = static_cast<int>(
++                std::ceil((rect_x + rect_w + kPad) * sx));
++            int y1 = static_cast<int>(
++                std::ceil((rect_y + rect_h + kPad) * sy));
++            x0 = std::clamp(x0, 0, bitmap.width());
++            y0 = std::clamp(y0, 0, bitmap.height());
++            x1 = std::clamp(x1, 0, bitmap.width());
++            y1 = std::clamp(y1, 0, bitmap.height());
++            if (x1 - x0 < 8 || y1 - y0 < 8) {
++              self->FinishCaptchaAutoAttempt(
++                  false, "验证码图片不在当前可见区域内，无法截图识别");
++              return;
++            }
++            SkBitmap cropped;
++            if (!bitmap.extractSubset(
++                    &cropped,
++                    SkIRect::MakeLTRB(x0, y0, x1, y1))) {
++              self->FinishCaptchaAutoAttempt(
++                  false, "验证码图片裁剪失败");
++              return;
++            }
++            const std::optional<std::vector<uint8_t>> png =
++                gfx::PNGCodec::EncodeBGRASkBitmap(
++                    cropped, /*discard_transparency=*/false);
++            if (!png || png->empty()) {
++              self->FinishCaptchaAutoAttempt(
++                  false, "验证码图片编码失败");
++              return;
++            }
++            constexpr size_t kMaxCaptchaPngBytes = 2 * 1024 * 1024;
++            if (png->size() > kMaxCaptchaPngBytes) {
++              self->FinishCaptchaAutoAttempt(
++                  false, "验证码图片过大，无法发送识别");
++              return;
++            }
++            self->RecognizeGraphicCaptcha(base::Base64Encode(*png));
++          },
++          weak_factory_.GetWeakPtr(), captcha_image_x_, captcha_image_y_,
++          captcha_image_w_, captcha_image_h_, captcha_viewport_w_,
++          captcha_viewport_h_));
++}
++
++void AgentService::RecognizeGraphicCaptcha(const std::string& png_base64) {
++  if (!running_ || !captcha_auto_running_) {
++    return;
++  }
++  if (!profile_) {
++    FinishCaptchaAutoAttempt(false, "缺少模型配置，无法识别图形验证码");
++    return;
++  }
++  if (!llm_) {
++    llm_ = std::make_unique<AgentLlmClient>(profile_);
++  }
++  base::ListValue messages;
++  base::ListValue parts;
++  parts.Append(base::DictValue().Set("type", "text").Set(
++      "text", kCaptchaOcrPrompt));
++  base::DictValue image_url;
++  image_url.Set("url", base::StrCat({"data:image/png;base64,", png_base64}));
++  parts.Append(base::DictValue().Set("type", "image_url").Set(
++      "image_url", std::move(image_url)));
++  messages.Append(base::DictValue().Set("role", "user").Set(
++      "content", std::move(parts)));
++  SetStatus("正在识别图形验证码字符");
++  llm_->Plan(messages,
++             base::BindOnce(&AgentService::OnGraphicCaptchaRecognized,
++                            weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnGraphicCaptchaRecognized(AgentLlmResult result) {
++  if (!running_ || !captcha_auto_running_) {
++    return;
++  }
++  if (!result.ok) {
++    const std::string clipped_error = ClipUtf8(result.error, 120);
++    AddTrace("takeover", "图形验证码自动识别失败", clipped_error);
++    FinishCaptchaAutoAttempt(
++        false, base::StrCat({"图形验证码识别请求失败：", clipped_error}));
++    return;
++  }
++  const std::string code = SanitizeCaptchaCode(result.content);
++  if (code.empty()) {
++    AddTrace("takeover", "图形验证码自动识别失败",
++             "模型未返回有效的验证码字符");
++    FinishCaptchaAutoAttempt(false, "图形验证码识别未返回有效字符");
++    return;
++  }
++  if (!cdp_) {
++    FinishCaptchaAutoAttempt(false, "浏览器控制会话不可用");
++    return;
++  }
++  AddTrace("takeover", "已识别图形验证码，自动填写并提交一次",
++           base::StrCat({base::NumberToString(code.size()), " 个字符；输入框 ",
++                         ClipUtf8(captcha_input_selector_, 60)}));
++  SetStatus("正在填写图形验证码");
++  cdp_->Fill(captcha_input_selector_, code,
++             base::BindOnce(&AgentService::OnGraphicCaptchaFilled,
++                            weak_factory_.GetWeakPtr()));
++}
++
++void AgentService::OnGraphicCaptchaFilled(bool ok,
++                                          const std::string& error,
++                                          const base::DictValue& result) {
++  if (!running_ || !captcha_auto_running_) {
++    return;
++  }
++  const bool verified = result.FindBool("verified").value_or(true);
++  if (!ok || !verified) {
++    const std::string detail =
++        !error.empty() ? ClipUtf8(error, 100)
++                       : std::string("验证码输入框未能可靠写入");
++    AddTrace("takeover", "图形验证码填写失败", detail);
++    FinishCaptchaAutoAttempt(
++        false, base::StrCat({"图形验证码填写失败：", detail}));
++    return;
++  }
++  if (!cdp_) {
++    FinishCaptchaAutoAttempt(false, "浏览器控制会话不可用");
++    return;
++  }
++  SetStatus("正在提交图形验证码");
++  if (!captcha_submit_selector_.empty()) {
++    cdp_->Click(captcha_submit_selector_,
++                base::BindOnce(&AgentService::OnGraphicCaptchaSubmitted,
++                               weak_factory_.GetWeakPtr()));
++  } else {
++    // No unambiguous submit button in the same container: press Enter once in
++    // the filled input instead.
++    cdp_->PressKey("Enter", 0,
++                   base::BindOnce(&AgentService::OnGraphicCaptchaSubmitted,
++                                  weak_factory_.GetWeakPtr()));
++  }
++}
++
++void AgentService::OnGraphicCaptchaSubmitted(bool ok,
++                                             const std::string& error,
++                                             const base::DictValue& result) {
++  if (!running_ || !captcha_auto_running_) {
++    return;
++  }
++  if (!ok) {
++    const std::string detail = ClipUtf8(error, 140);
++    AddTrace("takeover", "图形验证码提交失败", detail);
++    FinishCaptchaAutoAttempt(
++        false, base::StrCat({"图形验证码提交失败：", detail}));
++    return;
++  }
++  AddTrace("takeover", "图形验证码已自动填写并提交，等待验证结果",
++           captcha_submit_selector_.empty()
++               ? "使用回车提交"
++               : base::StrCat({"提交按钮：",
++                               ClipUtf8(captcha_submit_text_, 40)}));
++  SetStatus("图形验证码已提交，等待验证结果");
++  captcha_auto_timer_.Start(
++      FROM_HERE, base::Milliseconds(2000),
++      base::BindOnce(&AgentService::ReadForCaptchaAutoCheck,
++                     weak_factory_.GetWeakPtr(), 2));
++}
++
+ void AgentService::FinishCaptchaAutoAttempt(bool passed,
+                                             const std::string& detail) {
+   if (!running_ || !captcha_auto_running_) {
+@@ -1685,6 +2026,15 @@ void AgentService::CleanupAfterTask() {
+   captcha_auto_running_ = false;
+   captcha_auto_attempted_ = false;
+   captcha_auto_clicked_ = false;
++  captcha_input_selector_.clear();
++  captcha_submit_selector_.clear();
++  captcha_submit_text_.clear();
++  captcha_image_x_ = 0;
++  captcha_image_y_ = 0;
++  captcha_image_w_ = 0;
++  captcha_image_h_ = 0;
++  captcha_viewport_w_ = 0;
++  captcha_viewport_h_ = 0;
+   confirm_timer_.Stop();
+   task_timer_.Stop();
+   llm_retry_timer_.Stop();
+@@ -7368,6 +7718,15 @@ void AgentService::StartTask(const std::string& intent,
+   captcha_auto_running_ = false;
+   captcha_auto_attempted_ = false;
+   captcha_auto_clicked_ = false;
++  captcha_input_selector_.clear();
++  captcha_submit_selector_.clear();
++  captcha_submit_text_.clear();
++  captcha_image_x_ = 0;
++  captcha_image_y_ = 0;
++  captcha_image_w_ = 0;
++  captcha_image_h_ = 0;
++  captcha_viewport_w_ = 0;
++  captcha_viewport_h_ = 0;
+   write_summary_.clear();
+   write_expected_effect_.clear();
+   write_risk_.clear();
+diff --git a/chrome/browser/agent/agent_service.h b/chrome/browser/agent/agent_service.h
+index 21b26fe5fa1e3..268a09db153dc 100644
+--- a/chrome/browser/agent/agent_service.h
++++ b/chrome/browser/agent/agent_service.h
+@@ -600,6 +600,23 @@ class AgentService : public base::SupportsUserData::Data,
+                           const std::string& error,
+                           const base::DictValue& result);
+   void FinishCaptchaAutoAttempt(bool passed, const std::string& detail);
++  // Graphic captcha auto-attempt (0.31.7, also only in auto_once mode): locate
++  // the captcha input/image/submit button, crop the captcha image, ask the
++  // configured (vision-capable) model to read the characters once, fill the
++  // input and submit once; re-check the page afterwards.
++  void AttemptGraphicCaptcha();
++  void OnGraphicCaptchaFound(bool ok,
++                             const std::string& error,
++                             const base::DictValue& info);
++  void CaptureGraphicCaptchaForOcr();
++  void RecognizeGraphicCaptcha(const std::string& png_base64);
++  void OnGraphicCaptchaRecognized(AgentLlmResult result);
++  void OnGraphicCaptchaFilled(bool ok,
++                              const std::string& error,
++                              const base::DictValue& result);
++  void OnGraphicCaptchaSubmitted(bool ok,
++                                 const std::string& error,
++                                 const base::DictValue& result);
+   // Running task elapsed time excluding time spent waiting for human takeover.
+   int64_t EffectiveElapsedMs(int64_t now_ms) const;
+   // In-page HUD "停止" button (CDP binding): posted to the task queue so the
+@@ -696,6 +713,16 @@ class AgentService : public base::SupportsUserData::Data,
+   bool captcha_auto_running_ = false;
+   bool captcha_auto_clicked_ = false;
+   base::OneShotTimer captcha_auto_timer_;
++  // Graphic captcha attempt context (only while captcha_auto_running_).
++  std::string captcha_input_selector_;
++  std::string captcha_submit_selector_;
++  std::string captcha_submit_text_;
++  double captcha_image_x_ = 0;
++  double captcha_image_y_ = 0;
++  double captcha_image_w_ = 0;
++  double captcha_image_h_ = 0;
++  double captcha_viewport_w_ = 0;
++  double captcha_viewport_h_ = 0;
+ 
+   // Authoritative audit records fetched from agentd (audit replay).
+   base::ListValue audit_;
+diff --git a/chrome/browser/agent/agent_updater.h b/chrome/browser/agent/agent_updater.h
+index 6baf7c262557a..e74dd1016014e 100644
+--- a/chrome/browser/agent/agent_updater.h
++++ b/chrome/browser/agent/agent_updater.h
+@@ -24,7 +24,7 @@ class SimpleURLLoader;
+ namespace zsubera {
+ 
+ // Keep in sync with the repository VERSION file (releases bump both).
+-inline constexpr char kZsuberaVersion[] = "0.31.6";
++inline constexpr char kZsuberaVersion[] = "0.31.7";
+ 
+ struct AgentUpdateInfo {
+   bool ok = false;
+diff --git a/chrome/browser/resources/agent/agent.html b/chrome/browser/resources/agent/agent.html
+index 1a37d7b76721d..32ac83b499749 100644
+--- a/chrome/browser/resources/agent/agent.html
++++ b/chrome/browser/resources/agent/agent.html
+@@ -608,7 +608,7 @@
+ 
+       <section class="panel" id="settings-captcha">
+         <h2>验证码处理</h2>
+-        <p class="muted">任务遇到人机验证（验证码、滑块、“我不是机器人”）时的处理方式：人工接管会暂停任务，等待你在受控标签页完成后点继续；自动尝试一次后失败会先等待约 1.5 秒并尝试点击验证勾选框一次，仍未通过则直接判定任务失败；直接失败不尝试立即失败。登录墙与模型主动请求人工接管仍按人工接管暂停处理。</p>
++        <p class="muted">任务遇到人机验证（验证码、滑块、“我不是机器人”）时的处理方式：人工接管会暂停任务，等待你在受控标签页完成后点继续；自动尝试一次后失败会先等待约 1.5 秒，若页面是图形验证码会截图并请当前模型识别字符（需模型支持图片输入）后填写提交一次，否则尝试点击验证勾选框一次，仍未通过则直接判定任务失败；直接失败不尝试立即失败。登录墙与模型主动请求人工接管仍按人工接管暂停处理。</p>
+         <div class="field">
+           <label for="captcha-mode">遇到人机验证时</label>
+           <select id="captcha-mode">

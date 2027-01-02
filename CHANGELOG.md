@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.31.7 — 2027-01-02
+
+> **0.31.7 图形验证码可自动识别填写一次（仍只在「自动尝试一次后失败」策略下）。** 0.31.6 的自动尝试只点击「我不是机器人」勾选框，对 vpnpn 每日签到这类「输入图形验证码」弹窗无效（报告 `task-1798848157717`）。本次在等待 1.5 秒复查仍为人机验证时，自动查找页面的验证码输入框、验证码图片与提交按钮，裁剪验证码图片 PNG，向当前配置的模型发送一次无工具视觉识别请求（需模型支持图片输入，如 `deepseek-flash`），提取字符后自动填写并提交一次，再复查页面：通过则继续原任务，仍存在则按策略失败。E2E 清单更新为 **134 个 E2E 套件 / 808 处断言**（`scripts/m9_captchaauto_e2e.mjs` 扩充为 14/14 PASS，`scripts/m8_takeover_e2e.mjs` 8/8 PASS）。Chromium 补丁 `chromium-patches/0051-zsubera-0.31.7.patch`（6 个文件，+598 / -10），基线 0.31.6 提交 `59b0e3f5e766e`，`chromium/src` 提交 `a4f164d6063c9`。
+
+### 行为
+- `AgentCdpSession::FindGraphicCaptcha`：查找可见且标签/占位符/名称/id 等含 验证码/captcha/vcode/图形验证 等关键词的文本输入框（排除密码/复选/文件/提交等类型），在其附近容器内查找可见的验证码 `img`/`canvas`（或 `background-image: url(...)` 元素，尺寸 20×12 至 900×500），并查找同容器中非取消/刷新/获取类的提交按钮（优先匹配 签到/提交/确认/确定/验证/领取/登录/继续 等文字，否则 `type=submit`）；返回选择器与验证码图片视口坐标，不读取验证码字符。
+- `auto_once` 等待 1.5 秒复查仍为 `captcha` 且 `FindGraphicCaptcha` 找到输入框+图片时：`CaptureGraphicCaptchaForOcr` 用 `RenderWidgetHostView::CopyFromSurface` 截取当前可见区域并按图片矩形裁剪为 PNG（≤2 MB）；`RecognizeGraphicCaptcha` 通过 `AgentLlmClient::Plan`（不含工具）发送一条 user 消息（文本提示 + `image_url` PNG data URL），要求模型只输出验证码字符，无法辨认时输出 `UNSAFE`。
+- `SanitizeCaptchaCode` 从回复首行提取 1–12 位 ASCII 字母数字（多 token 时取最后一个有效 token，拒绝 `UNSAFE/NONE/NULL/UNKNOWN/INVALID/ERROR/CAPTCHA/OCR/NA`）；识别字符不写入轨迹或报告，轨迹只记长度与输入框选择器。
+- `Fill` 填写验证码输入框（`verified:false` 视为失败），随后 `Click` 点击提交按钮（没有可用按钮时向输入框发送 `Enter`）一次；等待 2 秒后复查页面：验证消失则记录「验证码自动尝试通过，继续任务」（详情「图形验证码自动识别填写后验证已通过」）并继续模型回合；仍存在则记录「验证码自动尝试失败，任务终止」（详情说明已自动识别并填写图形验证码并发起一次提交）并失败。
+- 找不到图形验证码控件时回退原逻辑：点击一次「我不是机器人」勾选框并复查；跨域 iframe（reCAPTCHA/hCaptcha 等）或滑块类验证仍无法自动完成，按策略失败并提示人工完成或改用人工接管。
+- 设置页「验证码处理」说明更新；提醒：图形验证码图片会发送给用户配置的模型服务商用于识别，且该功能需要模型支持图片输入。
+
+### 测试与验证
+- `scripts/m9_captchaauto_e2e.mjs` **14/14 PASS**（新增图形验证码页 `/verify-image.html`：输入框 + 内嵌 SVG 图片「A7K9」+ 取消/签到按钮；fake 模型对含图片的请求返回 `A7K9`，页面校验通过后替换为验证通过内容）：断言仅发送 1 次无工具 `image_url` PNG 请求（data URL 前缀 `data:image/png;base64,`）、轨迹含「检测到图形验证码，自动识别字符并填写一次」「已识别图形验证码，自动填写并提交一次」「图形验证码已自动填写并提交，等待验证结果」、最终不暂停并完成任务；原等待自清除、勾选框失败、直接失败与设置 UI 检查保持通过。
+- `scripts/m8_takeover_e2e.mjs` 8/8 PASS（人工接管保持原行为）；`release-check` 仓库 10/10、`--package` 14/14。
+
 ## 0.31.6 — 2027-01-02
 
 > **0.31.6 新增「验证码处理」策略（默认：自动尝试一次后失败）。** 之前遇到人机验证一律暂停等待人工接管；对于后台/批量或不愿被无限挂起的任务，现可在 `chrome://agent` → 设置 →「验证码处理」选择：`自动尝试一次后失败`（默认）、`人工接管`（原行为）、`直接失败`。`auto_once` 会在检测到验证码后等待约 1.5 秒复查页面，若仍存在则尝试点击一次同文档验证勾选框并再次复查；验证消失则自动继续原任务，仍未通过则明确失败并终止（每任务只尝试一次）。登录墙与模型主动 `request_human_takeover` 行为保持不变。E2E 清单更新为 **134 个 E2E 套件 / 803 处断言**（新增 `scripts/m9_captchaauto_e2e.mjs` 11/11 PASS，`scripts/m8_takeover_e2e.mjs` 8/8 PASS）。Chromium 补丁 `chromium-patches/0050-zsubera-0.31.6.patch`（11 个文件，+403 / -1），基线 0.31.5 提交 `80936aa1d7f30`，`chromium/src` 提交 `59b0e3f5e766e`。
